@@ -24,7 +24,13 @@ const (
 	FilterStateCandidates = "gpustack_lb_candidates"
 
 	// FilterStateChosen is written by the finisher once selection is done: the
-	// value is the chosen candidate's Key().
+	// value is the **JSON encoding** of the chosen candidate's Key() (a JSON
+	// string, not the raw key).
+	//
+	// The encoding is not cosmetic. Keys of candidates carrying a targetId
+	// contain a NUL separator, and a raw property value containing NUL is
+	// accepted by the writer but never found by the reader in this host.
+	// JSON escapes it as \u0000 and the reader decodes the original back.
 	//
 	// It exists for capability plugins whose opinion depends on an **outcome**
 	// rather than on the request: prefix-cache can only record "this instance

@@ -233,10 +233,18 @@ func finalizeSelection(ctx wrapper.HttpContext, config Config, ordered []Candida
 	// instance's blocks on the stream-done path, and it runs before this role
 	// in the chain, so this property is the only way the two can meet.
 	//
+	// **JSON-encoded, not the raw key.** Candidate keys join cluster and
+	// targetId with NUL, and a raw property value carrying NUL does not come
+	// back through the host: the writer succeeds and the reader gets "not
+	// found". JSON escapes it as \u0000 and the reader decodes it back.
+	//
 	// A write failure is not fatal: the selection is already made and the
 	// cluster header below is what routes the request. The cost is only that
 	// one request goes unrecorded.
-	if err := proxywasm.SetProperty([]string{FilterStateChosen}, []byte(c.Key())); err != nil {
+	chosenData, err := json.Marshal(c.Key())
+	if err != nil {
+		proxywasm.LogWarnf("%s: encode chosen candidate failed: %v", pluginName, err)
+	} else if err := proxywasm.SetProperty([]string{FilterStateChosen}, chosenData); err != nil {
 		proxywasm.LogWarnf("%s: publish chosen candidate failed: %v", pluginName, err)
 	}
 

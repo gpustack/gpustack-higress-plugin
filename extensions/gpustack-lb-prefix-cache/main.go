@@ -148,13 +148,31 @@ func onHttpStreamDone(ctx wrapper.HttpContext, config Config) {
 	if !ok || len(hashes) == 0 {
 		return
 	}
-	chosen, err := proxywasm.GetProperty([]string{wire.FilterStateChosen})
-	if err != nil || len(chosen) == 0 {
+	raw, err := proxywasm.GetProperty([]string{wire.FilterStateChosen})
+	if err != nil || len(raw) == 0 {
 		// No selection happened (no candidate set, or a fallback pass): there
 		// is no instance to attribute the blocks to.
 		return
 	}
-	store.add(string(chosen), hashes)
+	chosen := decodeChosen(raw)
+	if chosen == "" {
+		return
+	}
+	store.add(chosen, hashes)
+}
+
+// decodeChosen turns the property value back into a candidate key.
+//
+// The finisher writes the key JSON-encoded because a key carrying a targetId
+// contains NUL, and a raw property value containing NUL is not readable through
+// the host. The plain-string fallback keeps the two sides compatible during a
+// rolling upgrade of the two modules.
+func decodeChosen(raw []byte) string {
+	var key string
+	if err := json.Unmarshal(raw, &key); err == nil {
+		return key
+	}
+	return string(raw)
 }
 
 // skip is the common "no opinion this time" tail.
