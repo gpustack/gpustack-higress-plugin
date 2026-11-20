@@ -23,6 +23,20 @@ const (
 	// here; capability plugins and the finisher read it.
 	FilterStateCandidates = "gpustack_lb_candidates"
 
+	// FilterStateChosen is written by the finisher once selection is done: the
+	// value is the chosen candidate's Key().
+	//
+	// It exists for capability plugins whose opinion depends on an **outcome**
+	// rather than on the request: prefix-cache can only record "this instance
+	// now holds these blocks" after the finisher has picked one, and the
+	// finisher runs later in the chain. A per-request property is the channel
+	// the candidate set and the rankings already use, so the mechanism is the
+	// same one -- only the direction is new.
+	//
+	// The finisher writes it after every selection, weighted or scored; a
+	// capability plugin that finds it empty simply has nothing to record.
+	FilterStateChosen = "gpustack_lb_chosen"
+
 	// FilterStateRanks is the opinion channel shared by **all** capability
 	// plugins -- each one appends its own entry to this array.
 	//

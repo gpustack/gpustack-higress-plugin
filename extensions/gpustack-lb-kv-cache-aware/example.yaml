@@ -1,0 +1,46 @@
+# Deployment example for gpustack-lb-kv-cache-aware.
+#
+# Priority within the capability band carries no meaning -- opinions combine by
+# weighted sum -- but the conventional positions are kept:
+#
+#   336  session-affinity
+#   333  prefix-affinity (enterprise edition)
+#   332  this plugin
+#   331  prefix-cache
+#   330  least-load
+#
+# Prerequisites:
+#   * the two gpustack-lb CRs (context 340, finisher 325) on the route;
+#   * a shared Redis, registered in the McpBridge as `gpustack-redis`
+#     (the control plane does this when --redis-url is configured);
+#   * the worker's KV event collector writing gpustack:kv:block:* keys.
+#
+# The control plane creates this CR and renders the redis block into
+# defaultConfig from --redis-url. This file is the manual equivalent.
+apiVersion: extensions.higress.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: gpustack-lb-kv-cache-aware
+  namespace: higress-system
+spec:
+  phase: AUTHN
+  priority: 332
+  url: oci://<registry>/<org>/gpustack-lb-kv-cache-aware:0.1.0
+  failStrategy: FAIL_OPEN
+  defaultConfigDisable: false
+
+  defaultConfig:
+    enabled: false
+    # Deployment-level, inherited by every matchRule. Without it the scorer is
+    # inert: it cannot read the KV index.
+    redis:
+      service_name: gpustack-redis.static
+      service_port: 80
+
+  matchRules:
+    - ingress:
+        - ai-route-route-2.internal
+      config:
+        enabled: true
+        blockSize: 16         # tokens per block (vLLM's default)
+        weight: 1             # vote multiplier in the finisher's weighted sum

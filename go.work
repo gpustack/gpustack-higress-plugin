@@ -7,7 +7,9 @@ use (
 	./extensions/gpustack-ip-acl
 	./extensions/gpustack-lb
 	./extensions/gpustack-lb-decision-service
+	./extensions/gpustack-lb-kv-cache-aware
 	./extensions/gpustack-lb-least-load
+	./extensions/gpustack-lb-prefix-cache
 	./extensions/gpustack-lb-session-affinity
 	./extensions/gpustack-model-mapper
 	./extensions/gpustack-rate-limit
