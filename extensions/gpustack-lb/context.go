@@ -412,27 +412,42 @@ type reselectionBudget struct {
 // tier closes exactly when that count reaches its budget. A tier never
 // entered is always open.
 //
+// The unit is the **dispatch**, i.e. one entry of the tried list, not one
+// pool record: several candidates may share a cluster (several targetIds on
+// one cluster are allowed), and counting those would spend the budget once
+// per record for a single failure and close the tier while untried targets
+// remain. The tier of a dispatch is read back from the pool; an identity
+// that matches candidates in both tiers (one cluster serving as main and as
+// fallback) is charged to both, the conservative direction -- the budget
+// only ever shortens a chain. An identity that is no longer in the pool
+// belongs to no tier and is not counted, as before: the pool is the same
+// on every pass of one request, so this can only be a candidate removed
+// mid-request, and a tier reopened by it is bounded by the tried-clusters
+// exclusion anyway.
+//
 // Pure function over the pool, the tried list and the config, so it is
 // unit-testable; the host calls stay in handleLBMode.
 func reselectionBudgetFor(pool []candidateSpec, tried []string, config Config) reselectionBudget {
-	attempted := make(map[string]struct{}, len(tried))
-	for _, c := range tried {
-		attempted[c] = struct{}{}
-	}
 	var mainAttempts, fallbackAttempts int64
-	for _, c := range pool {
-		// Both spellings of one identity, as in excludeClusters: the
-		// accumulator records the service name, the legacy path the full
-		// cluster name.
-		_, byKey := attempted[triedKey(c.Candidate)]
-		_, byCluster := attempted[c.Cluster]
-		if !byKey && !byCluster {
+	for _, t := range tried {
+		var inMain, inFallback bool
+		for _, c := range pool {
+			if triedKey(c.Candidate) == t || c.Cluster == t {
+				if c.Fallback {
+					inFallback = true
+				} else {
+					inMain = true
+				}
+			}
+		}
+		if !inMain && !inFallback {
 			continue
 		}
-		if c.Fallback {
-			fallbackAttempts++
-		} else {
+		if inMain {
 			mainAttempts++
+		}
+		if inFallback {
+			fallbackAttempts++
 		}
 	}
 	return reselectionBudget{

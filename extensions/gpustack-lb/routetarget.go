@@ -58,10 +58,14 @@ func (c Config) routeTargetHeadersOn() bool {
 // it at the listener (internal_only_headers) or in the transformer if clients
 // must not influence it, as before.
 //
-// A header whose value cannot be derived is not written at all. The worker
-// parses a present header as a target and answers 404 to an unparsable one,
-// where an absent header is a plain pass-through -- so the predecessor's
-// habit of writing an empty value turned a diagnostic into an outage.
+// A header whose value cannot be derived is removed, never written empty.
+// The worker parses a present header as a target and answers 404 to an
+// unparsable one, where an absent header is a plain pass-through -- so the
+// predecessor's habit of writing an empty value turned a diagnostic into an
+// outage. Removing rather than merely skipping also covers the re-entry
+// pass: an internal redirect replays the request headers, so the previous
+// attempt's value would otherwise survive under the same name and send the
+// worker to a target nobody chose.
 func writeRouteTargetHeaders(config Config, cluster string, haveCluster bool) {
 	if !config.routeTargetHeadersOn() {
 		return
@@ -71,9 +75,11 @@ func writeRouteTargetHeaders(config Config, cluster string, haveCluster bool) {
 		service, err := clusterServiceName(cluster)
 		switch {
 		case !haveCluster:
-			proxywasm.LogWarnf("%s: no routing target to publish under %s", pluginName, config.clusterNameHeader)
+			proxywasm.LogWarnf("%s: no routing target to publish under %s; removed", pluginName, config.clusterNameHeader)
+			_ = proxywasm.RemoveHttpRequestHeader(config.clusterNameHeader)
 		case err != nil:
-			proxywasm.LogWarnf("%s: %v; %s not written", pluginName, err, config.clusterNameHeader)
+			proxywasm.LogWarnf("%s: %v; %s removed", pluginName, err, config.clusterNameHeader)
+			_ = proxywasm.RemoveHttpRequestHeader(config.clusterNameHeader)
 		default:
 			if err := proxywasm.ReplaceHttpRequestHeader(config.clusterNameHeader, service); err != nil {
 				proxywasm.LogWarnf("%s: write %s failed: %v", pluginName, config.clusterNameHeader, err)
