@@ -53,8 +53,10 @@ AUTHN        333  gpustack-lb-prefix (enterprise)         │ capability band: e
 AUTHN        330  gpustack-lb-least-load                  │ appends a scored opinion
 AUTHN        328  gpustack-lb-decision-service            ┘
 AUTHN        325  gpustack-lb (finisher)                  writes x-higress-target-cluster
+                                                           + the route-target headers
 UNSPECIFIED  100  gpustack-ai-proxy                       provider protocol adaptation
-AUTHN         90  gpustack-set-header-pre-route           last AUTHN hop, pre-route headers
+AUTHN         90  gpustack-set-header-pre-route           deprecated: the finisher writes
+                                                           these headers now; remove the CR
 ```
 
 (AUTHN as a bucket runs before the router; UNSPECIFIED after it. Cross-bucket

@@ -62,7 +62,13 @@ func finisherOnHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 			_ = proxywasm.RemoveHttpRequestHeader(targetClusterHeader)
 		}
 		// No candidate set means LB is not enabled on this route (or this is a
-		// legacy fallback pass). Pass through untouched.
+		// legacy fallback pass). Pass through untouched -- except that this
+		// is still the last pre-router hop, so the route-target headers are
+		// published from Envoy's own route entry here (see routetarget.go).
+		if config.routeTargetHeadersOn() {
+			cluster, have := routeTargetCluster()
+			writeRouteTargetHeaders(config, cluster, have)
+		}
 		ctx.DontReadRequestBody()
 		return types.ActionContinue
 	}
@@ -80,7 +86,7 @@ func finisherOnHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 	var ordered []Candidate
 	if pin, ok := readVideoPin(); ok {
 		if pin.Mode != PinModeSelect {
-			return pinCandidate(ctx, set, pin, config.targetRules)
+			return pinCandidate(ctx, config, set, pin)
 		}
 		c := pinnedCandidate(set, pin, config.targetRules)
 		if c == nil {
@@ -204,6 +210,12 @@ func finalizeSelection(ctx wrapper.HttpContext, config Config, ordered []Candida
 	// x-higress-fallback-from: strip it at the listener if clients must
 	// not influence the exclusion set.
 	recordTriedCluster(triedKey(*c))
+
+	// Publish the decision for the hops that cannot read Envoy properties
+	// (see routetarget.go). The candidate's own cluster is the source: it is
+	// the value just written to x-higress-target-cluster, so the two headers
+	// cannot disagree.
+	writeRouteTargetHeaders(config, c.Cluster, true)
 
 	// The token identifies this request's in-flight entry; the store hands it
 	// back at onHttpStreamDone so exactly this entry is released. An empty

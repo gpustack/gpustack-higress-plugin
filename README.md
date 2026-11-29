@@ -18,11 +18,11 @@ pip install gpustack-higress-plugins
 
 - **gpustack-token-usage** - Collects and injects token usage statistics into AI API responses. For streaming responses: time to first token, time per output token, and tokens per second. For non-streaming responses: tokens per second only. Supports real client IP injection and path-based filtering.
 
-- **gpustack-set-header-pre-route** - Automatically injects the route name and model name into HTTP request headers before routing, based on configurable path suffixes or prefixes.
+- **gpustack-set-header-pre-route** - **Deprecated**: injected the route name and the routing target's service name into request headers as the last AUTHN hop. The `gpustack-lb` finisher now writes the same two headers (see below). Still packaged in this release for a staged rollout; scheduled for removal in the next version.
 
 - **gpustack-ip-acl** - Per-consumer source-IP blacklist/whitelist, mirroring the GPUStack Enterprise API key IP ACL semantics at the gateway. Rules are keyed by the Higress consumer identity (`x-mse-consumer`, injected by `gpustack-ext-auth`); `deniedCidrs` always take precedence over `allowedCidrs`, consumer keys support `*` wildcards, and invalid client IPs fail closed. Supports per-route overrides via Higress `matchRules`. Deploy at `AUTHN/350`, immediately after ext-auth.
 
-- **gpustack-lb** - The single binary of the LB plugin framework (`mode: context` / `mode: finisher`), replacing model-mapper: publishes candidate instances, then picks one by weighted-sum ranking and steers the route via `x-higress-target-cluster`.
+- **gpustack-lb** - The single binary of the LB plugin framework (`mode: context` / `mode: finisher`), replacing model-mapper: publishes candidate instances, then picks one by weighted-sum ranking and steers the route via `x-higress-target-cluster`. The finisher also publishes the route-target headers (`X-GPUStack-Model-Instance` / route name) that the gpustack worker reads to find the chosen instance.
 
 - **gpustack-lb-session-affinity** - LB capability plugin: keeps one session's requests on the same instance.
 
@@ -40,7 +40,7 @@ Plugins are positioned by `phase` (bucket order: AUTHN → … → UNSPECIFIED; 
 AUTHN       900 model-router → 810 transformer (strips spoofed identity headers)
             → 360 gpustack-ext-auth (injects trusted x-mse-consumer; 401)
             → 350 gpustack-ip-acl (403)
-            → 340-325 LB band (context → session-affinity / prefix / least-load → decision-service (328) → finisher)
+            → 340-325 LB band (context → session-affinity / prefix / least-load → decision-service (328) → finisher; the finisher also publishes the route-target headers `X-GPUStack-Model-Instance` / route name, replacing the deprecated gpustack-set-header-pre-route at AUTHN/90)
 UNSPECIFIED 600 gpustack-rate-limit (429) → 400 gpustack-token-usage
             → 100 ai-proxy → router
 ```

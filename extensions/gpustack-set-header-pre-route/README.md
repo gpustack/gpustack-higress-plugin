@@ -1,5 +1,14 @@
 # gpustack-set-header-pre-route Plugin
 
+> **Deprecated.** Superseded by the `gpustack-lb` finisher (`mode: finisher`,
+> AUTHN/325), which publishes the same two headers as the last hop that decides
+> the routing target -- see "Route-target headers" in
+> `extensions/gpustack-lb/README.md`. Move `clusterNameHeader` and
+> `routeNameHeader` to the finisher CR's `defaultConfig` and delete this
+> plugin's CR; do not run both, as each writes the same header. No path lists
+> are needed there: the finisher only runs on a matched route, which is the
+> gate. Still built and packaged in this release for
+> a staged rollout; **scheduled for removal in the next version**.
 
 ## Introduction
 

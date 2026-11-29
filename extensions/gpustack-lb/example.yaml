@@ -199,6 +199,23 @@ spec:
     reject:
       status: 503
       message: "no healthy model instance available"
+    # Route-target headers (README: "Route-target headers"). Off until a name
+    # is configured. These take over from gpustack-set-header-pre-route
+    # (AUTHN/90): the finisher is the last hop that decides the target, so it
+    # publishes the decision -- the service segment of the chosen cluster, the
+    # string the gpustack worker parses to find the instance's port. On a
+    # non-LB route the value comes from Envoy's own route entry, as before.
+    #
+    # No path settings: the finisher only runs on a matched route, and that
+    # is the gate -- every path of the route gets the headers. The CR's
+    # enableOnPathSuffix is model-mapper's (body rewrite) and is ignored here.
+    #
+    # Migration: move clusterNameHeader / routeNameHeader from the
+    # set-header-pre-route CR's defaultConfig to here, then delete that CR.
+    # Do not leave both on: each writes the same header, and the later one
+    # (AUTHN/90) wins.
+    clusterNameHeader: "X-GPUStack-Model-Instance"
+    routeNameHeader: "X-GPUStack-Route-Name"
 ---
 # Make this route take its cluster from a request header. route.name must match
 # exactly (Istio's route name matching has no prefix semantics, and there is

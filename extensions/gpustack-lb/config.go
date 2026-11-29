@@ -179,6 +179,25 @@ type Config struct {
 	// upstream on non-LB routes. There is currently no way to configure it
 	// off.
 	modelToHeader string
+
+	// -- Route-target headers (finisher role). The finisher is the last
+	// point on the chain that decides where a request goes, so it is where
+	// that decision is published for the hops that cannot read Envoy
+	// properties: gpustack's worker middleware reads X-GPUStack-Model-Instance
+	// to learn which local instance Envoy picked (routes/worker/proxy.py).
+	// This takes over from gpustack-set-header-pre-route (AUTHN/90), which
+	// by design ran after the finisher. Off when both header names are
+	// empty; see routetarget.go.
+	//
+	// clusterNameHeader receives the service segment of the chosen cluster
+	// (`outbound|80||model-2-12.static` -> `model-2-12.static`), the string
+	// the worker parses. routeNameHeader receives the route_name property.
+	//
+	// The write needs no path configuration: the finisher runs only on a
+	// matched route, and a matched route IS the gate. enableOnPathSuffix
+	// belongs to the body rewrite alone and does not narrow these headers.
+	clusterNameHeader string
+	routeNameHeader   string
 }
 
 // normalizeMode is a pure function so it can be unit-tested -- the warning in
@@ -280,6 +299,13 @@ func parseConfig(j gjson.Result, config *Config) error {
 	// Parsed outside parseLB like failOpen: the config location is
 	// deployment-level, and defaultConfig never carries candidates.
 	if err := parseReselectionBudgets(j, config); err != nil {
+		return err
+	}
+
+	// Parsed at every config location too: the finisher has no matchRules
+	// of its own, and a rule that does carry the settings must be able to
+	// override the global ones (see parseOverrideConfig).
+	if err := parseRouteTargetHeaders(j, config); err != nil {
 		return err
 	}
 
@@ -460,6 +486,16 @@ func parseReselectionBudgets(j gjson.Result, config *Config) error {
 // that is a two-step argument about someone else's error handling, and if it
 // ever stops holding the failure is a panic in the wasm VM rather than a wrong
 // answer. Shared data is the right fallback: it is the zero-dependency default.
+// parseRouteTargetHeaders reads the route-target header settings (see the
+// Config fields). Neither name set means the feature is off, which is not
+// an error: the finisher's defaultConfig predates the feature and must keep
+// parsing. No path settings are read: the gate is the matched route.
+func parseRouteTargetHeaders(j gjson.Result, config *Config) error {
+	config.clusterNameHeader = strings.TrimSpace(j.Get("clusterNameHeader").String())
+	config.routeNameHeader = strings.TrimSpace(j.Get("routeNameHeader").String())
+	return nil
+}
+
 func (c Config) stateBackend() stateStore {
 	if c.store == nil {
 		return sharedDataStore{}
@@ -629,6 +665,17 @@ func parseOverrideConfig(j gjson.Result, global Config, config *Config) error {
 		// spare capacity, any future append would write through into the
 		// global config.
 		config.enableOnPathSuffix = append([]string(nil), global.enableOnPathSuffix...)
+	}
+
+	// -- Route-target headers, inherited on presence like modelToHeader. A
+	// rule that sets a key wins, an empty name included (exists, so not
+	// inherited: off is a choice). A zero-valued global leaves the rule's
+	// own parse, i.e. off.
+	if !j.Get("clusterNameHeader").Exists() && global.clusterNameHeader != "" {
+		config.clusterNameHeader = global.clusterNameHeader
+	}
+	if !j.Get("routeNameHeader").Exists() && global.routeNameHeader != "" {
+		config.routeNameHeader = global.routeNameHeader
 	}
 
 	return nil
