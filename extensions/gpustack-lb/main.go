@@ -8,8 +8,12 @@
 //	  ↓ capability band (session-affinity 336 / prefix 333 (enterprise) /
 //	    least-load 330 / decision-service 328) each appends a scored opinion
 //	mode: finisher  AUTHN/325  weighted sum -> pick a candidate -> write the
-//	                           cluster header -> buffer the body to rewrite the
-//	                           model name -> book-keeping in onStreamDone
+//	                           cluster header -> publish the route-target
+//	                           headers (routetarget.go) -> buffer the body to
+//	                           rewrite the model name -> book-keeping in
+//	                           onStreamDone. With no candidate set (a non-LB
+//	                           route) it publishes the route-target headers
+//	                           from Envoy's own route entry and passes on.
 //
 // **Two CRs are structurally necessary**: capability plugins have to run
 // between "publish the candidates" and "make the decision", and a single

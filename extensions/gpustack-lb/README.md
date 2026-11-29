@@ -11,8 +11,9 @@ mode: context   AUTHN/340  read config -> filter -> publish the candidate set
     least-load 330 / decision-service 328)
     each append a ranking opinion
 mode: finisher  AUTHN/325  read the rankings -> pick a candidate -> write
-                           x-higress-target-cluster -> buffer the body to
-                           rewrite the model name -> book-keeping in
+                           x-higress-target-cluster -> publish the route-target
+                           headers (X-GPUStack-Model-Instance) -> buffer the
+                           body to rewrite the model name -> book-keeping in
                            onStreamDone
 ```
 
@@ -358,6 +359,11 @@ defaultConfig:
   reject:
     status: 503
     message: "no healthy model instance available"
+  # Route-target headers: off until a name is configured; once on, they are
+  # written on every route the finisher matches, on every path of it. No
+  # path settings exist for them.
+  clusterNameHeader: "X-GPUStack-Model-Instance"
+  routeNameHeader: "X-GPUStack-Route-Name"
 ```
 
 | Field | Default | Description |
@@ -369,11 +375,65 @@ defaultConfig:
 | `reject.status` | 503 | Must be 400–599. A 2xx/3xx is not a rejection: `200` returns a success carrying an error envelope, and `204` is defined to have no body, so Envoy drops the body that has to be non-empty to flush at all |
 | `reject.message` | `no healthy model instance available` | **The fallback message must not be removed**; an empty body keeps the response from flushing |
 | `modelToHeader` | `x-higress-llm-model-final` | Upstream's default, kept. Measured: no plugin in this repo or in upstream higress's whole plugin set reads this header |
+| `enableOnPathSuffix` | the AI endpoints | Gates the **body rewrite only** (model-mapper's setting, kept as-is). It does not narrow the route-target headers |
+| `clusterNameHeader` | *(unset — off)* | Receives the service segment of the request's final cluster (`outbound|80\|\|model-2-12.static` → `model-2-12.static`), on every matched route. See [Route-target headers](#route-target-headers) |
+| `routeNameHeader` | *(unset — off)* | Receives the Envoy `route_name` property verbatim, on every matched route |
 
 The finisher **needs no matchRules**: its config is entirely deployment-level,
 and "does this route do LB" exists in exactly one place, on context. With no
 candidate set to read it passes the request through untouched -- so there is no
 way for the two CRs' matchRules to fall out of sync.
+
+### Route-target headers
+
+The finisher is the last point on the chain that decides where a request
+goes, so it is where that decision is published for the hops that cannot read
+Envoy properties. The reader is gpustack's **worker middleware**
+(`routes/worker/proxy.py`, `set_port_from_model_name`): a worker can host
+several instances of one model, Envoy picked exactly one by the route's
+weighted destinations, and the worker cannot see which unless it travels as a
+header. It forwards to that instance's serving port; without the header it
+passes the request on untouched.
+
+This takes over from **`gpustack-set-header-pre-route`** (AUTHN/90, deprecated),
+which did the same projection from the `cluster_name` property as the last
+AUTHN hop. By design nothing after the finisher changes the target, so the
+finisher's value is the final one; the predecessor's extra filter is one hop
+that no longer has to exist.
+
+| Request | Source of the value |
+| --- | --- |
+| LB route, ordinary selection (`finalizeSelection`) | the chosen candidate's own cluster -- the string just written to `x-higress-target-cluster`, so the two headers cannot disagree |
+| LB route, pin (`pinCandidate`) | the pinned candidate's own cluster |
+| Non-LB route (no candidate set), legacy fallback pass | the `cluster_name` property, as before |
+
+The derivation is the predecessor's verbatim: the **fourth `|`-separated
+segment** of the cluster name, whatever direction or subset, because that is
+the string the worker parses. It is therefore not `serviceKey` nor
+`clusterFQDN`, which answer other questions for re-selection and pins.
+
+Gate: **the matched route, and nothing else**. The finisher only runs on a
+route, so once a header name is configured every path that route carries --
+`/model/proxy/<id>/...` generic paths, AI endpoints, anything else -- gets the
+headers. This is where the predecessor needed `enableOnPathSuffix` and
+`enableOnPathPrefix`: it was a route-less global filter and had to guess from
+the path whether a request was model traffic; the finisher knows. The
+`enableOnPathSuffix` on this CR is model-mapper's and gates the body rewrite
+only; it deliberately has no bearing on these headers.
+
+Off until a header name is configured: an existing finisher CR behaves exactly
+as before. Three deliberate differences from the predecessor:
+
+- **No path lists.** Not needed (see above).
+- **An underivable header is not written.** The worker parses a *present*
+  header as a target and answers 404 to an unparsable one, where an absent
+  header is a pass-through; the predecessor wrote an empty value, turning a
+  diagnostic into an outage. A warning is logged instead.
+- **`Replace`, not `Add`.** An internal redirect replays the headers through
+  the whole chain; an append would stack one value per attempt. It also
+  overwrites any client-supplied copy -- strip it at the listener
+  (`internal_only_headers`) or in the transformer if clients must not
+  influence it, as before.
 
 ## The state backend
 
@@ -934,3 +994,8 @@ outside a wasm host, so decision logic buried next to one cannot be unit-tested.
 `decodeLoadReply` therefore returns an error for its caller to log rather than
 logging itself. For the same reason `selectScored` reads filter state and is out
 of unit-test scope.
+
+The route-target headers follow the same split (`routetarget.go`): the service
+segment derivation and the config parse / matchRules inheritance
+are pure and tested; `writeRouteTargetHeaders` is the thin
+host-call shell over them and is out of unit-test scope.

@@ -47,11 +47,16 @@ const rejectReasonPinMiss = "pin_miss"
 // health outcome: a poll that cannot connect to its instance is real
 // evidence about that instance. No in-flight entry is written, so there is
 // no token to release.
-func pinCandidate(ctx wrapper.HttpContext, set CandidateSet, pin VideoPin, rules wire.TargetRules) types.Action {
-	if c := pinnedCandidate(set, pin, rules); c != nil {
+//
+// A pin is a decision like any other, so the route-target headers are
+// published here too (see routetarget.go): a job follow-up goes through the
+// same worker, and the worker still needs to know which instance it is.
+func pinCandidate(ctx wrapper.HttpContext, config Config, set CandidateSet, pin VideoPin) types.Action {
+	if c := pinnedCandidate(set, pin, config.targetRules); c != nil {
 		if err := proxywasm.ReplaceHttpRequestHeader(targetClusterHeader, c.Cluster); err != nil {
 			proxywasm.LogErrorf("%s: write %s failed: %v", pluginName, targetClusterHeader, err)
 		}
+		writeRouteTargetHeaders(config, c.Cluster, true)
 		// Probation is carried like finalizeSelection carries it: a pinned
 		// poll that cannot connect to a just-recovered instance must count
 		// with the tightened threshold, or the recovering instance stays
