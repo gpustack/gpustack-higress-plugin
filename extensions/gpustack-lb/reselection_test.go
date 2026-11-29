@@ -250,3 +250,58 @@ func TestOverrideInheritsReselectionBudgets(t *testing.T) {
 		t.Errorf("zero global: budgets = %d / %d, want the defaults", d.maxReselections, d.fallbackMaxReselections)
 	}
 }
+
+// The unit of accounting is the dispatch, not the pool record: two main
+// candidates on one cluster (two targetIds) are one failure when that
+// cluster fails, and must spend one re-selection, not two -- otherwise a
+// route with maxReselections: 1 skips the untried B after A fails once.
+func TestReselectionBudgetCountsDispatchesNotRecords(t *testing.T) {
+	pool := []candidateSpec{
+		{Candidate: Candidate{Cluster: "outbound|80||a.ns.svc", TargetID: "1"}},
+		{Candidate: Candidate{Cluster: "outbound|80||a.ns.svc", TargetID: "2"}},
+		{Candidate: Candidate{Cluster: "outbound|80||b.ns.svc", TargetID: "3"}},
+	}
+	got := reselectionBudgetFor(pool, []string{"a.ns.svc"}, Config{maxReselections: 1})
+	if !got.main {
+		t.Errorf("one dispatch on a two-record cluster spent two re-selections: %+v", got)
+	}
+	if got := reselectionBudgetFor(pool, []string{"a.ns.svc", "b.ns.svc"}, Config{maxReselections: 1}); got.main {
+		t.Errorf("two dispatches under a budget of 1 left the main tier open: %+v", got)
+	}
+	// The legacy spelling of the accumulator still counts, once per entry.
+	if got := reselectionBudgetFor(pool, []string{"outbound|80||a.ns.svc"}, Config{maxReselections: 0}); got.main {
+		t.Errorf("the full cluster name spelling was not counted: %+v", got)
+	}
+}
+
+// One cluster serving as both a main and a fallback candidate cannot say
+// which tier a dispatch went to, so it is charged to both: the direction
+// in which the budget only ever shortens a chain.
+func TestReselectionBudgetMixedTierAliasChargesBoth(t *testing.T) {
+	pool := []candidateSpec{
+		{Candidate: Candidate{Cluster: "outbound|80||a.ns.svc", TargetID: "1"}},
+		{Candidate: Candidate{Cluster: "outbound|80||a.ns.svc", TargetID: "2", Fallback: true}},
+		{Candidate: Candidate{Cluster: "outbound|80||f.ns.svc", Fallback: true}},
+	}
+	got := reselectionBudgetFor(pool, []string{"a.ns.svc"}, Config{})
+	if got.main || got.fallback {
+		t.Errorf("a mixed-tier alias charged one tier only: %+v, want both closed", got)
+	}
+	// Only fallback budget raised: main stays closed, fallback reopens.
+	if got := reselectionBudgetFor(pool, []string{"a.ns.svc"}, Config{fallbackMaxReselections: 1}); got.main || !got.fallback {
+		t.Errorf("fallback budget 1 on a mixed-tier alias: %+v, want main closed / fallback open", got)
+	}
+}
+
+// A `null` is "unset" to the parser, so a rule that nulls a budget inherits
+// the global one instead of silently running on the default.
+func TestOverrideNullBudgetInherits(t *testing.T) {
+	global := parse(t, `{"mode":"context","maxReselections":4,"fallbackMaxReselections":2}`)
+	var c Config
+	if err := parseOverrideConfig(gjson.Parse(`{"candidates":[{"cluster":"a"}],"maxReselections":null}`), global, &c); err != nil {
+		t.Fatalf("parseOverrideConfig: %v", err)
+	}
+	if c.maxReselections != 4 || c.fallbackMaxReselections != 2 {
+		t.Errorf("null budget = %d / %d, want the global 4 / 2", c.maxReselections, c.fallbackMaxReselections)
+	}
+}

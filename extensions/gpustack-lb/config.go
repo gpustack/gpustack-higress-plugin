@@ -575,6 +575,9 @@ func parseOverrideConfig(j gjson.Result, global Config, config *Config) error {
 	// not "unset". A rule that sets the key wins; a rule that omits it takes
 	// the global's. The one ambiguity is harmless -- a global that is zero
 	// because its parse failed hands down the same number the default is.
+	// A `null` is "unset" to parseReselectionBudgets, so it is one here too:
+	// otherwise a rule that nulls the key would silently run on the default
+	// instead of the global, unlike every other inherited field.
 	for _, k := range []struct {
 		key    string
 		dst    *int64
@@ -583,7 +586,8 @@ func parseOverrideConfig(j gjson.Result, global Config, config *Config) error {
 		{"maxReselections", &config.maxReselections, global.maxReselections},
 		{"fallbackMaxReselections", &config.fallbackMaxReselections, global.fallbackMaxReselections},
 	} {
-		if !j.Get(k.key).Exists() && global.mode != "" {
+		v := j.Get(k.key)
+		if (!v.Exists() || v.Type == gjson.Null) && global.mode != "" {
 			*k.dst = k.global
 		}
 	}

@@ -137,7 +137,12 @@ tier a re-selection pass may still enter.
 
 They are **not retry counts**. A target is never dispatched twice -- the
 tried-clusters exclusion below removes every attempted candidate -- so a
-budget of 10 on a three-target route still stops at three attempts.
+budget of 10 on a three-target route still stops at three attempts. The
+unit of accounting is the **dispatch** (one entry of the tried list), not
+the candidate record: two targetIds on one cluster are one failure when
+that cluster fails, and spend one re-selection. A cluster that serves as
+both a main and a fallback candidate cannot say which tier a dispatch went
+to and is charged to both.
 
 Both default to **0**, i.e. no re-selection at all, so a route opts in per
 tier:
@@ -160,9 +165,15 @@ rejection -- on the spot, without spending further redirects. A pool left
 empty by the exclusion alone (every target tried) ends the same way, which
 is why the budget only ever shortens a chain, never lengthens it.
 
-The route's Envoy `max_internal_redirects` remains as a safety valve and
-should stay at or above `1 + maxReselections + fallbackMaxReselections`, so
-that the plugin, not Envoy, is the one that ends an exhausted request.
+The route's Envoy `max_internal_redirects` remains as a safety valve. It
+has to leave room for the pass that **answers** an exhausted request, which
+is itself a redirect: with both budgets at 0 and a fallback tier, dispatch
+1 goes to main, redirect 1 dispatches the fallback target, and redirect 2 is
+the one the plugin answers with `no_candidate`. So the bound is
+`2 + maxReselections + fallbackMaxReselections` on a route with a fallback
+tier and `1 + maxReselections` without one -- anything lower and Envoy ends
+the request with the last upstream's failure instead of letting the plugin
+deliver its verdict.
 
 **Fallback candidates are never narrowed away by a group.** A group narrows
 the *main* pool; fallback stays eligible so a group-pinned request can still
@@ -425,10 +436,13 @@ Off until a header name is configured: an existing finisher CR behaves exactly
 as before. Three deliberate differences from the predecessor:
 
 - **No path lists.** Not needed (see above).
-- **An underivable header is not written.** The worker parses a *present*
-  header as a target and answers 404 to an unparsable one, where an absent
-  header is a pass-through; the predecessor wrote an empty value, turning a
-  diagnostic into an outage. A warning is logged instead.
+- **An underivable header is removed, never written empty.** The worker
+  parses a *present* header as a target and answers 404 to an unparsable
+  one, where an absent header is a pass-through; the predecessor wrote an
+  empty value, turning a diagnostic into an outage. A warning is logged
+  instead. Removing rather than skipping matters on a re-entry pass: an
+  internal redirect replays the headers, so the previous attempt's target
+  would otherwise survive and send the worker to a cluster nobody chose.
 - **`Replace`, not `Add`.** An internal redirect replays the headers through
   the whole chain; an append would stack one value per attempt. It also
   overwrites any client-supplied copy -- strip it at the listener
