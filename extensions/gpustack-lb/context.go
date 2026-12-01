@@ -21,8 +21,13 @@ func contextOnHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 	return handleLegacyMode(ctx, config)
 }
 
-// handleLBMode does exactly three things: filter, publish, continue. It stays
-// in the header phase throughout and never touches the body.
+// handleLBMode is the header phase of the LB path: filter, publish,
+// continue. It never touches the body -- the token count and the image
+// flag behind `contextTokens` / `hasImage` arrive in the router's request
+// context in filter state (measure.go), and a request without them is simply
+// not measured,
+// which makes those conditions not match (fail-open to the full pool).
+// Nothing is paused, so the chain below runs in the same header phase.
 //
 // Ordering on a fallback (redirect re-entry) pass, each stage narrowing the
 // next: exclude every ATTEMPTED cluster (the accumulated x-gpustack-lb-tried
@@ -44,7 +49,12 @@ func contextOnHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 // apply.
 func handleLBMode(ctx wrapper.HttpContext, config Config) types.Action {
 	ctx.DontReadRequestBody()
+	return decideLB(ctx, config, readRequestMeasurements())
+}
 
+// decideLB is the decision itself. Every return value is an action on the
+// header iteration.
+func decideLB(ctx wrapper.HttpContext, config Config, m requestMeasurements) types.Action {
 	// A pinned job follow-up is not new work, so the two stages that exist
 	// to move NEW work around do not apply to it:
 	//
@@ -111,7 +121,7 @@ func handleLBMode(ctx wrapper.HttpContext, config Config) types.Action {
 	// config.candidates itself when no group matches, so an unmatched
 	// request is literally the same code path as before this feature.
 	if len(config.groups) > 0 {
-		config.candidates = applyRouteGroups(config, clientModel)
+		config.candidates = applyRouteGroups(config, clientModel, m)
 	}
 
 	// The tier split runs AFTER the rule narrowing: a rule's verdict
@@ -208,10 +218,12 @@ func handleLegacyMode(ctx wrapper.HttpContext, config Config) types.Action {
 }
 
 func contextOnBody(ctx wrapper.HttpContext, config Config, body []byte) types.Action {
-	// In LB mode DontReadRequestBody is already in effect so this should never
-	// be called; if it somehow is, pass through and never rewrite -- rewriting
-	// is the finisher's job.
-	if config.lbMode || len(body) == 0 {
+	// In LB mode the header phase never paused for the body (see
+	// handleLBMode), so an arrival here should not happen; pass through.
+	if config.lbMode {
+		return types.ActionContinue
+	}
+	if len(body) == 0 {
 		return types.ActionContinue
 	}
 	contentType, _ := ctx.GetContext(ctxKeyCtxContentType).(string)

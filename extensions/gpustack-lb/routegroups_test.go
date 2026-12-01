@@ -93,18 +93,18 @@ func TestEvaluateRouteGroupsMatching(t *testing.T) {
 		"x-api-key":       "sk-vip-001",
 	}
 	getter := func(n string) string { return hdrs[n] }
-	if r, ok := evaluateRouteGroups(groups, "deepseek-r1-distill", getter, 0, false); !ok || r.targets[0] != "t1" {
+	if r, ok := evaluateRouteGroups(groups, "deepseek-r1-distill", getter, requestMeasurements{}); !ok || r.targets[0] != "t1" {
 		t.Errorf("vip group: targets=%v matched=%v, want [t1] true", r.targets, ok)
 	}
 	// Model does not match -> falls through to group 1 only if long enough.
-	if _, ok := evaluateRouteGroups(groups, "gpt-4o", getter, 100, true); ok {
+	if _, ok := evaluateRouteGroups(groups, "gpt-4o", getter, requestMeasurements{length: 100, hasLength: true}); ok {
 		t.Errorf("short gpt-4o request matched a group; want no match (full pool)")
 	}
-	if r, ok := evaluateRouteGroups(groups, "gpt-4o", getter, 100000, true); !ok || r.targets[0] != "t3" {
+	if r, ok := evaluateRouteGroups(groups, "gpt-4o", getter, requestMeasurements{length: 100000, hasLength: true}); !ok || r.targets[0] != "t3" {
 		t.Errorf("long gpt-4o: targets=%v matched=%v, want [t3] true", r.targets, ok)
 	}
 	// Missing headers: group 0 fails, and without a length group 1 does too.
-	if _, ok := evaluateRouteGroups(groups, "deepseek-r1", noHeaders, 0, false); ok {
+	if _, ok := evaluateRouteGroups(groups, "deepseek-r1", noHeaders, requestMeasurements{}); ok {
 		t.Errorf("no headers, no length: want no match")
 	}
 }
@@ -113,15 +113,15 @@ func TestEvaluateRouteGroupsLengthSemantics(t *testing.T) {
 	groups := lbConfig(t, threeTargets).groups
 
 	// A length condition without a measurement never matches.
-	if _, ok := evaluateRouteGroups(groups, "whatever", noHeaders, 0, false); ok {
+	if _, ok := evaluateRouteGroups(groups, "whatever", noHeaders, requestMeasurements{}); ok {
 		t.Errorf("no measurement matched the min-length group")
 	}
 	// Exactly at min counts (>= semantics).
-	if r, ok := evaluateRouteGroups(groups, "whatever", noHeaders, 65536, true); !ok || r.targets[0] != "t3" {
+	if r, ok := evaluateRouteGroups(groups, "whatever", noHeaders, requestMeasurements{length: 65536, hasLength: true}); !ok || r.targets[0] != "t3" {
 		t.Errorf("length == min did not match: %v %v", r.targets, ok)
 	}
 	// Below min does not.
-	if _, ok := evaluateRouteGroups(groups, "whatever", noHeaders, 65535, true); ok {
+	if _, ok := evaluateRouteGroups(groups, "whatever", noHeaders, requestMeasurements{length: 65535, hasLength: true}); ok {
 		t.Errorf("length = min-1 matched")
 	}
 }
@@ -130,7 +130,7 @@ func TestEvaluateRouteGroupsCatchAll(t *testing.T) {
 	raw := `{"candidates":[{"cluster":"a","targetId":"t1"},{"cluster":"b","targetId":"t2"}],
 		"groups":[{"name":"fallback","match":{},"targets":["t2"]}]}`
 	groups := lbConfig(t, raw).groups
-	if r, ok := evaluateRouteGroups(groups, "", noHeaders, 0, false); !ok || r.targets[0] != "t2" {
+	if r, ok := evaluateRouteGroups(groups, "", noHeaders, requestMeasurements{}); !ok || r.targets[0] != "t2" {
 		t.Errorf("empty match should always hit: %v %v", r.targets, ok)
 	}
 }

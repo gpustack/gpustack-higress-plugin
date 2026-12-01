@@ -224,6 +224,9 @@ defaultConfig:
                          # depend on the default
   health:
     failOpen: true       # the global config location; matchRules inherit it
+  # contextTokens / hasImage need no config here: the estimate arrives in the
+  # gpustack_request_context filter state from gpustack-generic-proxy-router
+  # (its tokenEstimation block, see below); this role only reads it.
 matchRules:
   - ingress: [ai-route-route-2.internal]
     config:
@@ -255,6 +258,18 @@ matchRules:
       # length condition does not match. See
       # designs/request-tagging-and-route-rules.md for the full contract.
       #
+      # contextTokens is the same condition on the estimated token count of
+      # the request text instead of its bytes (BPE over o200k_base, times the
+      # router's tokenEstimation.ratio), and hasImage routes on whether the
+      # request carries image parts (image_url / input_image / image). Both are
+      # measured by gpustack-generic-proxy-router 1.3.0+ by default and
+      # published in the request context (filter state); this role never
+      # reads the body. Requests the router did not
+      # measure (path-driven unless opted in, non-JSON, over its size gate) are
+      # "no measurement" and match neither. A group that sets both
+      # contextLength and contextTokens is evaluated on bytes only (works
+      # everywhere), with a warning at config time.
+      #
       # A group's `name` IS its selector: it narrows to the candidates whose
       # `groups` list that name. Required, and unique by last-wins — a
       # redefinition replaces the earlier one in place, so the list order
@@ -274,6 +289,12 @@ matchRules:
       #   - name: long-context
       #     match:
       #       contextLength: {min: 65536}
+      #   - name: long-prompt
+      #     match:
+      #       contextTokens: {min: 32000}    # estimated prompt tokens
+      #   - name: vision
+      #     match:
+      #       hasImage: true                 # false is also a condition: "no vision"
       # health.failOpen is inherited from defaultConfig; only write it to turn
       # it off for this route alone:
       # health:
@@ -333,11 +354,139 @@ used for *ranking* (least-load, penalty) only, and the candidate's cap itself
 is published on the wire (`maxRunningRequests` on `Candidate`) for the
 finisher's reserve.
 
+#### Token estimation for `contextTokens`
+
+`contextTokens` compares the request's **estimated** prompt tokens against
+`min` / `max`, the way `contextLength` compares its bytes. The estimate is a
+real byte-pair encoding of the request text over OpenAI's `o200k_base`
+vocabulary -- messages, system / instructions, tool schemas, Anthropic
+`tool_use` / `tool_result`, Responses-API `input`, legacy `prompt`, embeddings
+`input`, rerank `query` / `documents` -- times a per-deployment `ratio`.
+
+**This role does not compute it.** The measurement is taken by
+`gpustack-generic-proxy-router` (AUTHN/900, requires **1.3.0+**), the one
+filter on the chain that reads the body anyway to find the model name, and
+published in the request context it writes to filter state
+(`gpustack_request_context`, alongside the body length and model name it has
+always carried; the `wire` package documents the contract):
+
+| field | set when | meaning |
+| --- | --- | --- |
+| `estimatedTokens` | a count was produced | `ceil(o200k_base count × ratio)` |
+| `hasImage` | the body was examined | image content parts present (`true` / `false`) |
+
+`handleLBMode` reads them (`measure.go`) and never pauses for the body. An
+absent field means **no measurement**: the condition does not match, which
+routes to the full pool -- fail-open, never a block. This is what a request
+gets when the router did not buffer it (a path-driven request unless the
+router's `tokenEstimation.bufferPathDriven` is on), the body is not JSON or
+not a recognised shape, or it is over the router's
+`tokenEstimation.maxBodyBytes`. Filter state rather than a header, like the
+rest of the context: it cannot be forged by the client, never reaches the
+upstream, and needs no cleanup pass.
+
+Why a vocabulary and not bytes-per-token: a heuristic is wrong by a
+*different* factor for prose (+13%), code (−19%) and JSON (−8%) against the
+real count, so no single ratio fixes it; BPE's error against the served
+model is roughly one constant per model, which is exactly what one ratio
+corrects. Measure the constant once from `gpustack-token-usage`'s
+`estimated_input_token` versus the upstream `input_token` on
+`completed: true` traffic and set the router's `ratio` to their median
+quotient. (The alternative, a tokenizer-free calibrator, was measured once
+against this count on a Chinese dialogue corpus plus English prose and code:
+uncalibrated it over-counts Chinese by 14–42%, and even trained on ~500 real
+requests it stays ~4% mean / ~8% p90 off, and needs a per-model feedback loop
+the gateway does not have. The benchmark was not kept.)
+
+Images are **not** tokenised (their cost is model-specific and their base64
+bytes would swamp the count); they are counted as parts and exposed as the
+`hasImage` condition instead, which is what a "vision pool" wants.
+
+##### Body copies and capacity planning
+
+Two multipliers decide what the gateway costs in memory, and neither is
+visible in a group's config.
+
+**Workers.** Envoy's `--concurrency` is set by pilot-agent to the container's
+CPU limit (rounded up; 2 when no limit is set) unless overridden through
+`mesh.defaultConfig.concurrency` in `higress-config`. Every plugin runs **one
+wasm VM per worker**. Two plugins estimate -- the router and
+`gpustack-token-usage` -- and both use the same estimator
+(`gpustack-generic-proxy-router/tokenizer`, shared through a module
+replace), whose vocabulary is static tables (`tokenizer/flatbpe`): ~3 MB of
+module data copied into each VM's linear memory at instantiation, nothing on
+the heap, no load time, nothing to reload on a rebuild. The map-based loader
+this replaced cost ~65 MB of heap and ~420 ms per worker VM, per plugin --
+with 16 workers that was 2 GB per replica; it is now a rounding error, and
+the body-copy accounting above is the whole memory story.
+
+Both plugins rebuild their VM (1000 requests / 200 MiB); that policy is
+about the body-copy churn, and a rebuild touches no vocabulary -- it is
+static data. The context role carries none either.
+
+**Request-body copies.** Every filter that buffers the body takes **one copy
+per in-flight request into each of its worker VMs**, up to its
+`maxBodyBytes` (router, finisher and token-usage: 100 MiB each for the
+request; token-usage also buffers the *response* up to 10 MiB × 2). The peak
+is therefore roughly
+
+```
+Σ_plugin  workers × max_concurrent_requests × min(body_size, cap)
+```
+
+The **routing** chain reads the body at most **twice** now: the router
+(body-driven requests) and the finisher (model rewrite). The finisher skips
+its copy when the rewrite would change nothing -- the router publishes the
+body's model name and the field it read it from
+(`wire.RequestContext.BodyModel` / `BodyModelKey`), and the finisher compares
+both with its own `modelKey` and the chosen candidate's; equal means
+`DontReadRequestBody`. On a route without a model mapping that is every
+request, so a 50 MB multimodal body costs **one** routing copy instead of
+three before this moved up -- the context role's copy is gone, the finisher's
+is conditional. Never on a fallback pass: the previous pass may have
+rewritten the body already. `gpustack-token-usage` is not part of that count:
+it takes its own copy (model, stream options and its own estimate text), so
+with it enabled a rewritten request holds three copies per worker VM and a
+skipped one two; budget for it above. The router's own copy is bounded by
+its rebuild policy, and its *measurement* is bounded by
+`tokenEstimation.maxBodyBytes` (optional, unset by default): when set, a
+larger body is not examined, which also means the encode never runs on it.
+
+Guidance for memory-constrained or multimodal deployments:
+
+- A `contextTokens` / `hasImage` group costs this plugin **nothing** extra
+  now; what it costs is the router's encode, which by default runs on every
+  body-driven request on its `enableOnPathSuffix` paths (measurement is on
+  out of the box there, with no per-route switch: the router is itself the
+  routing; `tokenEstimation: null` on the router turns it off). A few ms
+  per typical chat prompt, ~8.6x the native time in V8 (52 ms per 64 KiB of
+  mixed prose), on the Envoy worker thread; the tokenizer's 4 MiB text cap
+  is the per-request ceiling, and the router's optional
+  `tokenEstimation.maxBodyBytes` (unset by default) can lower it.
+- Multimodal bodies over `tokenEstimation.maxBodyBytes` are not measured, so
+  a `hasImage` group cannot route them; use `contextLength` (measured by the
+  router from the length, costs nothing) for those routes.
+- Pin `mesh.defaultConfig.concurrency` rather than letting it float with the
+  CPU limit, so the worker multiplier is a number you chose.
+- Watch `wasm.envoy.wasm.runtime.v8.plugin.higress-system.gpustack-model-router.worker_N.memory_size`
+  and the `gpustack-lb` one alongside `kubectl top pod`: the finisher has no
+  rebuild policy (a rebuild window answers 503 and resets the round-robin
+  cursor), so its number only ever rises -- which is why the skip above
+  matters more than any threshold.
+- token-usage rebuilds its VM at 200 MiB (`WithRebuildMaxMemBytes`); with the
+  vocabulary as static tables there is no ~65 MB resident to budget around
+  and a rebuild reloads nothing.
+- The remaining vocabulary option not implemented, should the ~3 MB of module
+  data ever matter: token lengths as one byte with the offsets table built
+  by a prefix sum at start-up (−600 KB of binary for <1 ms and 800 KB of
+  heap per VM).
+
 #### What matchRules inherit
 
 `mode` and `health.failOpen` are **deployment-level** knobs: put them in
 `defaultConfig` and matchRules inherit them when silent, override them when not.
-Nothing else is inherited -- `candidates` / `modelMappers` / `modelMapping` are
+Nothing else is inherited --
+`candidates` / `modelMappers` / `modelMapping` are
 per-route by definition, and inheriting them is dangerous rather than
 convenient: a `candidates` in defaultConfig would turn every route not listed in
 matchRules into an LB route, and a `modelMapping` there would silently rewrite
@@ -1013,3 +1162,14 @@ The route-target headers follow the same split (`routetarget.go`): the service
 segment derivation and the config parse / matchRules inheritance
 are pure and tested; `writeRouteTargetHeaders` is the thin
 host-call shell over them and is out of unit-test scope.
+
+The context-measured group conditions follow it too (`measure.go`):
+`measurementsFromContext` (absent / malformed / measured-as-zero) and the
+`contextTokens` / `hasImage` evaluation, including the byte-over-token
+precedence and its warning, are pure and tested; `readRequestContext` /
+`readRequestMeasurements` are the host-call shell. The estimator itself lives in
+`gpustack-generic-proxy-router/tokenizer` (shared with gpustack-token-usage;
+this binary does not import it) and is tested
+there against known tokenisations, every request / response shape it reads,
+the 4 MiB cap, and the strict config validation. The finisher's no-rewrite
+skip is `needsRewrite` + `routerBodyModel`.

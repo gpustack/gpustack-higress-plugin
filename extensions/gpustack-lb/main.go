@@ -5,6 +5,9 @@
 //	mode: context   AUTHN/340  read config -> filter -> publish the candidate
 //	                           set into filter state. On non-LB routes it
 //	                           degrades to model-mapper's existing behaviour.
+//	                           Stays in the header phase except when a group
+//	                           needs a body measurement (contextTokens /
+//	                           hasImage, see measure.go).
 //	  ↓ capability band (session-affinity 336 / prefix 333 (enterprise) /
 //	    least-load 330 / decision-service 328) each appends a scored opinion
 //	mode: finisher  AUTHN/325  weighted sum -> pick a candidate -> write the
