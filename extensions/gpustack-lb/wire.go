@@ -33,7 +33,8 @@ const (
 	FilterStateCandidates = wire.FilterStateCandidates
 	FilterStateRanks      = wire.FilterStateRanks
 
-	// FilterStateRequestContext: request measurements (body length) written
+	// FilterStateRequestContext: request measurements (body length, the model
+	// name the body carries) written
 	// by generic-proxy-router upstream in the chain; see wire.go.
 	FilterStateRequestContext = wire.FilterStateRequestContext
 
