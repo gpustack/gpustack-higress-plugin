@@ -58,6 +58,10 @@ type PluginConfig struct {
 	autoRoutingEnabled bool
 	autoRoutingDefault string
 	autoRoutingRules   []AutoRoutingRule
+	// tokenEstimation: whether and for which targets the request is measured
+	// for gpustack-lb's contextTokens / hasImage conditions (measure.go).
+	tokenEstimation tokenEstimationConfig
+
 	// maxBodyBytes caps how many bytes envoy will buffer of the request body
 	// before returning 413. The body is buffered (not streamed) because the
 	// wasm-go wrapper's streaming path resumes header iteration after each
@@ -162,6 +166,13 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 	} else {
 		config.maxBodyBytes = defaultMaxBodyBytes
 	}
+
+	te, err := parseTokenEstimation(json)
+	if err != nil {
+		return err
+	}
+	config.tokenEstimation = te
+	warmTokenEstimation(te)
 
 	enableOnPathSuffix := json.Get("enableOnPathSuffix")
 	if enableOnPathSuffix.Exists() {
@@ -385,7 +396,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		// large upload the first upstream already accepted.
 		if t, terr := proxywasm.GetHttpRequestHeader("x-higress-target-cluster"); terr == nil && t != "" {
 			if cl, clerr := proxywasm.GetHttpRequestHeader("content-length"); clerr != nil || cl == "" {
-				proxywasm.LogInfof("%s: LB fallback re-entry pass (%s), length-only body pass", pluginName, v)
+				proxywasm.LogInfof("%s: LB fallback re-entry pass (%s), length-only body pass (measures the body when configured)", pluginName, v)
 				ctx.SetContext(ctxKeyFallbackPass, true)
 				if !ctx.HasRequestBody() {
 					ctx.DontReadRequestBody()
@@ -395,6 +406,20 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 				return types.HeaderStopIteration
 			}
 			proxywasm.LogInfof("%s: LB fallback re-entry pass (%s), intact Content-Length, passing through", pluginName, v)
+			// The finisher removed the pass-1 measurement headers and filter
+			// state does not survive the redirect, so a token/image condition
+			// on the fallback tier would see nothing. Re-measure when the
+			// body is bounded by Content-Length within the gate (the gate is
+			// what keeps the buffer limit off larger uploads).
+			path, _ := proxywasm.GetHttpRequestHeader(":path")
+			if idx := strings.Index(path, "?"); idx != -1 {
+				path = path[:idx]
+			}
+			ct, _ := proxywasm.GetHttpRequestHeader("content-type")
+			if shouldBufferForMeasurement(config, matchPathSuffix(path, config.enableOnPathSuffix), baseMediaType(ct), ctx.HasRequestBody(), false) {
+				proxywasm.LogInfof("%s: LB fallback re-entry pass (%s), buffering to measure the body", pluginName, v)
+				return armMeasurementOnly(ctx, config)
+			}
 		} else {
 			proxywasm.LogInfof("%s: legacy fallback pass (%s), passing through", pluginName, v)
 		}
@@ -490,6 +515,11 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		if t := config.aliasNameMapping[route]; matched && t != "" {
 			proxywasm.LogInfof("%s: path-driven HIT id=%q → %q (headers only)", pluginName, id, t)
 			writeRoutingHeaders(config, t)
+			if shouldBufferForMeasurement(config, matchPathSuffix(suffixPath, config.enableOnPathSuffix), mediaType, hasBody, true) {
+				// Opt-in measurement of a path-driven request (measure.go):
+				// pause for the body only to count it; nothing is rewritten.
+				return armMeasurementOnly(ctx, config)
+			}
 			ctx.DontReadRequestBody()
 			return types.ActionContinue
 		}
@@ -581,7 +611,16 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 	// no rewrite, no routing headers. The finisher rewrites the body for
 	// whichever candidate it re-selects.
 	if fb, _ := ctx.GetContext(ctxKeyFallbackPass).(bool); fb {
-		publishRequestLength(body, nil)
+		// No BodyModel: the previous pass may have rewritten the body. The
+		// measurement is retaken: filter state does not survive the redirect.
+		publishRequestContext(config, body, nil, "", measureRequest(config, body))
+		return types.ActionContinue
+	}
+	if mo, _ := ctx.GetContext(ctxKeyMeasureOnly).(bool); mo {
+		// Paused for the body only to measure it (path-driven opt-in, or a
+		// fallback pass with an intact Content-Length): publish and count,
+		// touch nothing else. The routing header is already written.
+		publishRequestContext(config, body, nil, bodyModelOf(config, body), measureRequest(config, body))
 		return types.ActionContinue
 	}
 	if armed, _ := ctx.GetContext(ctxKeyBodyDriven).(bool); !armed {
@@ -609,7 +648,11 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 			out = nil
 		}
 	}
-	publishRequestLength(body, out)
+	final := body
+	if out != nil {
+		final = out
+	}
+	publishRequestContext(config, body, out, bodyModelOf(config, final), measureRequest(config, final))
 	return types.ActionContinue
 }
 
@@ -622,13 +665,27 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 // run yet, so the property is always visible to them.
 //
 // final is nil when no rewrite happened (or the rewrite failed): the
-// length is then the assembled body we received.
-func publishRequestLength(body, final []byte) {
+// length is then the assembled body we received. bodyModel is the model name
+// the final body carries (JSON only, empty otherwise): the finisher reads it
+// to skip its own body copy when its rewrite would change nothing. m is the
+// token / image measurement for gpustack-lb's context role (measure.go); its
+// absent parts stay unset so "not measured" survives the round trip.
+func publishRequestContext(config PluginConfig, body, final []byte, bodyModel string, m measurement) {
 	n := int64(len(body))
 	if final != nil {
 		n = int64(len(final))
 	}
-	data, err := json.Marshal(wire.RequestContext{LengthBytes: &n})
+	rc := wire.RequestContext{LengthBytes: &n, BodyModel: bodyModel}
+	if bodyModel != "" {
+		rc.BodyModelKey = config.modelKey
+	}
+	if m.hasTokens {
+		rc.EstimatedTokens = &m.tokens
+	}
+	if m.hasImage {
+		rc.HasImage = &m.image
+	}
+	data, err := json.Marshal(rc)
 	if err != nil {
 		proxywasm.LogWarnf("%s: marshal request context failed: %v", pluginName, err)
 		return

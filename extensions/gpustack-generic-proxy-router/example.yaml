@@ -113,6 +113,43 @@ spec:
     #       model: "qwen-vl"
 
     # --------------------------------------------------------------
+    # Request measurement for gpustack-lb's `contextTokens` / `hasImage`
+    # group conditions (1.3.0+). ON BY DEFAULT: while the body is in this
+    # VM for the model lookup, count its text (BPE over o200k_base) and
+    # note its image parts, so a route that configures such a group needs
+    # nothing else. Everything is published in the filter state
+    # gpustack_request_context (the context the LB band already reads the
+    # body length from), on paths matching enableOnPathSuffix -- the same
+    # list that gates body-driven routing; measurement rides on routing,
+    # there is no per-model switch:
+    #   estimatedTokens: "<int>"  ceil(o200k_base count x ratio);
+    #                             only when a count was produced
+    #   hasImage: true | false    only when the body was examined
+    #   (lengthBytes and bodyModel are written there as before)
+    # Filter state, not a header: nothing to forge, nothing to strip before
+    # the upstream, no cleanup pass.
+    # Absent field = not measured = the condition does not match (fail-open).
+    # Not measured: multipart, non-JSON, unrecognised shape, over
+    # maxBodyBytes, path-driven unless bufferPathDriven, encoding failure.
+    # Cost: the encode runs on the Envoy worker thread for every body-driven
+    # request, a few ms for a typical chat prompt (~8.6x native in V8: 52 ms
+    # per 64 KiB of mixed prose); text is counted up to the tokenizer's
+    # 4 MiB cap, which is the per-request ceiling. The vocabulary is static
+    # tables in the module (~3 MB), nothing to load.
+    # maxBodyBytes is optional and unset by default (the body of every
+    # body-driven request is read anyway; a default gate would only exclude
+    # requests nobody asked to exclude). When set, bodies above it are not
+    # measured. `tokenEstimation: null` (or `encoding: null`) turns the
+    # whole thing off for a deployment that runs no such group.
+    # --------------------------------------------------------------
+    # tokenEstimation:
+    #   encoding: o200k_base   # null = measurement off
+    #   ratio: 1.0
+    #   maxBodyBytes: 1048576
+    #   bufferPathDriven: false
+
+
+    # --------------------------------------------------------------
     # Self-routing video job IDs. Deployment-level like aliasNameMapping:
     # nothing here is per-route, so it belongs in defaultConfig and not in
     # matchRules. Which routes take part is decided by aliasNameMapping
