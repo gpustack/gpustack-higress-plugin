@@ -32,6 +32,14 @@ spec:
     # response buffer and the gzip-decoded size to guard against OOM and zip
     # bombs. Over-cap bodies are not tracked for usage. Default 10485760 (10MiB).
     # maxResponseBodyBytes: 10485760
+    # Optional: the proxy's own token estimate (estimated_input_token /
+    # estimated_output_token on the report): a real BPE count over o200k_base
+    # of the request text and of the generated text, times ratio. On by
+    # default; turn it off with `encoding: null`. The vocabulary is static
+    # tables in the module (~3 MB, nothing on the heap, nothing to load).
+    # tokenEstimation:
+    #   encoding: o200k_base   # null = estimation off
+    #   ratio: 1.0
     # Optional: metrics-report endpoint.
     # endpoint:
     #   service_name: gpustack-server.gpustack.svc.cluster.local

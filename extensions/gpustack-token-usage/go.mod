@@ -3,6 +3,7 @@ module github.com/gpustack/gpustack-higress-plugins/extensions/gpustack-token-us
 go 1.24.4
 
 require (
+	github.com/gpustack/gpustack-higress-plugins/extensions/gpustack-generic-proxy-router v0.0.0-00010101000000-000000000000
 	github.com/higress-group/proxy-wasm-go-sdk v0.0.0-20251103120604-77e9cce339d2
 	github.com/higress-group/wasm-go v1.0.10-0.20260120033417-1c84f010156d
 	github.com/tidwall/gjson v1.18.0
@@ -15,3 +16,16 @@ require (
 	github.com/tidwall/pretty v1.2.1 // indirect
 	github.com/tidwall/resp v0.1.1 // indirect
 )
+
+// The tokenizer package lives under gpustack-generic-proxy-router, which
+// measures the request for gpustack-lb's contextTokens condition; this
+// plugin estimates the same request with the same estimator, and a second
+// copy is how two estimates of one request drift apart. See the header of
+// gpustack-generic-proxy-router/tokenizer.
+//
+// gpustack-lb is replaced too: the router module requires it for the wire
+// contract, and a dependency's own replace directives do not apply to its
+// consumers.
+replace github.com/gpustack/gpustack-higress-plugins/extensions/gpustack-generic-proxy-router => ../gpustack-generic-proxy-router
+
+replace github.com/gpustack/gpustack-higress-plugins/extensions/gpustack-lb => ../gpustack-lb

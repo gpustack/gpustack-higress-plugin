@@ -85,6 +85,21 @@ requestIDResponseHeader: X-GPUStack-Request-Id
 # inflates without limit). A response exceeding the cap is simply not tracked
 # for usage — traffic is never blocked. Default: 10485760 (10 MiB).
 maxResponseBodyBytes: 10485760
+
+# Optional: the proxy's own token estimate, reported as estimated_input_token
+# / estimated_output_token. A real BPE count over OpenAI's o200k_base
+# vocabulary of the request text (messages / system / tools / input / prompt /
+# query+documents) and of the generated text, times `ratio`. Enabled by
+# default: the body is already buffered for the model name, the count runs at
+# report time (off the latency path), and the vocabulary is static tables in
+# the module (~3 MB of data segment, nothing on the heap, nothing to load --
+# shared with the router's estimator, see gpustack-generic-proxy-router/
+# tokenizer/flatbpe). Set encoding to null to drop the fields entirely.
+tokenEstimation:
+  encoding: o200k_base   # the only vocabulary compiled in; any other name disables estimation (warning), never a load error;
+                         # null = estimation off (there is no separate enabled flag)
+  ratio: 1.0             # ceil(raw count x ratio): calibrate against upstream input_token on
+                         # completed=true traffic (e.g. 0.8 if the model tokenizes 20% cheaper)
 ```
 
 Recommended priority: `400`  
@@ -212,6 +227,8 @@ User ID and access key are read from the `x-mse-consumer` request header, which 
   "completed": true,
   "output_chunk_count": 87,
   "request_content_bytes": 2048,
+  "estimated_input_token": 498,
+  "estimated_output_token": 103,
   "started_at": 1746518400123,
   "completed_at": 1746518402456,
   "ttft_ms": 123,
@@ -235,6 +252,8 @@ User ID and access key are read from the `x-mse-consumer` request header, which 
 | `completed` | yes | `true` iff the response reached its normal terminus — independent of whether any tokens were emitted. Set when the body callback observes `endOfStream=true` (covers SSE streams and non-streaming JSON), or when the body-skip fast path (TTS/STT/image) observed a 2xx upstream status. `false` indicates a mid-stream client disconnect or upstream reset. Crucially: a TTS request that completes normally has all token fields `0` but `completed: true`; an LLM stream cut mid-flight also has token fields `0` but `completed: false`. |
 | `output_chunk_count` | yes (may be `0`) | Number of streaming delta chunks observed with non-empty content. Always populated; useful for output-token estimation when `completed=false` and for calibrating the `chunks → tokens` ratio when `completed=true`. |
 | `request_content_bytes` | yes (may be `0`) | Sum of `messages[].content`, `input[].content`, and top-level `system` text-block byte lengths from the request. Excludes images / audio / file blocks. `0` for unrecognized request shapes (e.g. multipart/form-data). |
+| `estimated_input_token` | when estimated | The proxy's own BPE count of the request text (`tokenEstimation`: o200k_base by default, times `ratio`). Same fields as `request_content_bytes` reads plus tool schemas, Anthropic `tool_use` / `tool_result`, `prompt`, rerank `query` / `documents`. **Not the upstream's number** — it sits beside `input_token`, never replaces it. Absent when estimation is off, the body was not a recognised text shape (multipart, TTS), the text passed the 4 MiB cap (a prefix count would be a lower bound, so it is refused instead), or the encoder failed. |
+| `estimated_output_token` | when estimated | The same count over the **generated** text: streaming deltas accumulated across the stream and counted once at the end (BPE merges across chunk boundaries, so a per-chunk sum would over-count by ~one token per chunk), or the non-streaming body's `choices[].message` / Anthropic `content[]` / Responses `output[]` text. Absent when estimation is off, no response text was seen (upstream error, TTS/embeddings), the body exceeded `maxResponseBodyBytes`, or the generated text passed the 4 MiB text cap (a prefix would under-count). |
 | `started_at` / `completed_at` | yes | UnixMilli wall-clock stamps at request entry (after path/cluster filtering) and at report dispatch. Both are emitted because request-rate accounting attributes events at start (e.g. QPS / `QueryLimits`) while token-rate accounting attributes events at completion (e.g. `TokenLimits` / calendar `TokenQuota`); a stream that crosses a calendar boundary lands in the period it ends in. |
 | `ttft_ms` | streaming only | Milliseconds from request entry to the **first response body chunk**. The same value the client is handed as `usage.time_to_first_token_ms`; see the caveat under [Locating a request](#locating-a-request). Omitted on the non-streaming path, which never sees intermediate chunks. There is deliberately no `duration_ms` beside it — `completed_at - started_at` is the request duration, and a third number would only be one that can disagree with them. |
 | `request_id` | when Envoy generated one | Envoy's `x-request-id`, captured at request entry. Present regardless of endpoint or outcome. **Not unique per report** — see below. |
@@ -290,17 +309,17 @@ Requests that never reached an upstream — e.g. rejected by `gpustack-rate-limi
 
 **Downstream contract for `completed: false`**
 
-The proxy never applies estimation ratios — those are content-type and tokenizer specific and belong in the billing service. Recommended fallback strategy on the consumer side:
+The proxy never folds an estimate into `input_token` / `output_token` / `total_token` — those are what the upstream reported, and a consumer must be able to tell measured from estimated. It does offer its own estimate beside them (`estimated_input_token` / `estimated_output_token`, see `tokenEstimation`), which is the recommended fallback. Recommended strategy on the consumer side:
 
 | Field | Strategy when `completed: false` |
 | --- | --- |
-| `input_token` | If non-zero (Anthropic case), trust it. Otherwise apply a per-tenant, per-model byte→token ratio to `request_content_bytes` (calibrate from your own `completed: true` history; English text is roughly `bytes / 4`, Chinese is closer to `bytes / 2`, code is closer to `bytes / 3`). |
-| `output_token` | Apply a per-model `chunks → tokens` ratio to `output_chunk_count` (OpenAI-style streams emit roughly one token per chunk; speculative decoding can emit several at once but the deviation is bounded). |
-| `total_token` | Sum of the two estimates. |
+| `input_token` | If non-zero (Anthropic case), trust it. Otherwise use `estimated_input_token` when present; fall back to a per-tenant, per-model byte→token ratio over `request_content_bytes` only when it is absent (English text is roughly `bytes / 4`, Chinese is closer to `bytes / 2`, code is closer to `bytes / 3`). |
+| `output_token` | Use `estimated_output_token` when present (the generated text is counted as it streamed, so a mid-stream cancel still has the tokens emitted so far). Otherwise apply a per-model `chunks → tokens` ratio to `output_chunk_count` (OpenAI-style streams emit roughly one token per chunk; speculative decoding can emit several at once but the deviation is bounded). |
+| `total_token` | Sum of the two. |
 | `input_cached_token` | Trust if non-zero; otherwise leave at `0`. |
 | Billing policy | Some operators charge interrupted streams at 100% of the estimate (defends against cancel-to-evade abuse), some charge at 50%, some not at all. The proxy emits enough signal to support any of these — it does not pick one. |
 
-For both axes (input and output), recording the calibration table from your own `completed: true` traffic is significantly more accurate than any universal ratio. The proxy also emits `output_chunk_count` on `completed: true` requests precisely so this calibration is possible without a separate telemetry pipeline.
+Calibrating the estimate: `tokenEstimation.ratio` is the one knob. On `completed: true` traffic take the median of upstream `input_token / estimated_input_token` per model (the error is close to a constant per model vocabulary — a bytes heuristic's error instead varies with content type), and set `ratio` to it; the same vocabulary and ratio drive `gpustack-lb`'s `contextTokens` routing, so one calibration serves both. `request_content_bytes` and `output_chunk_count` remain on the report as the raw signals behind the older fallbacks above.
 
 ## Notes
 
@@ -308,6 +327,7 @@ For both axes (input and output), recording the calibration table from your own 
 - **`enableUsageOnPathSuffix`** controls which paths get `stream_options.include_usage: true` automatically injected into streaming request bodies. This is only needed for OpenAI-compatible APIs; Anthropic's `/messages` endpoint includes usage natively and is excluded from the default list.
 - Multipart/form-data requests (e.g. TTS audio generation) are supported: the `model` field is extracted from the form, and the binary response body is not processed.
 - If the response carries `Content-Type: application/json` despite `stream: true` in the request (e.g. an error response), the plugin treats it as non-streaming.
+- `tokenEstimation` (default on) adds `estimated_input_token` / `estimated_output_token` to every report whose request body is a recognised text shape. It is a real BPE count (`gpustack-generic-proxy-router/tokenizer`, shared with the lb plugin's `contextTokens` rule) — see Implementation Notes.
 
 
 ## Implementation Notes
@@ -336,5 +356,6 @@ Collects token usage stats from AI API responses. Key non-obvious behaviors:
 - Cluster name property (`cluster_name`) is parsed to extract model/provider IDs for metrics; requests whose cluster name doesn't match the expected format are skipped
 - **Two ids are reported so an operator can locate an audit row from what a caller has in hand.** `request_id` is Envoy's `x-request-id`, captured in `prepareMetrics`; it exists for every tracked request regardless of endpoint or outcome and matches the access log, which is what makes it the lookup key. Envoy does *not* return it downstream (`always_set_request_id_in_response` defaults to false), so `echoRequestID` writes it onto the response under `requestIDResponseHeader` (default `X-GPUStack-Request-Id`, `""` disables) — a distinct name because some upstreams set an `x-request-id` of their own on the response. That echo runs in the response-header phase, which also fires for a **local reply**, so a rate-limit 429 carries the header even though `reportMetrics` deliberately writes no row for it. `upstream_response_id` is the model's own id, probed by `upstreamResponseID` (pure, tested in [response_id_test.go](extensions/gpustack-token-usage/response_id_test.go)) at `id` → `response.id` → `message.id` → `request_id` and short-circuited once captured. **This plugin does not see raw provider bodies** — Higress sorts wasm plugins descending by priority for the request chain (`push_context.go`, `iPriority > jPriority`) and Envoy reverses that for encoder filters, so ai-proxy (priority 100) runs *ahead* of token-usage (400) on the response path and has already mapped qwen's `request_id` onto `id`. The `request_id` probe is a hedge for ai-proxy's `protocol: original` passthrough (supported, not emitted by gpustack today), ordered last so a converted body's own `id` wins. The probe is otherwise **deliberately shape-agnostic — do not gate it on the endpoint**: vLLM stamps an `id` on embeddings responses (`embd-…`, see `embeddingsBody()` in [decode_response_test.go](extensions/gpustack-token-usage/decode_response_test.go)) where OpenAI's shape has none, and that is the only id an embeddings call has to be located by. The string-type check is what bounds it instead, since gjson's `String()` renders a numeric `id`/`index` as a plausible fake.
 - **`ttft_ms` is on the report but measures the first response *chunk*, not the first token** — usually a role-only delta, or `event: response.created` on the Responses API. Kept that way on purpose: it is the same number the client already sees as `usage.time_to_first_token_ms`, and two figures under one name that disagree is worse than one that is slightly optimistic. Streaming only. **No `duration_ms` field**: `started_at`/`completed_at` are both on the wire and both stored, so a duration would only be a third number that can disagree with them.
+- **Token estimation (`tokenEstimation`) is a real BPE count, kept apart from the upstream numbers.** The estimator lives in `gpustack-generic-proxy-router/tokenizer` (imported through a local `replace`, like the LB plugins import `wire`) so this plugin and the lb's `contextTokens` rule estimate the same request identically; do not fork it. The flow: `processRequestBody` extracts the request text with `tokenizer.RequestText` into `RequestTextKey` (only a recognised shape — chat / messages / responses / completions / embeddings / rerank — is kept; multipart never is; nothing is collected at all without a reporting endpoint, since the report is the only consumer); output collection is independent of that recognition (a `/responses` continuation carrying only `previous_response_id` still gets an `estimated_output_token`), and an oversized SSE event the bufferer forwards verbatim marks the output as cut, so the estimate is omitted rather than published as a prefix; `accumulateOutputText` appends each streaming delta's text to `OutputTextKey` (`rewriteCompleteSSEEvents` calls it next to `countOutputDeltaChunk`), and the non-streaming path stores `tokenizer.ResponseText(body)` at end-of-stream; `reportMetrics` → `estimateTokens` (pure) counts both sides **once, at report time**, so the encode never sits on the request's latency path. Deltas are appended and counted once rather than per chunk because BPE merges across chunk boundaries (a per-chunk sum over-reports by ~one token per chunk). **Never fold the estimate into `input_token` / `output_token`** — a consumer must be able to tell measured from estimated; the `estimated_*` fields are `*int64` with `omitempty`, so "not estimated" and "estimated as 0" stay distinct. A tokenizer failure drops both fields and logs a warning, never reports zeros. With `n > 1` the choices are accumulated per choice index (`tokenizer.AppendDeltaEach` streaming, `tokenizer.ResponseTextEach` for a non-streaming body), all drawing on the one cap, and each is counted on its own, then summed, so fragments of different answers never merge. Text is capped at `tokenizer.MaxTextBytes` (4 MiB) on both sides; and either side past the cap is **refused** rather than counted from a prefix: no `estimated_input_token` for an input over the cap, no `estimated_output_token` when output text was dropped at the cap (`OutputTruncatedKey`). Images are never tokenised (only counted as parts, for lb's `hasImage`); the chat template's framing tokens are not reproduced — that is part of the per-model error `ratio` absorbs. The vocabulary is static tables in the module (`tokenizer/flatbpe`, ~3 MB of module data, nothing on the heap, nothing to load): it adds nothing to a rebuild and needs no per-worker budget. Capacity-wise what this plugin holds is its **request and response body copies** (the request copy is its own: model, stream options and the estimate text), see gpustack-lb's README under *Body copies and capacity planning*.
 
-Config fields: `realIPToHeader`, `enableOnPathSuffix`, `organizationIDHeader`, `requestIDResponseHeader`, `maxResponseBodyBytes`
+Config fields: `realIPToHeader`, `enableOnPathSuffix`, `organizationIDHeader`, `requestIDResponseHeader`, `maxResponseBodyBytes`, `tokenEstimation.encoding` (null = off) / `.ratio`
