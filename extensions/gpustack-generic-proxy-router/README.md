@@ -110,6 +110,7 @@ that equals no header (see `designs/request-tagging-and-route-rules.md`).
 | `maxBodyBytes` | int | No | `104857600` (100 MiB) | Envoy decoder buffer limit. Requests with body larger than this get 413 before the plugin runs. See [Memory considerations](#memory-considerations). |
 | `videoRegexes` | []object | No | - | Self-routing video job IDs. Each entry is `{regex, path}`; `regex` must name the capture groups `target` and `origin`, `path` is the upstream path template. Presence enables the video branch. See [Self-routing video job IDs](#self-routing-video-job-ids). |
 | `videoIdRewriteOnRouteNamePrefix` | []string | with `videoRegexes` | - | The response `id` is wrapped only when Envoy's `route_name` (namespace stripped) starts with one of these; the digits that follow are the route id. |
+| `tokenEstimation` | object \| null | No | **on** with the defaults below | Request measurement for gpustack-lb's `contextTokens` / `hasImage` group conditions. On by default; `null` turns it off. Keys: `encoding` (`o200k_base`; `null` = off), `ratio` (`1.0`), `maxBodyBytes` (unset), `bufferPathDriven` (`false`). See [Request measurement](#request-measurement-tokenestimation-130). |
 
 Default `enableOnPathSuffix`:
 
@@ -263,6 +264,123 @@ A full deployable example lives in [`example.yaml`](./example.yaml).
   passed through to the writer; only the `model` form-field's value is
   rewritten when a provider/model split applies.
 
+### Request measurement (`tokenEstimation`, 1.3.0+)
+
+This plugin is the chain's **only body reader for its own sake**, so it is
+also where the request is *measured* for gpustack-lb's `contextTokens` /
+`hasImage` group conditions. The context role (AUTHN/340) reads the result
+and never pauses for the body; the finisher removes the headers before the
+upstream.
+
+**What is written, per request** -- only on paths matching
+`enableOnPathSuffix`, the same list that gates body-driven routing:
+measurement rides on routing and has no switch of its own (no per-model
+list; this plugin *is* the per-model routing). It is **on by default**: a
+`contextTokens` / `hasImage` group works the moment it is configured on a
+route, with nothing to set on this deployment-level CR -- which the route's
+author may not even control. `tokenEstimation: null` (or `encoding: null`)
+turns it off for a deployment that runs no such group. Everything goes into
+the filter state `gpustack_request_context` (`wire.RequestContext`), the
+context the LB band already reads the body length from:
+
+| field | value | set when |
+| --- | --- | --- |
+| `lengthBytes` | the final body length | whenever this plugin buffered the body |
+| `bodyModel` | the model name the **final** body carries, after this plugin's own rewrite (JSON only) | same |
+| `estimatedTokens` | `ceil(o200k_base count of the request text × ratio)` | a count was produced |
+| `hasImage` | `true` / `false`: image content parts present or not | the body was examined |
+
+An absent field means **not measured**: multipart or non-JSON bodies, an
+unrecognised request shape, a body over `maxBodyBytes`, a path-driven
+request (unless `bufferPathDriven`), an encoding failure. The consumer reads
+it as "the condition does not match" -- the request goes to the full pool,
+never to an error. Filter state rather than a request header, like the rest
+of this context: it cannot be forged by the client, never reaches the
+upstream, and needs no cleanup pass. The contract is in `gpustack-lb/wire`.
+
+Recognised request shapes are the same list `gpustack-token-usage` reads:
+chat / messages / responses / completions / embeddings / rerank. Images are
+not tokenised; their parts are counted for `hasImage`.
+
+Lifecycle, in order:
+
+1. **Body-driven** requests (path in `enableOnPathSuffix`) are measured in
+   the body callback, after the model rewrite, and the whole context is
+   written once. Multipart is never measured.
+2. **Fallback re-entry** (internal redirect): filter state does not survive
+   the redirect, so the body is measured again whenever it is buffered on
+   that pass -- the
+   existing length-only pass (Content-Length dropped), or, new, a pass with
+   an intact Content-Length that is within `maxBodyBytes`. Bodies over the
+   gate are not measured on either pass, which is also what keeps the
+   buffer limit off uploads the first upstream already accepted.
+3. **Path-driven** requests are not read by this plugin at all, so they are
+   not measured -- unless `bufferPathDriven: true`, which pauses a JSON
+   request (path in `enableOnPathSuffix`, known Content-Length within the
+   gate) and measures it; nothing is rewritten, Content-Length stays. Off by
+   default: it adds a body copy to a path that had none.
+
+**Cost.** The vocabulary is static data in the module (`tokenizer/flatbpe`):
+the ranks as sorted tables and the pre-tokeniser as a scanner, no map to
+build and no regex to compile. "Loading" it is under a microsecond and 16
+bytes of heap, measured natively, against ~420 ms and ~75 MB per VM with the
+map-based loader this replaces -- so a VM rebuild costs nothing, and whether
+the load happens at configure time or on the first request no longer
+matters (it is still done at configure, so an encoder that cannot be built
+is reported there). An unknown `encoding` name never gets that far and is
+never an error: it turns estimation off with a warning, since a vocabulary
+name must not keep this VM -- routing included -- from loading. The encode
+itself is 3.3x faster natively than the map-based one (202 µs vs 672 µs for
+a 5.8 KB text, 16 allocations vs 7,829), and in V8 it runs at ~8.6x the
+native time (measured on a wasip1 build under Node 22: 52 ms for 64 KiB of
+mixed prose, against 6 ms natively) -- so a typical chat prompt of a few KiB
+costs a few ms of Envoy worker time per request, and a 4 MiB text (about a
+million tokens, the tokenizer's `MaxTextBytes` cap) on the order of a
+second. That is the same count gpustack-token-usage takes by default at
+report time; here it is on the latency path, which is what `maxBodyBytes`
+and the off switch are for. Text past `tokenizer.MaxTextBytes` (4 MiB) is
+**not counted** -- a prefix count would be a lower bound, which a
+`contextTokens` max rule cannot use -- so 4 MiB is also the cost ceiling per
+request. So is a single pre-token piece over 1 KiB (one run of letters,
+whose merge loop is quadratic in the piece): refused, request not measured.
+`tokenEstimation.maxBodyBytes` is
+**optional and unset by default**: this plugin reads the body of every
+body-driven request anyway, so a default gate would only exclude requests
+nobody asked to exclude. Set it where long prompts are rare and worker time
+matters more than routing them, or to keep multimodal bodies (mostly base64
+image) out of the encoder -- the images themselves are never tokenised, only
+counted, so this bounds the text, not the payload; a body over it is "not
+measured", so a `contextTokens` / `hasImage` group cannot route it. For the
+two paths where measurement itself triggers the buffering (path-driven
+opt-in, fallback re-entry) a known Content-Length is required and must stay
+within this plugin's own `maxBodyBytes` as well, so a measurement never
+turns into a 413.
+
+`ratio` is the per-deployment calibration against the served model's own
+vocabulary (see gpustack-lb's README for how to measure it from
+token-usage's `estimated_input_token` vs upstream `input_token`).
+
+The same callback publishes `bodyModel`, which lets the finisher skip its
+own body copy when its rewrite would change nothing (JSON only; never on a
+fallback pass, and only when the router read the same field the finisher
+would rewrite). Together with the measurement moving here, the **routing**
+filters read a request body at most twice (router, finisher-when-rewriting)
+instead of three times; `gpustack-token-usage` keeps a copy of its own (it
+extracts model, stream options and its own estimate text), so a deployment
+with it still holds two or three per multimodal request -- see gpustack-lb's
+*Body copies and capacity planning* for the budget.
+
+**Control-plane rendering (gpustack).** The router CR is deployment-level
+(`defaultConfig` only, no matchRules), and gpustack renders **no**
+`tokenEstimation` block unless the operator sets one in
+`gateway_plugin.gpustack-generic-proxy-router.config` -- the plugin's default
+(on, o200k_base, ratio 1.0) is what a route with a `contextTokens` /
+`hasImage` group gets out of the box. The block exists to tune (`encoding` /
+`ratio` / `maxBodyBytes` / `bufferPathDriven`) or to turn measurement off
+(`tokenEstimation: null`, rendered as `null`). Nothing per-route: which
+requests are measured follows `enableOnPathSuffix`, which gpustack already
+renders.
+
 ### Memory considerations
 
 Memory cost depends on which branch handles the request:
@@ -275,9 +393,20 @@ Memory cost depends on which branch handles the request:
   **2× `maxBodyBytes`** (envoy holds one copy in its decoder buffer, the
   wasm linear memory holds another when the callback reads it out).
 
+On top of the body copies comes the estimation vocabulary, which every VM
+now carries because measurement is on by default: with the flat tables
+(`tokenizer/flatbpe`) it is ~3 MB of static data in the module, copied into
+each VM's linear memory at instantiation by the runtime and never touched
+again -- nothing on the Go heap, nothing to load, nothing to reload on a
+rebuild. (The map-based loader this replaced cost ~65 MB of heap per worker
+VM.) See gpustack-lb's README for the worker math across plugins.
+
 Defaults:
 
 - `maxBodyBytes`: 100 MiB
+- `tokenEstimation`: on (`o200k_base`, `ratio` 1.0); off with `tokenEstimation: null` or `encoding: null`
+- `tokenEstimation.maxBodyBytes`: unset (a request is not measured past the tokenizer's 4 MiB text cap or with a pre-token piece over 1 KiB)
+- `tokenEstimation.bufferPathDriven`: false
 - VM rebuild threshold: 200 MiB (`WithRebuildMaxMemBytes`)
 
 Recommended tuning for **body-driven** workloads (path-driven is unaffected):
