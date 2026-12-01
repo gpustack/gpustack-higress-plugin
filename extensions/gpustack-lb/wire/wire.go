@@ -63,6 +63,39 @@ type RequestContext struct {
 	// (an empty body) and must stay distinguishable from "unset", which
 	// consumers read as "fall back to Content-Length". nil means unset.
 	LengthBytes *int64 `json:"lengthBytes,omitempty"`
+
+	// BodyModel is the model name the request body carries AFTER the
+	// writer's own processing (JSON bodies only; empty otherwise). It lets
+	// the finisher decide whether its rewrite would change anything before
+	// it pays for a body copy: `BodyModel == candidate.ModelName` means the
+	// rewrite is a no-op and the body need not be buffered at all. Empty
+	// means unknown -- the writer did not read the body, or the body was not
+	// JSON -- and the finisher buffers as it always did.
+	BodyModel string `json:"bodyModel,omitempty"`
+
+	// BodyModelKey is the JSON path BodyModel was read from (the router's
+	// `modelKey`). The finisher rewrites the field its OWN `modelKey` names;
+	// equal values under different keys prove nothing (router key
+	// `routing_model`, finisher key `model`, body `{"routing_model":"a",
+	// "model":"b"}`), so it takes the no-rewrite shortcut only when the key
+	// matches too. Empty when BodyModel is empty.
+	BodyModelKey string `json:"bodyModelKey,omitempty"`
+
+	// EstimatedTokens and HasImage are the request **measurement** behind
+	// gpustack-lb's `contextTokens` / `hasImage` group conditions: the BPE
+	// token count of the request text (vocabulary and ratio configured on the
+	// router) and whether the request carries image parts. Both are pointers
+	// because zero tokens and "no image" are real measurements that must
+	// match a condition; nil means not measured (not JSON, unrecognised shape,
+	// over the router's size gate, encoding failure), which the consumer reads
+	// as "the condition does not match" -- fail-open, never a block.
+	//
+	// Filter state rather than a request header, like the rest of this
+	// context: it cannot be forged by the client, never reaches the upstream,
+	// and needs no cleanup pass. The price is opacity -- a debugging session
+	// reads it from the Envoy filter-state dump, not from a tcpdump.
+	EstimatedTokens *int64 `json:"estimatedTokens,omitempty"`
+	HasImage        *bool  `json:"hasImage,omitempty"`
 }
 
 // FilterStateVideoPin carries a **deterministic instance pin** from the entry
