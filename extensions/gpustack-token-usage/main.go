@@ -194,6 +194,16 @@ const (
 	// from token counts so non-LLM endpoints (token fields legitimately 0)
 	// are not confused with interrupted LLM streams.
 	ResponseCompletedKey = "gpustack_response_completed"
+
+	// ResponseStatusCodeKey holds the upstream ":status" parsed to an int,
+	// captured in onHttpResponseHeaders. Captured there rather than read at
+	// report time because the Envoy response_code property is finalized at
+	// stream destruction, after onHttpStreamDone -- the same reason
+	// reportMetrics does not use response_code_details. Unset when no
+	// response headers ever arrived (upstream connect failure, client
+	// disconnect before the first byte), which is what makes the field
+	// absent rather than 0 on the wire.
+	ResponseStatusCodeKey = "gpustack_response_status_code"
 )
 
 func main() {}
@@ -321,6 +331,19 @@ type ModelUsageMetrics struct {
 	EstimatedOutputToken *int64 `json:"estimated_output_token,omitempty"`
 	StartedAt            int64  `json:"started_at"`
 	CompletedAt          int64  `json:"completed_at"`
+	// StatusCode is the HTTP status the upstream sent (200, 429, 500, ...). It
+	// is the one field that tells a failed request from another:
+	// completed=false covers a client cancel, an upstream 429 and an upstream
+	// 5xx alike, and only the code says which. Absent when the upstream never
+	// answered: an Envoy-synthesised 503/504 for a reset-before-headers or a
+	// timeout is not the upstream's code and is not captured
+	// (captureResponseStatusCode), so the server stores NULL rather than a
+	// code that reads as an upstream HTTP error. Plugin-raised local replies
+	// (rate-limit 429, ext-auth 401/403) are never reported at all.
+	// The value is the status as seen at this filter's position on the
+	// encoder chain, i.e. after gpustack-ai-proxy has remapped a provider
+	// 401/403 to 502.
+	StatusCode *int `json:"status_code,omitempty"`
 	// TTFTMillis is the interval from request entry to the first response body
 	// chunk, streaming only; absent on the non-streaming path, which never sees
 	// intermediate chunks. Same value the client is handed as
@@ -979,6 +1002,7 @@ func onHttpResponseHeaders(ctx wrapper.HttpContext, config PluginConfig) types.A
 	// this plugin's request phase entirely, so the request is never tracked and
 	// carries no header.
 	echoRequestID(ctx, config)
+	captureResponseStatusCode(ctx)
 	if !processBody {
 		// Reporting is deferred to onHttpStreamDone — a single emission
 		// point that fires for clean completions, upstream errors, and
@@ -988,8 +1012,7 @@ func onHttpResponseHeaders(ctx wrapper.HttpContext, config PluginConfig) types.A
 		// be set here based on the upstream status: 2xx is taken as
 		// "normally completed" since these endpoints typically have no
 		// token usage and request-count is the billable unit.
-		if status, err := proxywasm.GetHttpResponseHeader(":status"); err == nil &&
-			len(status) > 0 && status[0] == '2' {
+		if is2xx(ctx) {
 			ctx.SetContext(ResponseCompletedKey, true)
 		}
 		ctx.DontReadResponseBody()
@@ -1006,8 +1029,7 @@ func onHttpResponseHeaders(ctx wrapper.HttpContext, config PluginConfig) types.A
 		// The body callback is never invoked for a header-only response,
 		// so the completed signal has to be set here from the upstream
 		// status, mirroring the !processBody path above.
-		if status, err := proxywasm.GetHttpResponseHeader(":status"); err == nil &&
-			len(status) > 0 && status[0] == '2' {
+		if is2xx(ctx) {
 			ctx.SetContext(ResponseCompletedKey, true)
 		}
 		ctx.DontReadResponseBody()
@@ -1045,6 +1067,65 @@ func echoRequestID(ctx wrapper.HttpContext, config PluginConfig) {
 	if err := proxywasm.ReplaceHttpResponseHeader(config.RequestIDResponseHeader, requestID); err != nil {
 		proxywasm.LogDebugf("echoRequestID: failed to set %s: %v", config.RequestIDResponseHeader, err)
 	}
+}
+
+// captureResponseStatusCode reads the upstream ":status" once and parks the
+// parsed value in the context, for reportMetrics and the 2xx checks in this
+// same phase. A status that is absent or not a number leaves the key unset,
+// and the report then omits status_code -- see ResponseStatusCodeKey.
+//
+// Only a response that actually came off the wire counts. When the upstream
+// resets before sending headers, or the response times out, Envoy
+// synthesises a 503/504 local reply *after* the connection was opened, so
+// upstream.address is populated and reportMetrics writes a row (its
+// local-reply guard only covers replies that never reached an upstream).
+// Capturing that code would file a transport failure as an upstream HTTP
+// error. response.code_details is "via_upstream" only for a response the
+// upstream sent, which is the discriminator every other plugin here uses
+// (wrapper.IsResponseFromUpstream). For such a row status_code is absent,
+// so "absent + completed=false" reads as "no upstream response", not as
+// "upstream said 503".
+func captureResponseStatusCode(ctx wrapper.HttpContext) {
+	status, err := proxywasm.GetHttpResponseHeader(":status")
+	if err != nil {
+		return
+	}
+	if code, ok := upstreamStatusCode(wrapper.IsResponseFromUpstream(), status); ok {
+		ctx.SetContext(ResponseStatusCodeKey, code)
+	}
+}
+
+// upstreamStatusCode is the pure decision behind captureResponseStatusCode:
+// a status is the upstream's only when the response is via_upstream, and
+// then only if it parses. Pure, so the reset-before-headers case is
+// unit-tested without a host.
+func upstreamStatusCode(fromUpstream bool, status string) (int, bool) {
+	if !fromUpstream {
+		return 0, false
+	}
+	return parseStatusCode(status)
+}
+
+// is2xx reports whether the captured upstream status is a 2xx. A status that
+// was never captured (no response headers) is not 2xx.
+func is2xx(ctx wrapper.HttpContext) bool {
+	code, ok := ctx.GetContext(ResponseStatusCodeKey).(int)
+	return ok && code/100 == 2
+}
+
+// parseStatusCode turns the ":status" header into an int. Empty, non-numeric
+// or out-of-range values yield ok=false: the report must omit the field
+// rather than carry a 0 that no HTTP exchange produces. Pure, so it is
+// unit-tested without a host.
+func parseStatusCode(status string) (int, bool) {
+	if status == "" {
+		return 0, false
+	}
+	code, err := strconv.Atoi(status)
+	if err != nil || code < 100 || code > 599 {
+		return 0, false
+	}
+	return code, true
 }
 
 // captureResponseContentEncoding stashes the upstream content-encoding so the
@@ -1227,6 +1308,11 @@ func decodeResponseBody(body []byte, contentEncoding string, maxBytes int) ([]by
 }
 
 // onHttpStreamDone is the single emission point for the metrics report.
+// onHttpStreamDone reports the usage for a tracked request. It fires when the
+// stream ends -- which is also when Envoy finalizes response_code -- so the
+// status on the report is the one captured from ":status" in
+// onHttpResponseHeaders (ResponseStatusCodeKey), not read here.
+//
 // proxy-wasm fires this hook regardless of how the stream ended — clean
 // completion, upstream 5xx, downstream client disconnect, or filter-chain
 // reset — so even mid-stream cancels produce a report (with completed=false
@@ -1956,6 +2042,7 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 		RequestContentBytes: contentBytes,
 		StartedAt:           startedAt,
 		CompletedAt:         time.Now().UnixMilli(),
+		StatusCode:          optionalInt(ctx.GetContext(ResponseStatusCodeKey)),
 		TTFTMillis:          optionalInt64(ctx.GetContext(TimeToFirstTokenDuration)),
 		RequestID:           optionalString(ctx.GetStringContext(RequestIDKey, "")),
 		UpstreamResponseID:  optionalString(ctx.GetStringContext(UpstreamResponseIDKey, "")),
@@ -2090,6 +2177,17 @@ func optionalInt64(v any) *int64 {
 		return nil
 	}
 	return &ms
+}
+
+// optionalInt is optionalInt64 for ResponseStatusCodeKey. Same distinction:
+// the key is absent when no response headers arrived, and that must reach the
+// server as NULL rather than a 0 status.
+func optionalInt(v any) *int {
+	code, ok := v.(int)
+	if !ok {
+		return nil
+	}
+	return &code
 }
 
 // resolveInputToken normalizes input (prompt) tokens to the OpenAI
