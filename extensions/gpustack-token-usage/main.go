@@ -24,6 +24,8 @@ import (
 	"github.com/higress-group/wasm-go/pkg/wrapper"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+
+	"github.com/gpustack/gpustack-higress-plugins/extensions/gpustack-generic-proxy-router/tokenizer"
 )
 
 // defaultClusterNameRegexps are matched against the FQDN field of Envoy's
@@ -156,6 +158,30 @@ const (
 	// and must be applied by the billing service, not by the proxy.
 	RequestContentBytesKey = "gpustack_request_content_bytes"
 
+	// RequestTextKey holds the request's extracted text (tokenizer.Request)
+	// when tokenEstimation is enabled, for the BPE count taken at report
+	// time. Held as the extracted text rather than the count so the encode
+	// runs off the request's latency path (reportMetrics, after the stream
+	// ended); it is smaller than the body the plugin already buffered.
+	RequestTextKey = "gpustack_request_text"
+
+	// EstimateOutputKey is set when the response's generated text should be
+	// accumulated for the output estimate -- tokenEstimation enabled and a
+	// path whose response body is read.
+	EstimateOutputKey = "gpustack_estimate_output"
+
+	// OutputTextKey accumulates the generated text across streaming deltas
+	// (tokenizer.AppendDeltaEach) or holds the non-streaming response's text:
+	// a map keyed by choice index, so with n > 1 each answer is counted on
+	// its own and the counts summed, instead of one buffer in which the
+	// choices interleave. Together capped at tokenizer.MaxTextBytes.
+	OutputTextKey = "gpustack_output_text"
+
+	// OutputTruncatedKey is set when generated text was dropped at that cap
+	// (streaming or non-streaming): the buffers then hold a prefix, and an
+	// output estimate is omitted rather than published as a whole count.
+	OutputTruncatedKey = "gpustack_output_truncated"
+
 	// ResponseCompletedKey records whether the response reached its normal
 	// terminus. Set true when:
 	//   - onStreamingResponseBody observed endOfStream=true (covers both
@@ -228,6 +254,23 @@ type PluginConfig struct {
 	// MaxResponseBodyBytes caps the non-streaming sniff buffer and the
 	// gzip-decoded size (see defaultMaxResponseBodyBytes).
 	MaxResponseBodyBytes int
+	// TokenEstimation is the BPE token estimator behind the report's
+	// estimated_input_token / estimated_output_token fields (see
+	// tokenEstimationConfig). It only ever adds fields to the report; the
+	// upstream usage chunk, when it arrives, remains the authoritative count.
+	TokenEstimation tokenEstimationConfig
+}
+
+// tokenEstimationConfig is the `tokenEstimation` block: which vocabulary and
+// ratio to estimate with (tokenizer.Options), and whether to estimate at all.
+// There is no `enabled` key: an absent block means on (the body is already
+// buffered for the model name, so the only cost is the encode, a few ms per
+// request in wasm, off the latency path, plus the vocabulary loaded lazily
+// into the VM, ~75 MB and ~0.4 s on the first counted request, measured in
+// the gateway); `encoding: null` means off. One knob, one meaning.
+type tokenEstimationConfig struct {
+	Enabled bool
+	tokenizer.Options
 }
 
 // AttributionHeader is one attributionHeaders[] entry: a request header
@@ -251,7 +294,9 @@ type AttributionHeader struct {
 // may be 0 (OpenAI/vLLM) or partial (Anthropic message_start carries
 // input_tokens early, so InputToken is usually populated even on cancel).
 // OutputChunkCount and RequestContentBytes are downstream-side estimation
-// inputs; the proxy never applies estimation ratios itself.
+// inputs; EstimatedInputToken / EstimatedOutputToken are the proxy's own BPE
+// estimate (tokenEstimation), kept apart from the upstream counts so a
+// consumer can always tell measured from estimated.
 type ModelUsageMetrics struct {
 	Model               string `json:"model"`
 	InputToken          int64  `json:"input_token"`
@@ -262,8 +307,20 @@ type ModelUsageMetrics struct {
 	Completed           bool   `json:"completed"`
 	OutputChunkCount    int64  `json:"output_chunk_count"`
 	RequestContentBytes int64  `json:"request_content_bytes"`
-	StartedAt           int64  `json:"started_at"`
-	CompletedAt         int64  `json:"completed_at"`
+	// EstimatedInputToken / EstimatedOutputToken are the proxy's own BPE
+	// count of the request text / the generated text (tokenEstimation:
+	// o200k_base by default, times the configured ratio). Present whenever
+	// estimation is on and the side produced text; absent when off, when the
+	// body was not a recognised text shape, or for the output side when no
+	// response arrived. They are deliberately NOT folded into input_token /
+	// output_token: those are what the upstream reported, and a consumer
+	// must be able to tell measured from estimated. When completed=false
+	// they are the best available numbers for the side the usage chunk
+	// never covered.
+	EstimatedInputToken  *int64 `json:"estimated_input_token,omitempty"`
+	EstimatedOutputToken *int64 `json:"estimated_output_token,omitempty"`
+	StartedAt            int64  `json:"started_at"`
+	CompletedAt          int64  `json:"completed_at"`
 	// TTFTMillis is the interval from request entry to the first response body
 	// chunk, streaming only; absent on the non-streaming path, which never sees
 	// intermediate chunks. Same value the client is handed as
@@ -405,6 +462,12 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 		config.MaxResponseBodyBytes = defaultMaxResponseBodyBytes
 	}
 
+	te, err := parseTokenEstimation(json.Get("tokenEstimation"))
+	if err != nil {
+		return err
+	}
+	config.TokenEstimation = te
+
 	if orgHeader := json.Get("organizationIDHeader").String(); orgHeader != "" {
 		config.OrganizationIDHeader = orgHeader
 	} else {
@@ -460,6 +523,38 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 	}
 
 	return nil
+}
+
+// warnf is proxywasm.LogWarnf behind a variable so parse-time warnings stay
+// testable: the SDK's hostcall mock panics outside a wasm VM, and the parse
+// path runs in unit tests. Tests swap it for a capture.
+var warnf = proxywasm.LogWarnf
+
+// parseTokenEstimation reads the `tokenEstimation` block. Absent = on with
+// the default vocabulary and ratio; `encoding: null` = off; encoding and
+// ratio are validated by tokenizer.ParseOptions (an unknown encoding name
+// disables estimation with a warning instead of failing the config). The
+// former `enabled` key is refused rather than ignored: a config still
+// carrying `enabled: false` would otherwise silently turn estimation back on.
+func parseTokenEstimation(j gjson.Result) (tokenEstimationConfig, error) {
+	if e := j.Get("enabled"); e.Exists() && e.Type != gjson.Null {
+		return tokenEstimationConfig{}, errors.New("tokenEstimation.enabled is no longer supported; set tokenEstimation.encoding to null to turn estimation off")
+	}
+	if enc := j.Get("encoding"); enc.Exists() && enc.Type == gjson.Null {
+		return tokenEstimationConfig{Enabled: false, Options: tokenizer.DefaultOptions()}, nil
+	}
+	opts, err := tokenizer.ParseOptions(j)
+	if errors.Is(err, tokenizer.ErrUnknownEncoding) {
+		// Not an error: estimation is auxiliary, and refusing the config
+		// would keep this VM from loading over a vocabulary name. Off, with
+		// the reason in the log.
+		warnf("tokenEstimation disabled: %v", err)
+		return tokenEstimationConfig{Enabled: false, Options: tokenizer.DefaultOptions()}, nil
+	}
+	if err != nil {
+		return tokenEstimationConfig{}, err
+	}
+	return tokenEstimationConfig{Enabled: true, Options: opts}, nil
 }
 
 // extractClusterFQDN returns the FQDN field of Envoy's
@@ -707,7 +802,7 @@ func applyAttributionHeaders(m *ModelUsageMetrics, dims []AttributionHeader, hea
 // also set StripUsageChunkKey so the response-side will drop the OpenAI
 // usage-only chunk before it leaves the proxy — the client's contract is
 // preserved while the proxy still gets reliable usage telemetry.
-func processRequestBody(ctx wrapper.HttpContext, body []byte, headers [][2]string) [][2]string {
+func processRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte, headers [][2]string) [][2]string {
 	if multipartCT, ok := ctx.GetContext(MultipartContentType).(string); ok {
 		if model := extractModelFromMultipart(body, multipartCT); model != "" {
 			ctx.SetContext(RequestModelKey, model)
@@ -722,6 +817,26 @@ func processRequestBody(ctx wrapper.HttpContext, body []byte, headers [][2]strin
 
 	if cb := extractRequestContentBytes(body); cb > 0 {
 		ctx.SetContext(RequestContentBytesKey, cb)
+	}
+
+	// Token estimation keeps the extracted text for the report-time count
+	// (see RequestTextKey); only a recognised text shape is worth holding.
+	// Multipart bodies never reach here for text (see the early return
+	// above) and are not estimated. Nothing is collected without a report
+	// endpoint: reportMetrics has no consumer for it then, and the output
+	// accumulator would hold up to MaxTextBytes per request for nothing.
+	// Untracked requests (prepareMetrics said no) are skipped for the same
+	// reason: stream processing can still route them through here.
+	if config.TokenEstimation.Enabled && config.ReportClient != nil && ctx.GetBoolContext(MetricsTrackingKey, false) {
+		if req := tokenizer.RequestText(body); req.OK {
+			ctx.SetContext(RequestTextKey, req)
+		}
+		// Output collection does not depend on the request text being
+		// recognised: a /responses continuation with only
+		// previous_response_id generates text from nothing held here.
+		if ctx.GetBoolContext(ProcessBodyKey, false) {
+			ctx.SetContext(EstimateOutputKey, true)
+		}
 	}
 
 	stream := gjson.GetBytes(body, "stream")
@@ -835,7 +950,7 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 		proxywasm.LogWarn("failed to get headers from context, skip process body")
 		return types.ActionContinue
 	}
-	headers = processRequestBody(ctx, body, headers)
+	headers = processRequestBody(ctx, config, body, headers)
 	ctx.SetContext(BaseMetricsKey, buildBaseMetrics(ctx, config, headers))
 	_ = proxywasm.ReplaceHttpRequestHeaders(headers)
 	return types.ActionContinue
@@ -1001,6 +1116,16 @@ func handleNonStreamingResponseBody(ctx wrapper.HttpContext, data []byte, endOfS
 		return
 	}
 	captureUpstreamResponseID(ctx, body)
+	if ctx.GetBoolContext(EstimateOutputKey, false) {
+		// One complete body: extract the generated text in one go (capped by
+		// the collector at tokenizer.MaxTextBytes).
+		if acc, truncated := tokenizer.ResponseTextEach(body); len(acc) > 0 {
+			ctx.SetContext(OutputTextKey, acc)
+			if truncated {
+				ctx.SetContext(OutputTruncatedKey, true)
+			}
+		}
+	}
 	usage := tokenusage.GetTokenUsage(ctx, body)
 	if usage.TotalToken > 0 {
 		ctx.SetContext(FinalUsageKey, usage)
@@ -1360,7 +1485,18 @@ func processTokenUsage(ctx wrapper.HttpContext, data []byte, maxBufferBytes int,
 	if buf == nil {
 		buf = &sseStreamBufferer{}
 	}
+	// An oversized event makes feed give up on reassembly and forward the
+	// rest of it verbatim; those bytes never reach accumulateOutputText, so
+	// whatever was collected is a prefix of the output -- even if nothing
+	// has been collected yet: a later normal delta would otherwise be
+	// reported as the whole output. Latch truncation before the flag can be
+	// cleared (a boundary inside this very chunk clears it); a stream that
+	// never collects text omits the estimate anyway.
+	wasPass := buf.pass
 	pre, complete, post := buf.feed(data, endOfStream, maxBufferBytes)
+	if ctx.GetBoolContext(EstimateOutputKey, false) && (wasPass || buf.pass) {
+		ctx.SetContext(OutputTruncatedKey, true)
+	}
 	if endOfStream {
 		ctx.SetContext(RawStreamBuffer, nil)
 	} else {
@@ -1410,6 +1546,7 @@ func rewriteCompleteSSEEvents(ctx wrapper.HttpContext, combined []byte, maxBuffe
 		// Anthropic message_start usage so a mid-stream cancel still keeps
 		// input_tokens / cache token data on the report.
 		countOutputDeltaChunk(ctx, payload)
+		accumulateOutputText(ctx, payload)
 		captureAnthropicMessageStart(ctx, payload)
 		captureUpstreamResponseID(ctx, payload)
 
@@ -1531,6 +1668,30 @@ func countOutputDeltaChunk(ctx wrapper.HttpContext, data []byte) {
 	}
 	prev, _ := ctx.GetContext(OutputChunkCountKey).(int64)
 	ctx.SetContext(OutputChunkCountKey, prev+1)
+}
+
+// accumulateOutputText appends the text one streaming delta payload carries
+// to OutputTextKey (per choice), for the output estimate at report time. No-op unless the
+// request asked for estimation (EstimateOutputKey). Counted once over the
+// whole stream rather than per chunk: BPE merges across the boundaries a
+// stream happens to cut at, so a per-chunk sum over-reports by about one
+// token per chunk.
+func accumulateOutputText(ctx wrapper.HttpContext, payload []byte) {
+	if !ctx.GetBoolContext(EstimateOutputKey, false) {
+		return
+	}
+	acc, _ := ctx.GetContext(OutputTextKey).(map[int][]byte)
+	if tokenizer.TotalBytes(acc) >= tokenizer.MaxTextBytes {
+		// Text is being dropped from here on: a prefix, not the whole output.
+		ctx.SetContext(OutputTruncatedKey, true)
+		return
+	}
+	ctx.SetContext(OutputTextKey, tokenizer.AppendDeltaEach(acc, payload))
+	// Reaching the cap inside a payload may have cut text; the next payload
+	// (if any) flags it, a stream that ends here would not.
+	if next, _ := ctx.GetContext(OutputTextKey).(map[int][]byte); tokenizer.TotalBytes(next) >= tokenizer.MaxTextBytes {
+		ctx.SetContext(OutputTruncatedKey, true)
+	}
 }
 
 func isOutputDeltaChunk(data []byte) bool {
@@ -1806,6 +1967,7 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 		ModelRouteID:        modelRouteID,
 		ProviderID:          providerID,
 	}
+	metrics.EstimatedInputToken, metrics.EstimatedOutputToken = reportedEstimates(ctx, config)
 
 	body, err := json.Marshal(metrics)
 	if err != nil {
@@ -1838,6 +2000,73 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 	); err != nil {
 		proxywasm.LogErrorf("reportMetrics: dispatch failed for route %s: %v", clusterName, err)
 	}
+}
+
+// reportedEstimates is the host-side half of the estimate: it reads the
+// request text and the generated text out of the context and logs a
+// tokenizer failure (the pure half returns it). A failure yields no
+// estimate fields rather than zeros -- an estimate that silently reads 0
+// would be taken for a free request.
+func reportedEstimates(ctx wrapper.HttpContext, config PluginConfig) (in, out *int64) {
+	req, _ := ctx.GetContext(RequestTextKey).(tokenizer.Request)
+	output, _ := ctx.GetContext(OutputTextKey).(map[int][]byte)
+	if ctx.GetBoolContext(OutputTruncatedKey, false) {
+		// A prefix count would be an undercount a consumer could mistake for
+		// the whole output; omit the estimate instead.
+		proxywasm.LogDebugf("reportMetrics: output text past the tokenizer cap; estimated_output_token omitted")
+		output = nil
+	}
+	in, out, err := estimateTokens(config.TokenEstimation, req, output)
+	if err != nil {
+		if errors.Is(err, tokenizer.ErrTextTooLarge) {
+			// A request property (text past the cap), not a plugin fault.
+			proxywasm.LogDebugf("reportMetrics: request text past the tokenizer cap; estimated_* fields omitted")
+		} else {
+			proxywasm.LogWarnf("reportMetrics: token estimation failed: %v; estimated_* fields omitted", err)
+		}
+		return nil, nil
+	}
+	if in != nil || out != nil {
+		proxywasm.LogDebugf("reportMetrics: estimated tokens: input=%d output=%d (ratio %v)", deref(in), deref(out), config.TokenEstimation.Ratio)
+	}
+	return in, out
+}
+
+// estimateTokens is the pure core: the configured estimate over the request
+// text and the generated text. A side with nothing to count (no recognised
+// request shape, no response text) is nil; estimation off is nil for both.
+// Pure, so the extraction -> estimate -> field path is testable without a
+// host.
+func estimateTokens(config tokenEstimationConfig, req tokenizer.Request, output map[int][]byte) (in, out *int64, err error) {
+	if !config.Enabled {
+		return nil, nil, nil
+	}
+	if req.OK {
+		n, err := config.EstimateRequest(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		in = &n
+	}
+	if tokenizer.TotalBytes(output) > 0 {
+		// Each choice on its own, summed: the per-choice counts are what
+		// the model produced, and BPE across an interleaved stream would
+		// merge fragments of different answers.
+		n, err := tokenizer.CountEach(config.Encoding, output)
+		if err != nil {
+			return nil, nil, err
+		}
+		scaled := tokenizer.ApplyRatio(n, config.Ratio)
+		out = &scaled
+	}
+	return in, out, nil
+}
+
+func deref(v *int64) int64 {
+	if v == nil {
+		return -1
+	}
+	return *v
 }
 
 // optionalString distinguishes "not observed" from "observed as empty" on the
