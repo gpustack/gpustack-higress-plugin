@@ -13,6 +13,10 @@ import (
 	"github.com/higress-group/wasm-go/pkg/wrapper"
 )
 
+// ctxKeyIsFallback marks a fallback (internal-redirect) re-entry pass, set
+// by finisherOnHeaders for needsRewrite.
+const ctxKeyIsFallback = "gpustack_lb_is_fallback"
+
 const (
 	targetClusterHeader = "x-higress-target-cluster"
 	fallbackFromHeader  = "x-higress-fallback-from"
@@ -55,6 +59,7 @@ func finisherOnHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 	if v, err := proxywasm.GetHttpRequestHeader(fallbackFromHeader); err == nil && v != "" {
 		isFallback = true
 	}
+	ctx.SetContext(ctxKeyIsFallback, isFallback)
 
 	set, ok := readCandidateSet()
 	if !ok {
@@ -245,7 +250,22 @@ func finalizeSelection(ctx wrapper.HttpContext, config Config, ordered []Candida
 // needsRewrite decides whether this request needs its body buffered to
 // rewrite the model name. A candidate with no modelName is a by-pass (passed
 // through verbatim), so the body is never read.
+// needsRewrite reports whether the finisher has to read the body. The last
+// check is the one that matters for memory: when the router has already
+// read the body and published the model name it carries
+// (wire.RequestContext.BodyModel, read from the same field this plugin
+// would rewrite, BodyModelKey), and that name is exactly the chosen
+// candidate's, the rewrite would be a no-op -- so the body is not copied
+// into this VM at all. That is the common case on a route without a model
+// mapping, and on a multimodal request it is the difference between a
+// 50 MB copy per worker VM and none.
+//
+// The skip is never taken on a fallback re-entry pass: the previous pass
+// may already have rewritten the body to the candidate that failed, so the
+// body's model name is not what the router saw. Unknown BodyModel (the
+// router did not buffer, or the body is multipart) keeps the old behaviour.
 func needsRewrite(ctx wrapper.HttpContext, config Config, pick *Candidate) bool {
+	isFallback := ctx.GetBoolContext(ctxKeyIsFallback, false)
 	if pick.ModelName == "" {
 		return false
 	}
@@ -268,7 +288,24 @@ func needsRewrite(ctx wrapper.HttpContext, config Config, pick *Candidate) bool 
 	}
 	contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
 	mt := baseMediaType(contentType)
-	return (mt == mtJSON || mt == mtMultipart) && ctx.HasRequestBody()
+	if !(mt == mtJSON || mt == mtMultipart) || !ctx.HasRequestBody() {
+		return false
+	}
+	if !isFallback && mt == mtJSON {
+		if rc, ok := readRequestContext(); ok && rc.BodyModel != "" && rc.BodyModel == pick.ModelName && rc.BodyModelKey == config.modelKey {
+			// Only when the router read the same field this plugin would
+			// rewrite: equal values under different keys prove nothing.
+			proxywasm.LogInfof("%s: body model %q already equals the chosen candidate's; body not read", pluginName, rc.BodyModel)
+			// The rewrite path publishes modelToHeader even when the body is
+			// left alone; keep that contract here, with the same value (the
+			// resolved model).
+			if config.modelToHeader != "" {
+				_ = proxywasm.ReplaceHttpRequestHeader(config.modelToHeader, pick.ModelName)
+			}
+			return false
+		}
+	}
+	return true
 }
 
 func finisherOnBody(ctx wrapper.HttpContext, config Config, body []byte) types.Action {

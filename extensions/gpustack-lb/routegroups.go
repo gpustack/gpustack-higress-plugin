@@ -22,15 +22,17 @@ package main
 //   - contextLength: gpustack_request_context.lengthBytes (written by
 //     generic-proxy-router, which is the only participant that still knows
 //     the length after a body rewrite drops Content-Length), falling back
-//     to the Content-Length header on paths nothing rewrote.
+//     to the Content-Length header on paths nothing rewrote;
+//   - contextTokens / hasImage: measured by generic-proxy-router while it
+//     has the body for the model lookup, and published as the two
+//     request context in filter state (wire.RequestContext.EstimatedTokens /
+//     HasImage); this role only reads it -- see measure.go.
 //
 // Design reference: designs/request-tagging-and-route-rules.md.
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
@@ -72,6 +74,19 @@ type routeGroup struct {
 	// pool).
 	minLength *int64
 	maxLength *int64
+
+	// minTokens / maxTokens bound the **estimated token count** of the
+	// request text, measured by the router (measure.go). nil means
+	// unbounded on that side; like the byte bounds, no measurement means no
+	// match. Mutually exclusive with the byte bounds: a group that sets both
+	// is evaluated on bytes only -- see parseRouteGroups.
+	minTokens *int64
+	maxTokens *int64
+
+	// hasImage routes on whether the request carries image content parts
+	// (image_url / input_image / image). nil means no condition. False is a
+	// real setting ("this pool has no vision"), so a pointer.
+	hasImage *bool
 
 	// targets is the legacy selector, retained for one minor version and
 	// removed in 0.4.0. It names targetIds, so it breaks whenever a target is
@@ -151,28 +166,39 @@ func parseRouteGroups(j gjson.Result, candidateIDs map[string]struct{}) ([]route
 		grp.model = r.Get("match.model").String()
 
 		if cl := r.Get("match.contextLength"); cl.Exists() && cl.Type != gjson.Null {
-			if !cl.IsObject() {
-				return nil, fmt.Errorf("%s match.contextLength must be an object", what)
+			min, max, err := parseBounds(cl, what, "contextLength")
+			if err != nil {
+				return nil, err
 			}
-			for _, side := range []struct {
-				key   string
-				dst   **int64
-				label string
-			}{{"min", &grp.minLength, "min"}, {"max", &grp.maxLength, "max"}} {
-				if v := cl.Get(side.key); v.Exists() && v.Type != gjson.Null {
-					n, err := intField(v, fmt.Sprintf("%s match.contextLength.%s", what, side.label))
-					if err != nil {
-						return nil, err
-					}
-					if n < 0 {
-						return nil, fmt.Errorf("%s match.contextLength.%s must not be negative, got %d", what, side.label, n)
-					}
-					*side.dst = &n
-				}
+			grp.minLength, grp.maxLength = min, max
+		}
+
+		if ct := r.Get("match.contextTokens"); ct.Exists() && ct.Type != gjson.Null {
+			min, max, err := parseBounds(ct, what, "contextTokens")
+			if err != nil {
+				return nil, err
 			}
-			if grp.minLength != nil && grp.maxLength != nil && *grp.minLength > *grp.maxLength {
-				return nil, fmt.Errorf("%s match.contextLength.min (%d) is greater than max (%d)", what, *grp.minLength, *grp.maxLength)
+			grp.minTokens, grp.maxTokens = min, max
+			if grp.minLength != nil || grp.maxLength != nil {
+				// The two measure different things (bytes on the wire vs
+				// tokens in the context), so "both hold" would be a
+				// conjunction nobody can reason about. Bytes win: they need
+				// no vocabulary, no body read, and hold on every route.
+				warnf("groups: %s sets both contextLength and contextTokens; contextLength (bytes) takes precedence, contextTokens is ignored",
+					what)
+				grp.minTokens, grp.maxTokens = nil, nil
 			}
+		}
+
+		if hi := r.Get("match.hasImage"); hi.Exists() && hi.Type != gjson.Null {
+			// Strict bool: gjson would coerce a typo to false, which is a
+			// real setting here ("no vision") and would silently move every
+			// image request off this group.
+			if hi.Type != gjson.True && hi.Type != gjson.False {
+				return nil, fmt.Errorf("%s match.hasImage must be a boolean, got %s", what, hi.Raw)
+			}
+			v := hi.Type == gjson.True
+			grp.hasImage = &v
 		}
 		// `targets` is the legacy selector. Its presence is what selects by
 		// targetId; without it the group selects by its own name. There is
@@ -197,6 +223,37 @@ func parseRouteGroups(j gjson.Result, candidateIDs map[string]struct{}) ([]route
 		groups = append(groups, grp)
 	}
 	return groups, nil
+}
+
+// parseBounds reads a `{min, max}` pair -- the shape shared by
+// contextLength and contextTokens. Both sides are optional, non-negative
+// whole numbers, and min may not exceed max. A non-object is an error for
+// the same reason a non-object `match` is: an empty pair would read as "no
+// condition" and turn the group into a catch-all.
+func parseBounds(cl gjson.Result, what, key string) (min, max *int64, err error) {
+	if !cl.IsObject() {
+		return nil, nil, fmt.Errorf("%s match.%s must be an object", what, key)
+	}
+	for _, side := range []struct {
+		key   string
+		dst   **int64
+		label string
+	}{{"min", &min, "min"}, {"max", &max, "max"}} {
+		if v := cl.Get(side.key); v.Exists() && v.Type != gjson.Null {
+			n, err := intField(v, fmt.Sprintf("%s match.%s.%s", what, key, side.label))
+			if err != nil {
+				return nil, nil, err
+			}
+			if n < 0 {
+				return nil, nil, fmt.Errorf("%s match.%s.%s must not be negative, got %d", what, key, side.label, n)
+			}
+			*side.dst = &n
+		}
+	}
+	if min != nil && max != nil && *min > *max {
+		return nil, nil, fmt.Errorf("%s match.%s.min (%d) is greater than max (%d)", what, key, *min, *max)
+	}
+	return min, max, nil
 }
 
 // parseLegacyTargets validates the legacy `targets` array against the
@@ -268,12 +325,16 @@ func matchModelPattern(pattern, clientModel string) bool {
 }
 
 // evaluateRouteGroups picks the first group whose conditions hold and returns
-// it. All inputs are injected (headerGetter returns "" for an absent header),
-// keeping this pure and unit-testable -- host calls live in applyRouteGroups.
-// The caller reads the returned group's selector (its name, or the legacy
-// targets); returning the group rather than just the selector is what lets it
-// tell the two apart.
-func evaluateRouteGroups(groups []routeGroup, clientModel string, headerGetter func(string) string, length int64, hasLength bool) (*routeGroup, bool) {
+// it. All inputs are injected (headerGetter returns "" for an absent header,
+// m carries the body measurements or their absence), keeping this pure and
+// unit-testable -- host calls live in applyRouteGroups. The caller reads the
+// returned group's selector (its name, or the legacy targets); returning the
+// group rather than just the selector is what lets it tell the two apart.
+//
+// Every body-derived condition follows one rule: **no measurement, no
+// match**. The request then stays on the full pool, which is the safe
+// direction -- a guess would be a wrong pool with nothing in the logs.
+func evaluateRouteGroups(groups []routeGroup, clientModel string, headerGetter func(string) string, m requestMeasurements) (*routeGroup, bool) {
 	for i := range groups {
 		grp := &groups[i]
 		ok := true
@@ -302,13 +363,35 @@ func evaluateRouteGroups(groups []routeGroup, clientModel string, headerGetter f
 			// A length condition without a measurement does not match: the
 			// request stays on the full pool rather than being routed on a
 			// guess.
-			if !hasLength {
+			if !m.hasLength {
 				continue
 			}
-			if grp.minLength != nil && length < *grp.minLength {
+			if grp.minLength != nil && m.length < *grp.minLength {
 				continue
 			}
-			if grp.maxLength != nil && length > *grp.maxLength {
+			if grp.maxLength != nil && m.length > *grp.maxLength {
+				continue
+			}
+		}
+		if grp.minTokens != nil || grp.maxTokens != nil {
+			if !m.hasTokens {
+				continue
+			}
+			if grp.minTokens != nil && m.tokens < *grp.minTokens {
+				continue
+			}
+			if grp.maxTokens != nil && m.tokens > *grp.maxTokens {
+				continue
+			}
+		}
+		if grp.hasImage != nil {
+			// Same rule for the image flag, which also needs the body: an
+			// unmeasured request (non-JSON, no body) matches neither
+			// hasImage: true nor hasImage: false.
+			if !m.hasImage {
+				continue
+			}
+			if m.image != *grp.hasImage {
 				continue
 			}
 		}
@@ -320,8 +403,9 @@ func evaluateRouteGroups(groups []routeGroup, clientModel string, headerGetter f
 // applyRouteGroups evaluates config.groups against this request and returns
 // the narrowed candidate list. No groups configured, or none matching,
 // returns config.candidates unchanged -- behaviour identical to before the
-// feature existed.
-func applyRouteGroups(config Config, clientModel string) []candidateSpec {
+// feature existed. m is the body measurement taken by the body phase when a
+// group needed it (see handleLBMode), or absent otherwise.
+func applyRouteGroups(config Config, clientModel string, m requestMeasurements) []candidateSpec {
 	if len(config.groups) == 0 {
 		return config.candidates
 	}
@@ -332,8 +416,8 @@ func applyRouteGroups(config Config, clientModel string) []candidateSpec {
 		}
 		return v
 	}
-	length, hasLength := requestLengthBytes()
-	grp, matched := evaluateRouteGroups(config.groups, clientModel, headerGetter, length, hasLength)
+	m.length, m.hasLength = requestLengthBytes()
+	grp, matched := evaluateRouteGroups(config.groups, clientModel, headerGetter, m)
 	if !matched {
 		return config.candidates
 	}
@@ -368,21 +452,13 @@ func narrowByGroup(cands []candidateSpec, grp *routeGroup) []candidateSpec {
 	return out
 }
 
-// requestLengthBytes resolves the request body length: the filter-state
-// measurement first (it survives body rewrites, which drop Content-Length),
-// the Content-Length header second (intact exactly on paths nothing
-// rewrote -- the two sources are complementary).
+// requestLengthBytes resolves the request body length: the router's request
+// context first (it survives body rewrites, which drop Content-Length), the
+// Content-Length header second (intact exactly on paths the router never
+// buffered -- the two sources are complementary). See measure.go.
 func requestLengthBytes() (int64, bool) {
-	if data, err := proxywasm.GetProperty([]string{FilterStateRequestContext}); err == nil && len(data) > 0 {
-		var rc RequestContext
-		if err := json.Unmarshal(data, &rc); err == nil && rc.LengthBytes != nil {
-			return *rc.LengthBytes, true
-		}
+	if rc, ok := readRequestContext(); ok && rc.LengthBytes != nil {
+		return *rc.LengthBytes, true
 	}
-	if v, err := proxywasm.GetHttpRequestHeader("content-length"); err == nil && v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
-			return n, true
-		}
-	}
-	return 0, false
+	return contentLengthBytes()
 }

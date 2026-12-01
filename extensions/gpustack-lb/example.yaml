@@ -79,6 +79,10 @@ spec:
       # health.failOpen) are inherited; topology (candidates / modelMappers /
       # modelMapping) is not -- the latter is per-route by definition.
       failOpen: true
+    # contextTokens / hasImage need no config here: the estimate arrives in
+    # the gpustack_request_context filter state from
+    # gpustack-generic-proxy-router 1.3.0+ (its tokenEstimation block); this
+    # role only reads it.
 
   matchRules:
     - ingress:
@@ -169,6 +173,28 @@ spec:
         #   - name: long-context
         #     match:
         #       contextLength: {min: 65536}                # bytes, per-group threshold
+        #   - name: long-prompt
+        #     match:
+        #       contextTokens: {min: 32000}                # ESTIMATED tokens: BPE over
+        #                                               # the request text (o200k_base x
+        #                                               # the router's tokenEstimation.
+        #                                               # ratio), measured by gpustack-
+        #                                               # generic-proxy-router 1.3.0+
+        #                                               # and read here from headers; this
+        #                                               # role never reads the body. Not
+        #                                               # measured = no match. Both
+        #                                               # contextLength and contextTokens
+        #                                               # in one group: bytes win, with a
+        #                                               # warning.
+        #   - name: vision
+        #     match:
+        #       hasImage: true                             # image_url / input_image /
+        #                                               # image parts present; false is
+        #                                               # also a condition ("no vision").
+        #                                               # Images are not tokenised.
+        #   - name: cheap
+        #     match:
+        #       contextTokens: {max: 8000}
 ---
 apiVersion: extensions.higress.io/v1alpha1
 kind: WasmPlugin
