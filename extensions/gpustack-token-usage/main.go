@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
@@ -920,6 +921,10 @@ func processRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byt
 // byte→token ratio depends on tokenizer + content language and must be
 // applied by the billing service.
 func extractRequestContentBytes(body []byte) int64 {
+	// Borrow the request bytes for this read-only scan. GJSON's byte-slice
+	// API copies the selected arrays, including media blocks we do not count.
+	// Only the scalar byte count leaves this function.
+	bodyJSON := unsafe.String(unsafe.SliceData(body), len(body))
 	var total int64
 	visit := func(arr gjson.Result) {
 		arr.ForEach(func(_, m gjson.Result) bool {
@@ -944,13 +949,13 @@ func extractRequestContentBytes(body []byte) int64 {
 			return true
 		})
 	}
-	if msgs := gjson.GetBytes(body, "messages"); msgs.IsArray() {
+	if msgs := gjson.Get(bodyJSON, "messages"); msgs.IsArray() {
 		visit(msgs)
 	}
-	if input := gjson.GetBytes(body, "input"); input.IsArray() {
+	if input := gjson.Get(bodyJSON, "input"); input.IsArray() {
 		visit(input)
 	}
-	if sys := gjson.GetBytes(body, "system"); sys.Exists() {
+	if sys := gjson.Get(bodyJSON, "system"); sys.Exists() {
 		switch {
 		case sys.Type == gjson.String:
 			total += int64(len(sys.String()))
@@ -1500,9 +1505,9 @@ func (s *sseStreamBufferer) feed(chunk []byte, endOfStream bool, maxBytes int) (
 		return pre, c, v2
 	}
 
-	raw := make([]byte, len(s.raw)+len(chunk))
-	copy(raw, s.raw)
-	copy(raw[len(s.raw):], chunk)
+	// s.raw belongs to this stream. The first append copies the callback
+	// bytes, and later appends reuse the pending event's capacity.
+	raw := append(s.raw, chunk...)
 	s.raw = nil
 
 	if endOfStream {
@@ -1645,7 +1650,7 @@ func rewriteCompleteSSEEvents(ctx wrapper.HttpContext, combined []byte, maxBuffe
 			continue
 		}
 		ctx.SetContext(SeenUsageChunk, true)
-		proxywasm.LogDebugf("processTokenUsage: valid chunk: %s", string(payload))
+		proxywasm.LogDebugf("processTokenUsage: valid chunk: %d bytes", len(payload))
 		usageExtra := getUsageExtra(ctx, payload)
 		if usageExtra == nil {
 			rtn = append(rtn, chunk)
@@ -1663,7 +1668,7 @@ func rewriteCompleteSSEEvents(ctx wrapper.HttpContext, combined []byte, maxBuffe
 		}
 
 		modified := process_data_with_token(payload, usagePath, usageExtra)
-		proxywasm.LogDebugf("processTokenUsage: modified: %s", string(modified))
+		proxywasm.LogDebugf("processTokenUsage: modified: %d bytes", len(modified))
 		rtn = append(rtn, reassembleSSEEvent(prefix, modified))
 	}
 	return bytes.Join(rtn, []byte("\n\n"))
@@ -1676,11 +1681,10 @@ func rewriteCompleteSSEEvents(ctx wrapper.HttpContext, combined []byte, maxBuffe
 // lines in one event join with "\n". hasData is false when the block carries no
 // data field at all — an SSE control line, a keep-alive comment, or a non-SSE
 // body such as a JSON rate-limit rejection — in which case the caller forwards
-// the block verbatim. Pure (no host calls) so it is unit-testable.
+// the block verbatim. A single data line is a read-only view of the block.
 func splitSSEEvent(block []byte) (prefix []byte, payload []byte, hasData bool) {
-	lines := bytes.Split(block, []byte("\n"))
 	var prefixLines, dataLines [][]byte
-	for _, line := range lines {
+	for line := range bytes.SplitSeq(block, []byte("\n")) {
 		if bytes.HasPrefix(line, []byte("data:")) {
 			v := bytes.TrimPrefix(line[len("data:"):], []byte(" "))
 			dataLines = append(dataLines, v)
@@ -1694,7 +1698,11 @@ func splitSSEEvent(block []byte) (prefix []byte, payload []byte, hasData bool) {
 	if len(dataLines) == 0 {
 		return block, nil, false
 	}
-	return bytes.Join(prefixLines, []byte("\n")), bytes.Join(dataLines, []byte("\n")), true
+	payload = dataLines[0]
+	if len(dataLines) > 1 {
+		payload = bytes.Join(dataLines, []byte("\n"))
+	}
+	return bytes.Join(prefixLines, []byte("\n")), payload, true
 }
 
 // reassembleSSEEvent rebuilds an SSE event block from its prefix lines and a
@@ -2296,14 +2304,14 @@ func mergeLargeUsageChunks(ctx wrapper.HttpContext, chunk []byte, maxBufferBytes
 		if len(buffered) == 0 {
 			return chunk
 		}
-		return append(append([]byte(nil), buffered...), chunk...)
+		return append(buffered, chunk...)
 	}
 
 	out, newBuffer := mergeSSEEventState(buffered, chunk)
 	if len(newBuffer) > 0 {
 		ctx.SetContext(IncompleteChunk, true)
 		ctx.SetContext(IncompleteChunkData, newBuffer)
-		proxywasm.LogDebugf("the delta is stored: %s", string(newBuffer))
+		proxywasm.LogDebugf("incomplete SSE event buffered: %d bytes", len(newBuffer))
 	} else {
 		ctx.SetContext(IncompleteChunk, false)
 		ctx.SetContext(IncompleteChunkData, nil)
@@ -2314,8 +2322,8 @@ func mergeLargeUsageChunks(ctx wrapper.HttpContext, chunk []byte, maxBufferBytes
 // mergeSSEEventState is the pure core of mergeLargeUsageChunks: given the raw
 // block buffered so far (nil/empty when not mid-event) and the next
 // "\n\n"-delimited segment, it returns the block to emit (nil while still
-// accumulating) and the buffer to carry into the next call. No ctx/host calls,
-// so it is unit-testable.
+// accumulating) and the buffer to carry into the next call. The accumulator
+// belongs to the current stream and may be grown in place.
 //
 //   - mid-accumulation (buffered non-empty): the segment is the raw
 //     continuation of the previous event's data payload, appended verbatim;
@@ -2330,7 +2338,7 @@ func mergeLargeUsageChunks(ctx wrapper.HttpContext, chunk []byte, maxBufferBytes
 //     prefix included) so the prefix survives reassembly.
 func mergeSSEEventState(buffered, chunk []byte) (out []byte, newBuffer []byte) {
 	if len(buffered) > 0 {
-		combined := append(append([]byte(nil), buffered...), chunk...)
+		combined := append(buffered, chunk...)
 		if _, payload, _ := splitSSEEvent(combined); json.Valid(payload) {
 			return combined, nil
 		}
