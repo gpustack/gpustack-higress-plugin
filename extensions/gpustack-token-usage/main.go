@@ -1681,7 +1681,8 @@ func rewriteCompleteSSEEvents(ctx wrapper.HttpContext, combined []byte, maxBuffe
 // lines in one event join with "\n". hasData is false when the block carries no
 // data field at all — an SSE control line, a keep-alive comment, or a non-SSE
 // body such as a JSON rate-limit rejection — in which case the caller forwards
-// the block verbatim. A single data line is a read-only view of the block.
+// the block verbatim. Single prefix and data lines are read-only views of the
+// block.
 func splitSSEEvent(block []byte) (prefix []byte, payload []byte, hasData bool) {
 	var prefixLines, dataLines [][]byte
 	for line := range bytes.SplitSeq(block, []byte("\n")) {
@@ -1702,7 +1703,12 @@ func splitSSEEvent(block []byte) (prefix []byte, payload []byte, hasData bool) {
 	if len(dataLines) > 1 {
 		payload = bytes.Join(dataLines, []byte("\n"))
 	}
-	return bytes.Join(prefixLines, []byte("\n")), payload, true
+	if len(prefixLines) == 1 {
+		prefix = prefixLines[0]
+	} else {
+		prefix = bytes.Join(prefixLines, []byte("\n"))
+	}
+	return prefix, payload, true
 }
 
 // reassembleSSEEvent rebuilds an SSE event block from its prefix lines and a

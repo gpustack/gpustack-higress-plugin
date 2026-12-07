@@ -479,6 +479,18 @@ func TestSplitSSEEvent(t *testing.T) {
 	}
 }
 
+func TestSplitSSEEventBorrowsSinglePrefix(t *testing.T) {
+	const eventLine = "event: response.completed"
+	block := []byte(eventLine + "\ndata: {}")
+	prefix, payload, hasData := splitSSEEvent(block)
+	if !hasData || string(prefix) != eventLine || string(payload) != "{}" {
+		t.Fatalf("unexpected split: prefix=%q payload=%q hasData=%v", prefix, payload, hasData)
+	}
+	if &prefix[0] != &block[0] {
+		t.Fatal("single prefix line was copied")
+	}
+}
+
 func TestReassembleSSEEvent(t *testing.T) {
 	cases := []struct {
 		name    string
