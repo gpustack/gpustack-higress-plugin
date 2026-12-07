@@ -97,6 +97,25 @@ const (
 	// is the only point where the value is unambiguously the inbound one.
 	RequestIDKey = "gpustack_request_id"
 
+	// RequestPathKey holds the request's URI path (`/v1/chat/completions`),
+	// without its query string, captured at the request header phase. It is
+	// the endpoint this filter-chain pass is for -- read there rather than
+	// at report time because routing may rewrite `:path` on the way
+	// upstream. It is the live `:path` as this plugin sees it, taken as is:
+	// a filter ahead of it (the router, 900) has already normalised an
+	// alias-prefixed or video path to its `/v1/...` form, and a fallback
+	// re-entry replays whatever the previous attempt's filters left -- each
+	// pass is its own report (its own status_code), and reports the path
+	// of that pass. Nothing is carried across passes on purpose: the only
+	// channel that survives a redirect is a request header, which a client
+	// can seed, and the original spelling is not worth that trust question.
+	RequestPathKey = "gpustack_request_path"
+
+	// RequestMethodKey holds the request's HTTP method (`POST`), captured at
+	// the request header phase beside the path: the two name the endpoint
+	// together, and a path means different things under different methods.
+	RequestMethodKey = "gpustack_request_method"
+
 	// UpstreamResponseIDKey holds the id the model's own response carries:
 	// `id` for OpenAI Chat Completions and for every non-streaming body,
 	// `response.id` for the Responses API, `message.id` for Anthropic's
@@ -368,6 +387,15 @@ type ModelUsageMetrics struct {
 	// redirect of the same downstream request, so two reports can carry one
 	// value. A consumer must index it, not constrain it.
 	RequestID *string `json:"request_id,omitempty"`
+	// RequestPath is the URI path of the request as this plugin sees it
+	// (`/v1/chat/completions`), without the query string. It is the fact the
+	// server classifies an operation from: reported for every tracked
+	// request whatever the endpoint, so an endpoint the server's enum does
+	// not know yet is still recorded with its path rather than dropped.
+	RequestPath *string `json:"request_path,omitempty"`
+	// RequestMethod is the HTTP method the caller used (`POST`), upper-cased.
+	// Recorded beside the path: the two together are the endpoint.
+	RequestMethod *string `json:"request_method,omitempty"`
 	// UpstreamResponseID is the model's own id for this response
 	// (`chatcmpl-...`, `resp_...`, `msg_...`, and `embd-...` from a vLLM
 	// embeddings call). Whatever the upstream puts there is taken verbatim --
@@ -512,9 +540,15 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 		}
 		for _, e := range ah.Array() {
 			h := e.Get("header").String()
+			// ``attribute`` is optional: absent, the tag is stored under the
+			// header's own (lower-cased) name, so the common case needs one
+			// field and the row reads the same as the request did.
 			a := e.Get("attribute").String()
-			if h == "" || a == "" {
-				return errors.New("attributionHeaders[] entries need both header and attribute")
+			if h == "" {
+				return errors.New("attributionHeaders[] entries need a header")
+			}
+			if a == "" {
+				a = strings.ToLower(h)
 			}
 			config.AttributionHeaders = append(config.AttributionHeaders, AttributionHeader{Header: h, Attribute: a})
 		}
@@ -685,6 +719,16 @@ func prepareMetrics(ctx wrapper.HttpContext) bool {
 		ctx.SetContext(RequestIDKey, id)
 	} else {
 		proxywasm.LogDebugf("prepareMetrics: no %s on the request; reports will carry no request_id", requestIDHeader)
+	}
+	// The live `:path`, query stripped: the endpoint of this pass. Only the
+	// path is reported: the query is caller-private (and may carry an
+	// api-version selector), while the path is the endpoint.
+	if path := requestPath(headerOrEmpty(":path")); path != "" {
+		ctx.SetContext(RequestPathKey, path)
+	}
+	// The method is upper-cased here so the server stores one form.
+	if method, err := proxywasm.GetHttpRequestHeader(":method"); err == nil && method != "" {
+		ctx.SetContext(RequestMethodKey, strings.ToUpper(method))
 	}
 	if mt == "multipart/form-data" {
 		ctx.SetContext(MultipartContentType, contentType)
@@ -2045,6 +2089,8 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 		StatusCode:          optionalInt(ctx.GetContext(ResponseStatusCodeKey)),
 		TTFTMillis:          optionalInt64(ctx.GetContext(TimeToFirstTokenDuration)),
 		RequestID:           optionalString(ctx.GetStringContext(RequestIDKey, "")),
+		RequestPath:         optionalString(ctx.GetStringContext(RequestPathKey, "")),
+		RequestMethod:       optionalString(ctx.GetStringContext(RequestMethodKey, "")),
 		UpstreamResponseID:  optionalString(ctx.GetStringContext(UpstreamResponseIDKey, "")),
 		UserID:              base.UserID,
 		AccessKey:           base.AccessKey,
@@ -2165,6 +2211,35 @@ func optionalString(v string) *string {
 		return nil
 	}
 	return &v
+}
+
+// requestPath reduces a request target to the bare URI path. The target is
+// the full request-target -- `?query` included, absolute
+// (`https://host/v1/x`) when a proxy put that in `:path`, and for CONNECT
+// an authority form with no leading slash. Only a real path is worth a
+// column, and the query must not ride along with it. The escaped spelling
+// is kept (`%2F` stays `%2F`): it is the path as addressed, and decoding a
+// separator would change what the segments are.
+func requestPath(rawTarget string) string {
+	u, err := url.ParseRequestURI(rawTarget)
+	if err != nil {
+		return ""
+	}
+	path := u.EscapedPath()
+	if !strings.HasPrefix(path, "/") {
+		return ""
+	}
+	return path
+}
+
+// headerOrEmpty reads a request header, mapping the SDK's "absent" error
+// to "".
+func headerOrEmpty(name string) string {
+	v, err := proxywasm.GetHttpRequestHeader(name)
+	if err != nil {
+		return ""
+	}
+	return v
 }
 
 // optionalInt64 does the same for a context value that may be absent. TTFT
