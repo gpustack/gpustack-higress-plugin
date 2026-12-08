@@ -393,3 +393,113 @@ func TestMultipartStreamHeaderTerminatorSplitDoesNotCopy(t *testing.T) {
 		})
 	}
 }
+
+// In the preamble, mime/multipart ends the body only on a "--b--" line with
+// nothing but padding after it; "--b--not-a-delimiter" is skipped like any
+// other preamble line.
+func TestMultipartStreamPreambleClosingBoundary(t *testing.T) {
+	names := []string{"model", "n", "size"}
+	for _, pre := range []string{
+		"--b--not-a-delimiter\r\n",
+		"--b-- x\r\n",
+		"--b --\r\n",
+		"--b--\t\rx\r\n",
+	} {
+		body, ct := buildMultipart(t, "b", []mpPart{{"model", "", "flux"}, {"n", "", "3"}})
+		body = append([]byte(pre), body...)
+		want := readMultipartFields(body, ct, multipartFieldLimit, names...)
+		if want["model"] != "flux" {
+			t.Fatalf("%q: stdlib read %v", pre, want)
+		}
+		for chunk := 1; chunk <= 30; chunk++ {
+			if got := streamFields(body, ct, chunk, names...); !reflect.DeepEqual(got, want) {
+				t.Fatalf("%q chunk=%d: got %v; want %v", pre, chunk, got, want)
+			}
+		}
+	}
+	// A real closing line in the preamble still ends the body, as in stdlib.
+	body, ct := buildMultipart(t, "b", []mpPart{{"model", "", "flux"}})
+	body = append([]byte("--b-- \t\r\n"), body...)
+	if std, got := readMultipartFields(body, ct, multipartFieldLimit, "model"), streamFields(body, ct, 3, "model"); len(std) != 0 || len(got) != 0 {
+		t.Errorf("closing line in preamble: stdlib=%v scanner=%v; want both empty", std, got)
+	}
+}
+
+// The value limit applies to decoded bytes: an n of 342 soft line breaks
+// and "=32" is 1029 bytes on the wire but decodes to "2".
+func TestMultipartStreamQuotedPrintableLimitIsDecoded(t *testing.T) {
+	n := strings.Repeat("=\r\n", 342) + "=32"
+	long := strings.Repeat("=\r\n", 2000) + strings.Repeat("A=\r\n", 1500) // decodes to 1500 bytes
+	body, ct := buildMultipart(t, "b", []mpPart{{"n", "", n}, {"model", "", long}},
+		"quoted-printable", "quoted-printable")
+	want := readMultipartFields(body, ct, multipartFieldLimit, "model", "n")
+	if want["n"] != "2" || len(want["model"]) != multipartFieldLimit {
+		t.Fatalf("stdlib read n=%q model len %d", want["n"], len(want["model"]))
+	}
+	for _, chunk := range []int{1, 2, 3, 7, 64, 4096, len(body)} {
+		if got := streamFields(body, ct, chunk, "model", "n"); !reflect.DeepEqual(got, want) {
+			t.Fatalf("chunk=%d: n=%q model len %d", chunk, got["n"], len(got["model"]))
+		}
+	}
+}
+
+// Random quoted-printable values against NextPart: soft breaks with
+// padding, bad and lowercase escapes, control bytes, bare CR / LF, and
+// lines past quotedprintable's 4096-byte buffer.
+//
+// Input that fails to decode only goes in the last part. After a decode
+// error NextPart discards the rest of the part through the same failing
+// decoder, which leaves it mid-part and drops every later part; the scanner
+// keeps reading them. That stdlib quirk is not worth copying.
+func TestMultipartStreamQuotedPrintableMatchesStdlib(t *testing.T) {
+	rng := rand.New(rand.NewSource(5))
+	safe := []string{"a", "Z", " ", "\t", "=3D", "=3d", "=ZZ", "=\r\n", "= \r\n", "=\n",
+		"\r\n", "\n", "\r", "\xc3\xa9", "~", "=20\r\n", " \r\n"}
+	failing := append([]string{"=", "=4", "= x\r\n", "\x01"}, safe...)
+	names := []string{"model", "n", "size"}
+	for i := 0; i < 3000; i++ {
+		var parts []mpPart
+		var cte []string
+		count := 1 + rng.Intn(3)
+		for j := 0; j < count; j++ {
+			pieces := safe
+			var v strings.Builder
+			if j == count-1 {
+				pieces = failing
+				if rng.Intn(10) == 0 {
+					v.WriteString(strings.Repeat("x", 4000+rng.Intn(200)))
+				}
+			}
+			for k := 0; k < rng.Intn(40); k++ {
+				v.WriteString(pieces[rng.Intn(len(pieces))])
+			}
+			parts = append(parts, mpPart{name: names[rng.Intn(len(names))], value: v.String()})
+			cte = append(cte, "quoted-printable")
+		}
+		body, ct := buildMultipart(t, "", parts, cte...)
+		want := readMultipartFields(body, ct, multipartFieldLimit, names...)
+		chunk := 1 + rng.Intn(100)
+		if got := streamFields(body, ct, chunk, names...); !reflect.DeepEqual(got, want) {
+			t.Fatalf("chunk=%d: got %q; want %q\nbody %q", chunk, got, want, body)
+		}
+	}
+}
+
+// A quoted-printable field holds at most one 4096-byte line while decoding,
+// however long the line on the wire and however the body is chunked.
+func TestMultipartStreamQuotedPrintableLineIsBounded(t *testing.T) {
+	body, ct := buildMultipart(t, "b", []mpPart{{"model", "", strings.Repeat("=41", 1<<20) + "\r\nend"}},
+		"quoted-printable")
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	s := newMultipartFieldScanner(ct, multipartFieldLimit, "model")
+	s.Feed(body) // one chunk, so the line's newline is in view
+	runtime.ReadMemStats(&after)
+	if got := s.Fields()["model"]; len(got) != multipartFieldLimit || got[0] != 'A' {
+		t.Fatalf("model len %d", len(got))
+	}
+	if got := after.TotalAlloc - before.TotalAlloc; got > 64<<10 {
+		t.Errorf("decoding a 3 MiB line allocated %d bytes", got)
+	}
+}
