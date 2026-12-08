@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/textproto"
 	"reflect"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -451,9 +452,13 @@ func TestMultipartStreamQuotedPrintableLimitIsDecoded(t *testing.T) {
 // error NextPart discards the rest of the part through the same failing
 // decoder, which leaves it mid-part and drops every later part; the scanner
 // keeps reading them. That stdlib quirk is not worth copying.
+//
+// A soft break with padding before the newline ("= \r\n") is skipped too:
+// Go 1.24's reader rejects it and 1.25+ accepts it, so the oracle depends on
+// the toolchain. TestMultipartStreamQuotedPrintablePaddedSoftBreak pins it.
 func TestMultipartStreamQuotedPrintableMatchesStdlib(t *testing.T) {
 	rng := rand.New(rand.NewSource(5))
-	safe := []string{"a", "Z", " ", "\t", "=3D", "=3d", "=ZZ", "=\r\n", "= \r\n", "=\n",
+	safe := []string{"a", "Z", " ", "\t", "=3D", "=3d", "=ZZ", "=\r\n", "=\n",
 		"\r\n", "\n", "\r", "\xc3\xa9", "~", "=20\r\n", " \r\n"}
 	failing := append([]string{"=", "=4", "= x\r\n", "\x01"}, safe...)
 	names := []string{"model", "n", "size"}
@@ -473,7 +478,11 @@ func TestMultipartStreamQuotedPrintableMatchesStdlib(t *testing.T) {
 			for k := 0; k < rng.Intn(40); k++ {
 				v.WriteString(pieces[rng.Intn(len(pieces))])
 			}
-			parts = append(parts, mpPart{name: names[rng.Intn(len(names))], value: v.String()})
+			value := v.String()
+			if paddedSoftBreak.MatchString(value) {
+				value = paddedSoftBreak.ReplaceAllString(value, "=$1")
+			}
+			parts = append(parts, mpPart{name: names[rng.Intn(len(names))], value: value})
 			cte = append(cte, "quoted-printable")
 		}
 		body, ct := buildMultipart(t, "", parts, cte...)
@@ -501,5 +510,20 @@ func TestMultipartStreamQuotedPrintableLineIsBounded(t *testing.T) {
 	}
 	if got := after.TotalAlloc - before.TotalAlloc; got > 64<<10 {
 		t.Errorf("decoding a 3 MiB line allocated %d bytes", got)
+	}
+}
+
+// "=" then padding then a line end (or the end of the value).
+var paddedSoftBreak = regexp.MustCompile(`=[ \t]+(\r?\n|$)`)
+
+// RFC 2045 says trailing whitespace on a line is dropped, so "= \r\n" is a
+// soft line break. Go 1.25+ decodes it that way; 1.24, which builds the
+// wasm, stops at it. The scanner follows the RFC whatever the toolchain.
+func TestMultipartStreamQuotedPrintablePaddedSoftBreak(t *testing.T) {
+	body, ct := buildMultipart(t, "b", []mpPart{{"model", "", "fl= \r\nux=\t\r\n-1= "}}, "quoted-printable")
+	for chunk := 1; chunk <= len(body); chunk++ {
+		if got := streamFields(body, ct, chunk, "model")["model"]; got != "flux-1" {
+			t.Fatalf("chunk=%d: model = %q; want flux-1", chunk, got)
+		}
 	}
 }
