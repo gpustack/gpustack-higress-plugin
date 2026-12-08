@@ -3,7 +3,8 @@
 // currently wired into the openai provider.
 //
 // Per the OpenAI Chat Completions API spec, the o-series and gpt-5+ reasoning
-// models reject the deprecated max_tokens parameter, so the proxy rewrites it
+// models (judged by generation pattern: gpustack/gpustack#7040) reject the
+// deprecated max_tokens parameter, so the proxy rewrites it
 // to max_completion_tokens for those models while leaving legacy models (where
 // max_tokens remains the documented parameter) untouched. See
 // gpustack/gpustack#6505.
@@ -11,6 +12,7 @@
 package provider
 
 import (
+	"regexp"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -23,45 +25,62 @@ func TestRequiresMaxCompletionTokens(t *testing.T) {
 		want  bool
 	}{
 		// Reasoning families per the OpenAI spec — max_tokens rejected.
-		{"gpt-5.6-luna", true},
 		{"gpt-5", true},
+		{"gpt-5.6-luna", true},
 		{"gpt-5-mini", true},
 		{"gpt-5-nano", true},
 		{"gpt-5-chat-latest", true},
 		{"GPT-5.6-LUNA", true},
+		// GPT-6 replaces the retiring gpt-5 / o3 ids (gpustack/gpustack#7040);
+		// the pattern, not a list entry, is what covers them.
+		{"gpt-6.2-sol", true},
+		{"gpt-6.1-terra", true},
+		{"gpt-6-luna", true},
+		{"GPT-6-LUNA", true},
+		{"gpt-7-mini", true},
+		{"gpt-10", true},
 		{"o1", true},
 		{"o1-mini", true},
 		{"o1-preview", true},
 		{"o3", true},
 		{"o3-mini", true},
+		{"o3-pro", true},
 		{"o4-mini", true},
+		{"o5", true},
 		// Namespaced the way the GPUStack server normalizes them.
 		{"openai/gpt-5.6-luna", true},
+		{"openai/gpt-6.2-sol", true},
 		{"openai/o3-mini", true},
 		// Legacy models — max_tokens stays valid, must NOT be rewritten.
 		{"gpt-4o", false},
 		{"gpt-4o-mini", false},
 		{"gpt-4.1", false},
+		{"gpt-4", false},
 		{"gpt-4-turbo", false},
 		{"gpt-3.5-turbo", false},
+		{"gpt-oss-120b", false},
 		{"text-embedding-3-small", false},
 		{"qwen3-32b", false},
 		{"deepseek-r1", false},
+		// The families must start the name.
+		{"my-gpt-5", false},
+		{"o", false},
 		// The namespace is judged by its last segment only.
 		{"gpt-5/ollama", false},
 		{"", false},
 	}
 	for _, tt := range openAITests {
-		assert.Equal(t, tt.want, requiresMaxCompletionTokens(tt.model, openaiMaxCompletionTokenModelPrefixes), "model=%q", tt.model)
+		assert.Equal(t, tt.want, requiresMaxCompletionTokens(tt.model, openaiMaxCompletionTokenModels), "model=%q", tt.model)
 	}
 
 	// Other providers extend the same judgment with their own restricted
-	// families, independently of the OpenAI list.
-	t.Run("custom provider prefix list", func(t *testing.T) {
-		custom := []string{"glm-5", "hunyuan-turbo-l"}
+	// families, independently of the OpenAI pattern.
+	t.Run("custom provider pattern", func(t *testing.T) {
+		custom := regexp.MustCompile(`^(?:glm-5|hunyuan-turbo-l)`)
 		assert.True(t, requiresMaxCompletionTokens("glm-5-air", custom))
 		assert.True(t, requiresMaxCompletionTokens("some-ns/Hunyuan-Turbo-L", custom))
 		assert.False(t, requiresMaxCompletionTokens("gpt-5.6-luna", custom))
+		assert.False(t, requiresMaxCompletionTokens("gpt-6.2-sol", custom))
 		assert.False(t, requiresMaxCompletionTokens("", custom))
 	})
 }
@@ -124,21 +143,30 @@ func TestRewriteMaxTokensToMaxCompletionTokens(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := rewriteMaxTokensToMaxCompletionTokens([]byte(tt.input), openaiMaxCompletionTokenModelPrefixes)
+			got, err := rewriteMaxTokensToMaxCompletionTokens([]byte(tt.input), openaiMaxCompletionTokenModels)
 			require.NoError(t, err)
 			assert.JSONEq(t, tt.want, string(got))
 		})
 	}
 
+	t.Run("gpt-6 replacement ids are rewritten like gpt-5", func(t *testing.T) {
+		for _, model := range []string{"gpt-6.2-sol", "openai/GPT-6.1-TERRA", "gpt-6-luna"} {
+			got, err := rewriteMaxTokensToMaxCompletionTokens([]byte(`{"model":"`+model+`","max_tokens":16,"messages":[]}`), openaiMaxCompletionTokenModels)
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"model":"`+model+`","max_completion_tokens":16,"messages":[]}`, string(got), "model=%q", model)
+		}
+	})
+
 	// Same helpers, a different provider's restricted families.
-	t.Run("custom provider prefix list", func(t *testing.T) {
+	t.Run("custom provider pattern", func(t *testing.T) {
+		custom := regexp.MustCompile(`^glm-5`)
 		input := `{"model":"glm-5-air","max_tokens":512,"messages":[]}`
-		got, err := rewriteMaxTokensToMaxCompletionTokens([]byte(input), []string{"glm-5"})
+		got, err := rewriteMaxTokensToMaxCompletionTokens([]byte(input), custom)
 		require.NoError(t, err)
 		assert.JSONEq(t, `{"model":"glm-5-air","max_completion_tokens":512,"messages":[]}`, string(got))
 
-		// The OpenAI families are not restricted under this provider's list.
-		got, err = rewriteMaxTokensToMaxCompletionTokens([]byte(`{"model":"gpt-4o","max_tokens":512,"messages":[]}`), []string{"glm-5"})
+		// The OpenAI families are not restricted under this provider's pattern.
+		got, err = rewriteMaxTokensToMaxCompletionTokens([]byte(`{"model":"gpt-4o","max_tokens":512,"messages":[]}`), custom)
 		require.NoError(t, err)
 		assert.JSONEq(t, `{"model":"gpt-4o","max_tokens":512,"messages":[]}`, string(got))
 	})

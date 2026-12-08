@@ -126,5 +126,25 @@ func TestOpenAIMaxCompletionTokensRewrite(t *testing.T) {
 			require.False(t, gjson.GetBytes(processed, "max_tokens").Exists())
 			require.Equal(t, int64(256), gjson.GetBytes(processed, "max_completion_tokens").Int())
 		})
+
+		// GPT-6 ids replace the retiring gpt-5 / o3 ones and are covered by the
+		// generation pattern, not by a list entry (gpustack/gpustack#7040).
+		t.Run("rewrites max_tokens for the gpt-6 replacement ids", func(t *testing.T) {
+			host, status := wasmhost.NewTestHost(openaiMaxCompletionTokensConfig)
+			defer host.Reset()
+			require.Equal(t, types.OnPluginStartStatusOK, status)
+
+			host.CallOnHttpRequestHeaders(openaiMaxTokensChatHeaders())
+			body := `{"model":"gpt-6.2-sol","max_tokens":1024,"messages":[{"role":"user","content":"Hello"}],"stream":false}`
+			action := host.CallOnHttpRequestBody([]byte(body))
+			require.Equal(t, types.ActionContinue, action)
+
+			processed := host.GetRequestBody()
+			require.NotNil(t, processed)
+			require.False(t, gjson.GetBytes(processed, "max_tokens").Exists(),
+				"max_tokens must not reach OpenAI for gpt-6 family models: %s", processed)
+			require.Equal(t, int64(1024), gjson.GetBytes(processed, "max_completion_tokens").Int())
+		})
+
 	})
 }

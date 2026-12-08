@@ -287,10 +287,10 @@ func (m *openaiProvider) TransformRequestBody(ctx wrapper.HttpContext, apiName A
 	// GPUStack-local: normalize the deprecated max_tokens parameter per the
 	// OpenAI Chat Completions spec for reasoning models that only accept
 	// max_completion_tokens. Helpers live in max_completion_tokens.go so other
-	// providers can reuse them with their own model prefix list.
-	// See gpustack/gpustack#6505.
+	// providers can reuse them with their own model pattern.
+	// See gpustack/gpustack#6505 and gpustack/gpustack#7040.
 	if apiName == ApiNameChatCompletion {
-		if body, err = rewriteMaxTokensToMaxCompletionTokens(body, openaiMaxCompletionTokenModelPrefixes); err != nil {
+		if body, err = rewriteMaxTokensToMaxCompletionTokens(body, openaiMaxCompletionTokenModels); err != nil {
 			return nil, err
 		}
 	}
