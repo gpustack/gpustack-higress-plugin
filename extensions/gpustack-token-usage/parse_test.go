@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"github.com/tidwall/gjson"
 	"mime/multipart"
 	"testing"
 )
@@ -369,5 +370,28 @@ func TestIsOpenAIUsageOnlyChunk(t *testing.T) {
 				t.Errorf("isOpenAIUsageOnlyChunk(%s) = %v, want %v", c.body, got, c.want)
 			}
 		})
+	}
+}
+
+// “attribute“ is optional: an entry naming only the header stores its value
+// under the header's own lower-cased name, so the row reads the way the
+// request did.
+func TestParseAttributionHeadersAttributeDefaultsToHeader(t *testing.T) {
+	var config PluginConfig
+	raw := `{"attributionHeaders":[{"header":"User-Agent"},{"header":"x-app-id","attribute":"app_id"}]}`
+	if err := parseConfig(gjson.Parse(raw), &config); err != nil {
+		t.Fatal(err)
+	}
+	want := []AttributionHeader{
+		{Header: "User-Agent", Attribute: "user-agent"},
+		{Header: "x-app-id", Attribute: "app_id"},
+	}
+	if len(config.AttributionHeaders) != len(want) {
+		t.Fatalf("got %v, want %v", config.AttributionHeaders, want)
+	}
+	for i := range want {
+		if config.AttributionHeaders[i] != want[i] {
+			t.Errorf("entry %d = %+v, want %+v", i, config.AttributionHeaders[i], want[i])
+		}
 	}
 }

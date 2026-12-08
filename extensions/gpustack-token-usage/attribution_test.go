@@ -82,7 +82,6 @@ func TestAttributionHeadersResetOnReparse(t *testing.T) {
 func TestParseAttributionHeadersRejectsMalformed(t *testing.T) {
 	cases := []string{
 		`{"attributionHeaders":{"x-app-id":"app_id"}}`,    // not an array
-		`{"attributionHeaders":[{"header":"x-app-id"}]}`,  // attribute missing
 		`{"attributionHeaders":[{"attribute":"app_id"}]}`, // header missing
 	}
 	for _, raw := range cases {
