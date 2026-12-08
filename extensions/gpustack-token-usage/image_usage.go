@@ -124,6 +124,10 @@ func readMultipartFields(body []byte, contentType string, limit int64, names ...
 	if !ok {
 		return nil
 	}
+	return readMultipartFrom(bytes.NewReader(body), boundary, limit, names...)
+}
+
+func readMultipartFrom(r io.Reader, boundary string, limit int64, names ...string) map[string]string {
 	want := make(map[string]bool, len(names))
 	// A last-value field can still change after every field has been
 	// seen, so the parts after it have to be walked too. A keep-first
@@ -135,7 +139,7 @@ func readMultipartFields(body []byte, contentType string, limit int64, names ...
 		keepScanning = keepScanning || !multipartKeepsFirst(name)
 	}
 	fields := make(map[string]string, len(names))
-	mr := multipart.NewReader(bytes.NewReader(body), boundary)
+	mr := multipart.NewReader(r, boundary)
 	for {
 		part, err := mr.NextPart()
 		if err != nil {

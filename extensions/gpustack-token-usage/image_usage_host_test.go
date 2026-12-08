@@ -168,6 +168,15 @@ func TestImageReportsThroughTheHost(t *testing.T) {
 			count: 4, pixels: 4 * px,
 		},
 		{
+			name: "stream ending on an empty usage object meters nothing",
+			x: imageExchange{path: "/v1/images/generations", contentType: "application/json", body: streamBody,
+				status: "200", respHeaders: sseType(), chunks: [][]byte{
+					[]byte(sseEvent(imageChunk(0, nil))),
+					[]byte(sseEvent(map[string]any{"created": 1, "object": "list", "usage": map[string]any{}})),
+				}},
+			count: 0, pixels: 0,
+		},
+		{
 			name: "[DONE] split across chunks with CRLF still counts",
 			x: imageExchange{path: "/v1/images/generations", contentType: "application/json", body: streamBody,
 				status: "200", respHeaders: sseType(), chunks: [][]byte{

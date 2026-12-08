@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"math/rand"
 	"mime/multipart"
@@ -589,5 +590,43 @@ func BenchmarkScanEscapedSlashes(b *testing.B) {
 			s.Feed(c[:n])
 			c = c[n:]
 		}
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.n += n
+	return n, err
+}
+
+// A model-only read (TTS, STT) stops at the model field instead of walking
+// the upload behind it; a read for n / size, which keep their last value,
+// goes to the end.
+func TestMultipartModelOnlyStopsEarly(t *testing.T) {
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	fw, _ := w.CreateFormField("model")
+	fmt.Fprint(fw, "whisper-1")
+	f, _ := w.CreateFormFile("file", "a.wav")
+	_, _ = f.Write(bytes.Repeat([]byte("RIFF"), 1<<18))
+	w.Close()
+	body := buf.Bytes()
+
+	r := &countingReader{r: bytes.NewReader(body)}
+	if got := readMultipartFrom(r, w.Boundary(), multipartFieldLimit, "model")["model"]; got != "whisper-1" {
+		t.Errorf("model = %q", got)
+	}
+	if r.n > len(body)/4 {
+		t.Errorf("model-only read consumed %d of %d bytes", r.n, len(body))
+	}
+	r = &countingReader{r: bytes.NewReader(body)}
+	readMultipartFrom(r, w.Boundary(), multipartFieldLimit, "model", "n", "size")
+	if r.n != len(body) {
+		t.Errorf("image read consumed %d of %d bytes; want all", r.n, len(body))
 	}
 }
