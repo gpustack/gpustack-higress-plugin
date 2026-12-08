@@ -9,7 +9,6 @@ import (
 	"io"
 	"math"
 	"mime"
-	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -223,6 +222,21 @@ const (
 	// disconnect before the first byte), which is what makes the field
 	// absent rather than 0 on the wire.
 	ResponseStatusCodeKey = "gpustack_response_status_code"
+
+	// ImageMeteringKey is set for a tracked request to an image endpoint
+	// (ImageOnPathSuffix); its report carries image_count /
+	// image_pixel_count.
+	ImageMeteringKey = "gpustack_image_metering"
+	// ImageRequestParamsKey holds the request's imageRequestParams.
+	ImageRequestParamsKey = "gpustack_image_request_params"
+	// ImageScannerKey holds the *imageResponseScanner observing a 2xx,
+	// uncompressed image response. Absent when the body is not read: a
+	// compressed body (the wrapper does not hand those to plugins) or a
+	// non-2xx response.
+	ImageScannerKey = "gpustack_image_scanner"
+	// ImageEmptyBodyKey is set for a header-only image response, which
+	// delivered no image.
+	ImageEmptyBodyKey = "gpustack_image_empty_body"
 )
 
 func main() {}
@@ -288,6 +302,9 @@ type PluginConfig struct {
 	// tokenEstimationConfig). It only ever adds fields to the report; the
 	// upstream usage chunk, when it arrives, remains the authoritative count.
 	TokenEstimation tokenEstimationConfig
+	// ImageOnPathSuffix lists the image generation endpoints whose reports
+	// carry image_count / image_pixel_count (see image_usage.go).
+	ImageOnPathSuffix []string
 }
 
 // tokenEstimationConfig is the `tokenEstimation` block: which vocabulary and
@@ -363,6 +380,14 @@ type ModelUsageMetrics struct {
 	// encoder chain, i.e. after gpustack-ai-proxy has remapped a provider
 	// 401/403 to 502.
 	StatusCode *int `json:"status_code,omitempty"`
+	// ImageCount / ImagePixelCount meter an image generation request: the
+	// images the upstream delivered, and their total pixels (image_count *
+	// width * height of the requested size, 0 for a symbolic size). Present
+	// on every report for an image endpoint, 0 included, and absent for
+	// every other endpoint. See computeImageUsage for when the requested n
+	// stands in for a count the response could not give.
+	ImageCount      *int64 `json:"image_count,omitempty"`
+	ImagePixelCount *int64 `json:"image_pixel_count,omitempty"`
 	// TTFTMillis is the interval from request entry to the first response body
 	// chunk, streaming only; absent on the non-streaming path, which never sees
 	// intermediate chunks. Same value the client is handed as
@@ -480,6 +505,10 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 		"/messages",
 		"/embeddings",
 		"/rerank",
+	})
+	config.ImageOnPathSuffix = buildPathSuffixes(json.Get("imageOnPathSuffix"), []string{
+		"/images/generations",
+		"/images/edits",
 	})
 
 	endpoint := json.Get("endpoint")
@@ -765,9 +794,17 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 
 	// 1. Check if metrics tracking requires reading the request body.
 	metricsNeedBody := prepareMetrics(ctx)
+	imageMetering := metricsNeedBody && matchPathSuffix(ctx.Path(), config.ImageOnPathSuffix)
+	if imageMetering {
+		ctx.SetContext(ImageMeteringKey, true)
+	}
 
-	// 2. Check if stream injection requires reading the request body.
-	streamNeedBody := prepareStream(ctx, config)
+	// 2. Check if stream injection requires reading the request body. An
+	// image request is metered by its images, never by the text path, even
+	// when enableOnPathSuffix also lists it: the text path would inject
+	// stream_options and expect to strip a usage chunk on a response that
+	// prepareImageResponse handles instead.
+	streamNeedBody := !imageMetering && prepareStream(ctx, config)
 
 	// 3. Neither needs the body: skip body read.
 	if !metricsNeedBody && !streamNeedBody {
@@ -786,29 +823,11 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 }
 
 func extractModelFromMultipart(body []byte, contentType string) string {
-	_, params, err := mime.ParseMediaType(contentType)
-	if err != nil {
-		proxywasm.LogDebugf("extractModelFromMultipart: failed to parse content type: %v", err)
-		return ""
-	}
-	boundary, ok := params["boundary"]
-	if !ok {
-		return ""
-	}
-	mr := multipart.NewReader(bytes.NewReader(body), boundary)
-	for {
-		part, err := mr.NextPart()
-		if err != nil {
-			break
-		}
-		if part.FormName() == "model" {
-			var buf bytes.Buffer
-			_, _ = buf.ReadFrom(io.LimitReader(part, 1024))
-			return strings.TrimSpace(buf.String())
-		}
-	}
-	return ""
+	return readMultipartFields(body, contentType, multipartFieldLimit, "model")["model"]
 }
+
+// multipartFieldLimit caps each multipart text field read from a request.
+const multipartFieldLimit = 1024
 
 func removeHeader(name string, headers [][2]string) [][2]string {
 	var rtn = [][2]string{}
@@ -870,16 +889,28 @@ func applyAttributionHeaders(m *ModelUsageMetrics, dims []AttributionHeader, hea
 // usage-only chunk before it leaves the proxy — the client's contract is
 // preserved while the proxy still gets reliable usage telemetry.
 func processRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte, headers [][2]string) [][2]string {
+	imageMetering := ctx.GetBoolContext(ImageMeteringKey, false)
 	if multipartCT, ok := ctx.GetContext(MultipartContentType).(string); ok {
-		if model := extractModelFromMultipart(body, multipartCT); model != "" {
+		names := []string{"model"}
+		if imageMetering {
+			names = append(names, "n", "size")
+		}
+		fields := readMultipartFields(body, multipartCT, multipartFieldLimit, names...)
+		if model := fields["model"]; model != "" {
 			ctx.SetContext(RequestModelKey, model)
 		}
 		ctx.SetContext(IsStreamingResponse, false)
+		if imageMetering {
+			headers = captureImageRequest(ctx, imageRequestFromMultipart(fields), headers)
+		}
 		return headers
 	}
 
 	if model := gjson.GetBytes(body, "model").String(); model != "" {
 		ctx.SetContext(RequestModelKey, model)
+	}
+	if imageMetering {
+		headers = captureImageRequest(ctx, parseImageRequestJSON(body), headers)
 	}
 
 	if cb := extractRequestContentBytes(body); cb > 0 {
@@ -1047,6 +1078,9 @@ func onHttpResponseHeaders(ctx wrapper.HttpContext, config PluginConfig) types.A
 	// carries no header.
 	echoRequestID(ctx, config)
 	captureResponseStatusCode(ctx)
+	if ctx.GetBoolContext(ImageMeteringKey, false) {
+		return prepareImageResponse(ctx)
+	}
 	if !processBody {
 		// Reporting is deferred to onHttpStreamDone — a single emission
 		// point that fires for clean completions, upstream errors, and
@@ -1182,7 +1216,83 @@ func captureResponseContentEncoding(ctx wrapper.HttpContext) {
 	}
 }
 
+// captureImageRequest keeps the metering parameters of an image request and
+// strips accept-encoding from it.
+//
+// The wrapper hands a plugin no compressed body, and only the body says how
+// many images were delivered (fewer than n is a valid answer) or whether a
+// stream failed part way. A streamed text request strips accept-encoding for
+// the same reason. The cost is compression of the image response to the
+// client, which for base64 of already-compressed PNG/JPEG data is small.
+func captureImageRequest(ctx wrapper.HttpContext, p imageRequestParams, headers [][2]string) [][2]string {
+	ctx.SetContext(ImageRequestParamsKey, p)
+	return removeHeader("accept-encoding", headers)
+}
+
+// prepareImageResponse decides, at response headers, how an image response
+// is metered. Its body is never buffered: a 2xx body the wrapper hands over
+// is observed chunk by chunk by an imageResponseScanner, and every other body
+// is not read at all.
+func prepareImageResponse(ctx wrapper.HttpContext) types.Action {
+	if !is2xx(ctx) {
+		// Nothing is metered for a failed request; its body is not needed.
+		ctx.DontReadResponseBody()
+		return types.ActionContinue
+	}
+	if !ctx.HasResponseBody() {
+		ctx.SetContext(ImageEmptyBodyKey, true)
+		ctx.SetContext(ResponseCompletedKey, true)
+		ctx.DontReadResponseBody()
+		return types.ActionContinue
+	}
+	if ctx.IsBinaryResponseBody() {
+		// An upstream that compresses without being asked (or answers in
+		// octet-stream): the body is never handed to the plugin, so it cannot
+		// signal its own end, and a 2xx is taken as completed, as for any
+		// other endpoint whose body is not read.
+		ctx.SetContext(ResponseCompletedKey, true)
+		ctx.DontReadResponseBody()
+		return types.ActionContinue
+	}
+	contentType, _ := proxywasm.GetHttpResponseHeader("content-type")
+	sse := strings.Contains(strings.ToLower(contentType), "text/event-stream")
+	ctx.SetContext(ImageScannerKey, newImageResponseScanner(sse))
+	return types.ActionContinue
+}
+
+// reportedImageUsage is the host-side half of computeImageUsage: it gathers
+// the request parameters and the response outcome from the context.
+func reportedImageUsage(ctx wrapper.HttpContext, completed bool) (count, pixels int64) {
+	params, ok := ctx.GetContext(ImageRequestParamsKey).(imageRequestParams)
+	if !ok {
+		// The body was never parsed: the OpenAI default of one image.
+		params = imageRequestParams{N: 1}
+	}
+	outcome := imageResponseOutcome{
+		Completed: completed,
+		EmptyBody: ctx.GetBoolContext(ImageEmptyBodyKey, false),
+	}
+	if status, ok := ctx.GetContext(ResponseStatusCodeKey).(int); ok {
+		outcome.Status = status
+	}
+	if scanner, ok := ctx.GetContext(ImageScannerKey).(*imageResponseScanner); ok {
+		outcome.Scanned = true
+		outcome.Failed, outcome.SawData, outcome.Images = scanner.Outcome()
+		outcome.Unterminated = !scanner.Terminated()
+	}
+	return computeImageUsage(params, outcome)
+}
+
 func onStreamingResponseBody(ctx wrapper.HttpContext, config PluginConfig, data []byte, endOfStream bool) []byte {
+	if scanner, ok := ctx.GetContext(ImageScannerKey).(*imageResponseScanner); ok {
+		// Observation only: the chunk is forwarded as received.
+		scanner.Feed(data)
+		if endOfStream {
+			scanner.Finish()
+			ctx.SetContext(ResponseCompletedKey, true)
+		}
+		return data
+	}
 	// Non-streaming responses (embeddings, stream:false completions, and
 	// stream:true requests whose upstream answered with a single JSON body)
 	// are sniff-only: pass every chunk through untouched (client keeps
@@ -2101,6 +2211,10 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 		ProviderID:          providerID,
 	}
 	metrics.EstimatedInputToken, metrics.EstimatedOutputToken = reportedEstimates(ctx, config)
+	if ctx.GetBoolContext(ImageMeteringKey, false) {
+		count, pixels := reportedImageUsage(ctx, completed)
+		metrics.ImageCount, metrics.ImagePixelCount = &count, &pixels
+	}
 
 	body, err := json.Marshal(metrics)
 	if err != nil {
