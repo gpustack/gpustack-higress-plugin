@@ -132,6 +132,9 @@ const (
 	MetricsReportedKey     = "gpustack_metrics_reported"
 	RequestHeadersKey      = "gpustack_headers"
 	MultipartContentType   = "gpustack_multipart_content_type"
+	// MultipartScannerKey holds the *multipartFieldScanner reading the
+	// fields of a streamed multipart request body.
+	MultipartScannerKey = "gpustack_multipart_scanner"
 
 	// ResponseContentEncodingKey holds the upstream response's
 	// content-encoding header (e.g. "gzip"), captured on the non-streaming
@@ -247,6 +250,10 @@ func init() {
 		wrapper.ParseConfig(parseConfig),
 		wrapper.ProcessRequestHeaders(onHttpRequestHeaders),
 		wrapper.ProcessRequestBody(onHttpRequestBody),
+		// Multipart bodies are scanned as they stream (see
+		// onStreamingRequestBody); everything else calls BufferRequestBody
+		// in the header phase and goes through onHttpRequestBody as before.
+		wrapper.ProcessStreamingRequestBody(onStreamingRequestBody),
 		wrapper.ProcessResponseHeaders(onHttpResponseHeaders),
 		wrapper.ProcessStreamingResponseBody(onStreamingResponseBody),
 		wrapper.ProcessStreamDone(onHttpStreamDone),
@@ -819,7 +826,62 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		return types.ActionContinue
 	}
 	ctx.SetContext(RequestHeadersKey, hs)
+	if multipartCT, ok := ctx.GetContext(MultipartContentType).(string); ok && !streamNeedBody {
+		return startMultipartScan(ctx, config, multipartCT, hs)
+	}
+	ctx.BufferRequestBody()
 	return types.HeaderStopIteration
+}
+
+// startMultipartScan sets up a multipart request (TTS, STT, images/edits) to
+// be read as it streams instead of buffered whole. An images/edits upload
+// carries an image and a mask of tens of MB, and the plugin only needs
+// `model` (plus `n` / `size` for images). Everything that changes the
+// request headers happens here, because they are sent upstream with the
+// first body chunk.
+func startMultipartScan(ctx wrapper.HttpContext, config PluginConfig, contentType string, headers [][2]string) types.Action {
+	names := []string{"model"}
+	imageMetering := ctx.GetBoolContext(ImageMeteringKey, false)
+	if imageMetering {
+		names = append(names, "n", "size")
+		headers = removeHeader("accept-encoding", headers)
+		_ = proxywasm.ReplaceHttpRequestHeaders(headers)
+	}
+	ctx.SetContext(IsStreamingResponse, false)
+	ctx.SetContext(MultipartScannerKey, newMultipartFieldScanner(contentType, multipartFieldLimit, names...))
+	ctx.SetContext(BaseMetricsKey, buildBaseMetrics(ctx, config, headers))
+	return types.ActionContinue
+}
+
+// onStreamingRequestBody feeds a multipart body to its scanner and passes
+// every chunk through unchanged. The fields found are applied to the report
+// as soon as each one is complete (see below), not only at end of stream.
+func onStreamingRequestBody(ctx wrapper.HttpContext, config PluginConfig, chunk []byte, endOfStream bool) []byte {
+	scanner, ok := ctx.GetContext(MultipartScannerKey).(*multipartFieldScanner)
+	if !ok {
+		return chunk
+	}
+	before := scanner.updates
+	scanner.Feed(chunk)
+	// Publish as soon as a field lands: an upstream that answers early
+	// (a 413 mid-upload) cancels the rest of the body, and end of stream
+	// never comes.
+	if scanner.updates != before {
+		applyMultipartFields(ctx, scanner.Fields())
+	}
+	return chunk
+}
+
+func applyMultipartFields(ctx wrapper.HttpContext, fields map[string]string) {
+	if model := fields["model"]; model != "" {
+		ctx.SetContext(RequestModelKey, model)
+		if base, ok := ctx.GetContext(BaseMetricsKey).(*ModelUsageMetrics); ok {
+			base.Model = model
+		}
+	}
+	if ctx.GetBoolContext(ImageMeteringKey, false) {
+		ctx.SetContext(ImageRequestParamsKey, imageRequestFromMultipart(fields))
+	}
 }
 
 func extractModelFromMultipart(body []byte, contentType string) string {
