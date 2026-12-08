@@ -983,12 +983,16 @@ func processRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byt
 	// Token estimation keeps the extracted text for the report-time count
 	// (see RequestTextKey); only a recognised text shape is worth holding.
 	// Multipart bodies never reach here for text (see the early return
-	// above) and are not estimated. Nothing is collected without a report
-	// endpoint: reportMetrics has no consumer for it then, and the output
-	// accumulator would hold up to MaxTextBytes per request for nothing.
-	// Untracked requests (prepareMetrics said no) are skipped for the same
-	// reason: stream processing can still route them through here.
-	if config.TokenEstimation.Enabled && config.ReportClient != nil && ctx.GetBoolContext(MetricsTrackingKey, false) {
+	// above) and are not estimated. An image request is metered by its
+	// images and carries no estimate either: its `prompt` is a recognised
+	// text shape, but a token count beside image_count is noise on an
+	// operation that has no token usage. Nothing is collected without
+	// a report endpoint: reportMetrics has no consumer for it then, and
+	// the output accumulator would hold up to MaxTextBytes per request
+	// for nothing. Untracked requests (prepareMetrics said no) are
+	// skipped for the same reason: stream processing can still route
+	// them through here.
+	if !imageMetering && config.TokenEstimation.Enabled && config.ReportClient != nil && ctx.GetBoolContext(MetricsTrackingKey, false) {
 		if req := tokenizer.RequestText(body); req.OK {
 			ctx.SetContext(RequestTextKey, req)
 		}

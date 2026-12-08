@@ -91,6 +91,18 @@ func assertImageReport(t *testing.T, report gjson.Result, count, pixels int64) {
 	if got := report.Get("image_pixel_count").Int(); got != pixels {
 		t.Errorf("image_pixel_count = %d; want %d", got, pixels)
 	}
+	// Image generation has no token usage, so the report carries nothing
+	// a consumer could read as tokens: not this plugin's own estimate,
+	// and not the byte / chunk factors the server estimates from when a
+	// report is incomplete (its estimator has no operation guard).
+	if report.Get("estimated_input_token").Exists() || report.Get("estimated_output_token").Exists() {
+		t.Errorf("image report carries a token estimate: %s", report.Raw)
+	}
+	for _, f := range []string{"request_content_bytes", "output_chunk_count"} {
+		if got := report.Get(f).Int(); got != 0 {
+			t.Errorf("%s = %d on an image report; want 0", f, got)
+		}
+	}
 }
 
 func TestImageReportsThroughTheHost(t *testing.T) {
@@ -324,6 +336,10 @@ func TestNonImageReportHasNoImageFields(t *testing.T) {
 		})
 		if report.Get("image_count").Exists() || report.Get("image_pixel_count").Exists() {
 			t.Errorf("embeddings report carries image fields: %s", report.Raw)
+		}
+		// The token estimate is skipped for image endpoints only.
+		if !report.Get("estimated_input_token").Exists() {
+			t.Errorf("embeddings report lost its token estimate: %s", report.Raw)
 		}
 	})
 }
