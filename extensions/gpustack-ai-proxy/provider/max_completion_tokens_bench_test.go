@@ -22,6 +22,7 @@ package provider
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -46,9 +47,9 @@ func benchChatCompletionBody(model string, targetBytes int, maxTokens, maxComple
 }
 
 // rewriteGetBytesVariant is the original implementation: one GetBytes per key.
-func rewriteGetBytesVariant(body []byte, modelPrefixes []string) ([]byte, error) {
+func rewriteGetBytesVariant(body []byte, modelPattern *regexp.Regexp) ([]byte, error) {
 	model := gjson.GetBytes(body, "model").String()
-	if !requiresMaxCompletionTokens(model, modelPrefixes) {
+	if !requiresMaxCompletionTokens(model, modelPattern) {
 		return body, nil
 	}
 	maxTokens := gjson.GetBytes(body, "max_tokens")
@@ -67,10 +68,10 @@ func rewriteGetBytesVariant(body []byte, modelPrefixes []string) ([]byte, error)
 
 // rewriteParseBytesGetVariant is the strategy suggested in the PR review:
 // gjson.ParseBytes once, then Result.Get per key.
-func rewriteParseBytesGetVariant(body []byte, modelPrefixes []string) ([]byte, error) {
+func rewriteParseBytesGetVariant(body []byte, modelPattern *regexp.Regexp) ([]byte, error) {
 	parsed := gjson.ParseBytes(body)
 	model := parsed.Get("model").String()
-	if !requiresMaxCompletionTokens(model, modelPrefixes) {
+	if !requiresMaxCompletionTokens(model, modelPattern) {
 		return body, nil
 	}
 	maxTokens := parsed.Get("max_tokens")
@@ -90,9 +91,9 @@ func rewriteParseBytesGetVariant(body []byte, modelPrefixes []string) ([]byte, e
 // lookupOnly variants isolate the key-lookup cost from the sjson rewrite cost
 // (SetRawBytes + DeleteBytes each rebuild the whole body and dominate the
 // rewrite path).
-func lookupGetBytesVariant(body []byte, prefixes []string) int {
+func lookupGetBytesVariant(body []byte, modelPattern *regexp.Regexp) int {
 	model := gjson.GetBytes(body, "model").String()
-	if !requiresMaxCompletionTokens(model, prefixes) {
+	if !requiresMaxCompletionTokens(model, modelPattern) {
 		return 0
 	}
 	maxTokens := gjson.GetBytes(body, "max_tokens")
@@ -105,10 +106,10 @@ func lookupGetBytesVariant(body []byte, prefixes []string) int {
 	return 3
 }
 
-func lookupParseBytesGetVariant(body []byte, prefixes []string) int {
+func lookupParseBytesGetVariant(body []byte, modelPattern *regexp.Regexp) int {
 	parsed := gjson.ParseBytes(body)
 	model := parsed.Get("model").String()
-	if !requiresMaxCompletionTokens(model, prefixes) {
+	if !requiresMaxCompletionTokens(model, modelPattern) {
 		return 0
 	}
 	maxTokens := parsed.Get("max_tokens")
@@ -121,9 +122,9 @@ func lookupParseBytesGetVariant(body []byte, prefixes []string) int {
 	return 3
 }
 
-func lookupForEachVariant(body []byte, prefixes []string) int {
+func lookupForEachVariant(body []byte, modelPattern *regexp.Regexp) int {
 	model := gjson.GetBytes(body, "model")
-	if !requiresMaxCompletionTokens(model.String(), prefixes) {
+	if !requiresMaxCompletionTokens(model.String(), modelPattern) {
 		return 0
 	}
 	var maxTokens, maxCompletionTokens gjson.Result
@@ -162,7 +163,7 @@ func BenchmarkMaxTokenLookupOnly(b *testing.B) {
 	}
 	variants := []struct {
 		name string
-		fn   func([]byte, []string) int
+		fn   func([]byte, *regexp.Regexp) int
 	}{
 		{"getBytes_per_key", lookupGetBytesVariant},
 		{"parseBytes_then_get", lookupParseBytesGetVariant},
@@ -176,7 +177,7 @@ func BenchmarkMaxTokenLookupOnly(b *testing.B) {
 				b.SetBytes(int64(len(body)))
 				var sink int
 				for i := 0; i < b.N; i++ {
-					sink += v.fn(body, openaiMaxCompletionTokenModelPrefixes)
+					sink += v.fn(body, openaiMaxCompletionTokenModels)
 				}
 				if sink == -1 {
 					b.Fatal("unreachable")
@@ -199,7 +200,7 @@ func BenchmarkRewriteMaxTokensToMaxCompletionTokens(b *testing.B) {
 	}
 	variants := []struct {
 		name string
-		fn   func([]byte, []string) ([]byte, error)
+		fn   func([]byte, *regexp.Regexp) ([]byte, error)
 	}{
 		{"shipped_hybrid", rewriteMaxTokensToMaxCompletionTokens},
 		{"getBytes_per_key", rewriteGetBytesVariant},
@@ -212,7 +213,7 @@ func BenchmarkRewriteMaxTokensToMaxCompletionTokens(b *testing.B) {
 				b.ReportAllocs()
 				b.SetBytes(int64(len(body)))
 				for i := 0; i < b.N; i++ {
-					if _, err := v.fn(body, openaiMaxCompletionTokenModelPrefixes); err != nil {
+					if _, err := v.fn(body, openaiMaxCompletionTokenModels); err != nil {
 						b.Fatal(err)
 					}
 				}

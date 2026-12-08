@@ -8,37 +8,39 @@
 package provider
 
 import (
+	"regexp"
 	"strings"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
-// openaiMaxCompletionTokenModelPrefixes lists the OpenAI model families that,
-// per the OpenAI Chat Completions API spec, only accept max_completion_tokens
-// and reject the deprecated max_tokens parameter with
+// openaiMaxCompletionTokenModels matches the OpenAI model families that, per
+// the OpenAI Chat Completions API spec, only accept max_completion_tokens and
+// reject the deprecated max_tokens parameter with
 // "Unsupported parameter: 'max_tokens' is not supported with this model. Use
-// 'max_completion_tokens' instead." (the o-series and gpt-5+ reasoning models).
-// Keep in sync with the GPUStack server's _get_model_output_token_dict in
-// gpustack/routes/model_provider.py. See gpustack/gpustack#6505.
-var openaiMaxCompletionTokenModelPrefixes = []string{"gpt-5", "o1", "o3", "o4"}
+// 'max_completion_tokens' instead." — the numeric o-series and GPT generations
+// 5 and later.
+//
+// This is the same pattern as the GPUStack server's REASONING_MODEL_RE in
+// gpustack/routes/model_provider.py: a pattern rather than a prefix list, so
+// the next generation (gpt-7, o5, ...) is covered on both sides without a
+// change. Keep the two in sync (gpustack/gpustack#7040). See also
+// gpustack/gpustack#6505.
+var openaiMaxCompletionTokenModels = regexp.MustCompile(`^(?:o\d+|gpt-(?:[5-9]|\d{2,}))`)
 
 // requiresMaxCompletionTokens reports whether the model belongs to one of the
-// given families that reject the deprecated max_tokens parameter. The name is
-// normalized the same way as the GPUStack server's _get_model_output_token_dict:
-// lowercased, and only the segment after the last "/" is considered, so e.g.
-// "openai/gpt-5.6-luna" is judged by "gpt-5.6-luna".
-func requiresMaxCompletionTokens(model string, modelPrefixes []string) bool {
+// families matched by modelPattern that reject the deprecated max_tokens
+// parameter. The name is normalized the same way as the GPUStack server's
+// _get_model_output_token_dict: lowercased, and only the segment after the
+// last "/" is considered, so e.g. "openai/gpt-5.6-luna" is judged by
+// "gpt-5.6-luna".
+func requiresMaxCompletionTokens(model string, modelPattern *regexp.Regexp) bool {
 	name := strings.ToLower(model)
 	if idx := strings.LastIndex(name, "/"); idx >= 0 {
 		name = name[idx+1:]
 	}
-	for _, prefix := range modelPrefixes {
-		if strings.HasPrefix(name, prefix) {
-			return true
-		}
-	}
-	return false
+	return modelPattern.MatchString(name)
 }
 
 // rewriteMaxTokensToMaxCompletionTokens rewrites the deprecated max_tokens
@@ -48,15 +50,15 @@ func requiresMaxCompletionTokens(model string, modelPrefixes []string) bool {
 // models, which is why the proxy normalizes per-model instead of pushing the
 // distinction to every caller (gpustack/gpustack#6505).
 //
-// modelPrefixes carries the provider's restricted model families (see
-// openaiMaxCompletionTokenModelPrefixes for the OpenAI one). The body is edited
+// modelPattern carries the provider's restricted model families (see
+// openaiMaxCompletionTokenModels for the OpenAI one). The body is edited
 // with raw sjson field writes (no unmarshal) to keep the per-request cost
 // constant. If max_completion_tokens is already set (or max_tokens is JSON
 // null), max_tokens is dropped instead, since forwarding both is guaranteed to
 // be rejected upstream.
-func rewriteMaxTokensToMaxCompletionTokens(body []byte, modelPrefixes []string) ([]byte, error) {
+func rewriteMaxTokensToMaxCompletionTokens(body []byte, modelPattern *regexp.Regexp) ([]byte, error) {
 	model := gjson.GetBytes(body, "model")
-	if !requiresMaxCompletionTokens(model.String(), modelPrefixes) {
+	if !requiresMaxCompletionTokens(model.String(), modelPattern) {
 		return body, nil
 	}
 	// One pass over the top-level object instead of one GetBytes per token
