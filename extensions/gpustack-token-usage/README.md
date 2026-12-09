@@ -204,20 +204,20 @@ Reports for an image endpoint (`imageOnPathSuffix`: `/images/generations`, `/ima
 | --- | --- |
 | 2xx JSON body | `len(data)`: the images the upstream returned, which can be fewer than `n` |
 | 2xx JSON body with `data: null` or no `data` array | the requested `n`, as on the server (`if data is not None`) |
-| 2xx SSE stream | the distinct `data[].index` values that reached a non-empty `finish_reason` |
-| 2xx body with a top-level `error` key (any value, as the server tests `"error" in payload`) | the images it finished; `0` if none |
+| 2xx SSE stream | the distinct `data[].index` values that reached a non-empty `finish_reason`, plus final frames that carry none: every `data[]` object of a vLLM-Omni `"type": "image"` frame, and one per OpenAI `image_generation.completed` / `image_edit.completed` event |
+| 2xx body with a truthy top-level `error` (the server's `payload.get("error")`; `null`, `false`, `""`, `0`, `{}` and `[]` are not failures) | the images it finished; `0` if none |
 | 2xx stream that finished no image without an error (e.g. progress or usage only), ended by `[DONE]` or a usage event | the requested `n` |
 | 2xx stream that ended without `[DONE]` or a usage event | the images it finished; `0` if none |
 | 2xx body the upstream compressed although asked not to | the requested `n`: the body is not decoded (see below) |
 | 2xx header-only response | `0` |
 | non-2xx, upstream reset, client disconnect before end-of-stream | `0` |
 
-`image_pixel_count` is `image_count × width × height` of the request's `size`, and `0` when `size` is symbolic (`auto`) or absent; `image_count` stays authoritative then. Both saturate at the server's BIGINT range. `n` and `size` are read from the JSON body, or from the text fields of an `images/edits` multipart form (a repeated field keeps its last value, as the server's `FormData.get()` does; `model` keeps its first); a missing or invalid `n` is the OpenAI default of `1`.
+`image_pixel_count` is `image_count × width × height`. The dimensions come from the request's `size`, with an explicit positive `width` / `height` overriding that side (SGLang diffusion renders them over `size`); it is `0` when no concrete width and height are known (`auto`, absent, or one side only), and `image_count` stays authoritative then. Both saturate at the server's BIGINT range. `n`, `size`, `width` and `height` are read from the JSON body, or from the text fields of an `images/edits` multipart form (a repeated field keeps its last value, as the server's `FormData.get()` does; `model` keeps its first); a missing or invalid `n` is the OpenAI default of `1`.
 
 **Memory.** An image body is large: a `b64_json` response or an `images/edits` upload with an image and mask runs to tens of MB, and Proxy-Wasm buffers per worker VM per in-flight request. Nothing on this path holds one:
 
-- *Request.* For JSON, `n` / `size` come from the body the plugin already buffers for `model` (no extra copy). An `images/edits` upload is not buffered at all: see the multipart note under Implementation Notes.
-- *Response.* The body is **not buffered**. Each chunk is forwarded untouched and observed by a constant-memory JSON/SSE scanner that keeps container depth, the current key, and only the short scalars `data[].index` / `data[].finish_reason`, at most 32 bytes each; string contents such as base64 are skipped with `bytes.IndexByte` once past 32 bytes, never stored (a 20 MiB body scans in under 1 ms natively, see `BenchmarkScan20MiB*`). The only allocation that grows is the set of finished indexes, bounded at 4096 entries. A non-2xx body is not read at all.
+- *Request.* For JSON, the image parameters come from the body the plugin already buffers for `model` (no extra copy). An `images/edits` upload is not buffered at all: see the multipart note under Implementation Notes.
+- *Response.* The body is **not buffered**. Each chunk is forwarded untouched and observed by a constant-memory JSON/SSE scanner that keeps container depth, the current key, and only the short scalars `data[].index` / `data[].finish_reason`, the top-level `type` and `error`, at most 32 bytes each; string contents such as base64 are skipped with `bytes.IndexByte` once past 32 bytes, never stored (a 20 MiB body scans in under 1 ms natively, see `BenchmarkScan20MiB*`). The only allocation that grows is the set of finished indexes, bounded at 4096 entries. A non-2xx body is not read at all.
 - *Compression.* An image request has `Accept-Encoding` stripped upstream, streamed or not, as streamed text requests do: the wrapper hands a plugin no compressed body, and only the body says how many images came back (fewer than `n` is a valid answer) or that a stream failed part way. The client loses response compression on these endpoints, which costs little on base64 of already-compressed PNG/JPEG data. An upstream that compresses anyway is metered at the requested `n`.
 
 ## Metrics Reporting
@@ -370,7 +370,7 @@ Calibrating the estimate: `tokenEstimation.ratio` is the one knob. On `completed
 
 - **`enableOnPathSuffix`** controls which paths trigger metrics tracking (response body is read to extract token counts). Metrics reporting also requires the cluster name to match the GPUStack pattern.
 - **`enableUsageOnPathSuffix`** controls which paths get `stream_options.include_usage: true` automatically injected into streaming request bodies. This is only needed for OpenAI-compatible APIs; Anthropic's `/messages` endpoint includes usage natively and is excluded from the default list.
-- Multipart/form-data requests (TTS/STT, `images/edits`) are supported: `model` (plus `n` / `size` for image edits) is read from the form as it streams past, without buffering the upload, and the binary response body is not processed.
+- Multipart/form-data requests (TTS/STT, `images/edits`) are supported: `model` (plus `n`, `size`, `width`, `height` for image edits) is read from the form as it streams past, without buffering the upload, and the binary response body is not processed.
 - If the response carries `Content-Type: application/json` despite `stream: true` in the request (e.g. an error response), the plugin treats it as non-streaming.
 - **`imageOnPathSuffix`** selects the image endpoints whose reports carry `image_count` / `image_pixel_count`. Their response body is observed by a streaming scanner, never buffered.
 - `tokenEstimation` (default on) adds `estimated_input_token` / `estimated_output_token` to every report whose request body is a recognised text shape. It is a real BPE count (`gpustack-generic-proxy-router/tokenizer`, shared with the lb plugin's `contextTokens` rule) — see Implementation Notes.

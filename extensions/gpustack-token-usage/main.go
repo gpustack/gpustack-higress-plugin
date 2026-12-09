@@ -837,14 +837,14 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 // startMultipartScan sets up a multipart request (TTS, STT, images/edits) to
 // be read as it streams instead of buffered whole. An images/edits upload
 // carries an image and a mask of tens of MB, and the plugin only needs
-// `model` (plus `n` / `size` for images). Everything that changes the
+// `model` (plus the image parameters for images). Everything that changes the
 // request headers happens here, because they are sent upstream with the
 // first body chunk.
 func startMultipartScan(ctx wrapper.HttpContext, config PluginConfig, contentType string, headers [][2]string) types.Action {
 	names := []string{"model"}
 	imageMetering := ctx.GetBoolContext(ImageMeteringKey, false)
 	if imageMetering {
-		names = append(names, "n", "size")
+		names = append(names, imageRequestFields...)
 		headers = removeHeader("accept-encoding", headers)
 		_ = proxywasm.ReplaceHttpRequestHeaders(headers)
 	}
@@ -956,7 +956,7 @@ func processRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byt
 	if multipartCT, ok := ctx.GetContext(MultipartContentType).(string); ok {
 		names := []string{"model"}
 		if imageMetering {
-			names = append(names, "n", "size")
+			names = append(names, imageRequestFields...)
 		}
 		fields := readMultipartFields(body, multipartCT, multipartFieldLimit, names...)
 		if model := fields["model"]; model != "" {

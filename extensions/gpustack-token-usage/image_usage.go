@@ -21,16 +21,20 @@ import (
 // metered the same whichever way it reached the model:
 //
 //   - image_count is the number of images the upstream delivered: len(data)
-//     for a JSON body, the distinct indexes that reached a finish_reason for
-//     an SSE stream. The requested n is used only for a clean 2xx response
-//     whose body carried no per-image information, or could not be read.
-//   - A response carrying a top-level `error` key is metered only for the
-//     images it finished; with none finished it meters nothing (the server
-//     tests `"error" in payload`, so any value counts). A non-2xx response,
-//     a header-only response, a stream the client abandoned and an upstream
-//     reset meter nothing.
-//   - image_pixel_count is image_count * width * height from the request's
-//     `size`; 0 when the size is symbolic (`auto`) or absent.
+//     for a JSON body; for an SSE stream, the distinct indexes that reached
+//     a finish_reason plus the images of final frames that carry none (all
+//     of `data[]` in a vLLM-Omni `"type": "image"` frame, one per OpenAI
+//     `image_*.completed` event). The requested n is used only for a clean
+//     2xx response whose body carried no per-image information, or could
+//     not be read.
+//   - A response whose top-level `error` is truthy is metered only for the
+//     images it finished; with none finished it meters nothing. `"error":
+//     null` (or false, "", 0, {}, []) is not a failure, as the server's
+//     `payload.get("error")`. A non-2xx response, a header-only response, a
+//     stream the client abandoned and an upstream reset meter nothing.
+//   - image_pixel_count is image_count * width * height. An explicit
+//     `width` / `height` overrides that side of `size` (SGLang renders
+//     them); 0 when no concrete width and height are known.
 //
 // Memory: b64_json responses and multipart uploads run to tens of MB, so
 // nothing here buffers an image. The request parameters are read from the
@@ -59,6 +63,46 @@ const (
 type imageRequestParams struct {
 	N    int64
 	Size string
+	// Width / Height are explicit `width` / `height`; 0 when absent or
+	// unusable.
+	Width, Height int64
+}
+
+// imageRequestFields are the request fields image metering reads.
+var imageRequestFields = []string{"n", "size", "width", "height"}
+
+// parseImageDimension matches the server's _positive_int: an integer (a
+// JSON number, truncated, or a numeric string) above 0, else 0. Booleans and
+// anything else are 0.
+func parseImageDimension(raw gjson.Result) int64 {
+	switch raw.Type {
+	case gjson.Number:
+		f := raw.Float()
+		if math.IsNaN(f) || f < 1 || f >= math.MaxInt64 {
+			return 0
+		}
+		return int64(f)
+	case gjson.String:
+		v, err := strconv.ParseInt(strings.TrimSpace(raw.String()), 10, 64)
+		if err != nil || v < 1 {
+			return 0
+		}
+		return v
+	}
+	return 0
+}
+
+// dimensions returns the rendered width and height: `width` / `height` win
+// over the matching side of `size`.
+func (p imageRequestParams) dimensions() (width, height int64, ok bool) {
+	width, height, _ = parseImageSize(p.Size)
+	if p.Width > 0 {
+		width = p.Width
+	}
+	if p.Height > 0 {
+		height = p.Height
+	}
+	return width, height, width > 0 && height > 0
 }
 
 // parseImageN matches the server's `max(int(params.get("n") or 1), 1)`: a
@@ -93,10 +137,14 @@ func parseImageN(raw gjson.Result) int64 {
 	return n
 }
 
-// parseImageRequestJSON reads n / size from a JSON request body.
+// parseImageRequestJSON reads the image parameters from a JSON request body.
 func parseImageRequestJSON(body []byte) imageRequestParams {
-	res := gjson.GetManyBytes(body, "n", "size")
-	p := imageRequestParams{N: parseImageN(res[0])}
+	res := gjson.GetManyBytes(body, imageRequestFields...)
+	p := imageRequestParams{
+		N:      parseImageN(res[0]),
+		Width:  parseImageDimension(res[2]),
+		Height: parseImageDimension(res[3]),
+	}
 	if res[1].Type == gjson.String {
 		p.Size = res[1].String()
 	}
@@ -170,6 +218,11 @@ func imageRequestFromMultipart(fields map[string]string) imageRequestParams {
 		p.N = parseImageN(gjson.Result{Type: gjson.String, Str: v})
 	}
 	p.Size = fields["size"]
+	for name, dim := range map[string]*int64{"width": &p.Width, "height": &p.Height} {
+		if v, ok := fields[name]; ok {
+			*dim = parseImageDimension(gjson.Result{Type: gjson.String, Str: v})
+		}
+	}
 	return p
 }
 
@@ -229,13 +282,13 @@ type imageResponseOutcome struct {
 	// Scanned is true when the body was observed. It is false for a body
 	// the upstream compressed anyway, which the plugin does not decode.
 	Scanned bool
-	// Failed is true when the body carried a top-level `error` key.
+	// Failed is true when the body carried a truthy top-level `error`.
 	Failed bool
 	// SawData is true when a JSON body carried a top-level `data`, or a
 	// stream finished at least one image.
 	SawData bool
-	// Images is len(data) for a JSON body, or the distinct indexes that
-	// reached a finish_reason for an SSE stream.
+	// Images is len(data) for a JSON body; for an SSE stream, the distinct
+	// indexes that reached a finish_reason plus the images of final frames.
 	Images int64
 	// Unterminated is true for an SSE stream that ended without [DONE] or a
 	// usage event.
@@ -264,7 +317,7 @@ func computeImageUsage(p imageRequestParams, o imageResponseOutcome) (count, pix
 	if count <= 0 {
 		return 0, 0
 	}
-	if w, h, ok := parseImageSize(p.Size); ok {
+	if w, h, ok := p.dimensions(); ok {
 		pixels = saturatingMul(saturatingMul(count, w), h)
 	}
 	return count, pixels
@@ -289,6 +342,14 @@ type imageResponseScanner struct {
 	elements int64 // data[] elements of a JSON body
 	finished map[int64]struct{}
 	overflow int64 // finishes past imageMaxTrackedIndexes
+	// delivered counts images of final frames that carry no finish_reason
+	// (see endSSEEvent).
+	delivered int64
+	// errPending is the kind of a top-level `error` value still being read,
+	// whose truthiness is not known yet; errDepth is the depth of its
+	// container.
+	errPending int
+	errDepth   int
 
 	// SSE line framing.
 	lineStart  bool
@@ -309,6 +370,12 @@ type imageResponseScanner struct {
 	evFailed   bool
 	evUsage    bool
 	evFinished []int64
+	// evType is the event's top-level `type` (cut at imageScalarCap) and
+	// evObjects the objects in its `data[]`: a final image frame is told
+	// apart only once the whole event is read, as `type` may follow `data`.
+	evType    [imageScalarCap]byte
+	evTypeLen int
+	evObjects int64
 
 	// JSON tokenizer.
 	stack      [imageMaxDepth]byte // '{' or '['
@@ -411,7 +478,7 @@ func (s *imageResponseScanner) Outcome() (failed, sawData bool, images int64) {
 	if s.sse {
 		// A stream "has data" only once an image finishes, so a clean
 		// progress-only stream falls back to n, as on the server.
-		images = int64(len(s.finished)) + s.overflow
+		images = int64(len(s.finished)) + s.overflow + s.delivered
 		return s.failed, images > 0, images
 	}
 	return s.failed, s.sawData, s.elements
@@ -492,13 +559,21 @@ func (s *imageResponseScanner) endSSEEvent() {
 	if s.doc == docClosed {
 		s.failed = s.failed || s.evFailed
 		s.sawUsage = s.sawUsage || s.evUsage
-		for _, index := range s.evFinished {
-			s.markFinished(index)
+		// A final frame counts its images and nothing else, as the
+		// server's terminal_image_count does.
+		if n := s.finalFrameImages(); n > 0 {
+			s.delivered += n
+		} else {
+			for _, index := range s.evFinished {
+				s.markFinished(index)
+			}
 		}
 	}
 	s.doc = docNone
 	s.evFailed, s.evUsage = false, false
 	s.evFinished = s.evFinished[:0]
+	s.evTypeLen, s.evObjects = 0, 0
+	s.errPending = errNone
 	s.uLeft = 0
 	s.depth = 0
 	s.inString = false
@@ -543,6 +618,14 @@ func (s *imageResponseScanner) jsonByte(c byte) {
 			return
 		}
 		s.endScalar()
+	}
+	if s.errPending == errContainer && c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+		// The first byte inside the error's container: anything but its
+		// closing bracket makes it non-empty.
+		s.errPending = errNone
+		if !((c == '}' || c == ']') && s.depth == s.errDepth) {
+			s.setFailed()
+		}
 	}
 	if s.depth == 0 {
 		switch {
@@ -666,10 +749,14 @@ func (s *imageResponseScanner) valueStart(c byte) {
 	case s.depth == 1 && s.top() == '{':
 		switch string(s.topKey[:s.topKeyLen]) {
 		case "error":
-			if s.sse {
-				s.evFailed = true
-			} else {
-				s.failed = true
+			// Truthiness is known once the value is read.
+			switch c {
+			case '"':
+				s.errPending = errString
+			case '{', '[':
+				s.errPending, s.errDepth = errContainer, s.depth+1
+			default:
+				s.errPending = errScalar
 			}
 		case "usage":
 			// A usage event ends a stream as [DONE] does: some backends
@@ -685,6 +772,9 @@ func (s *imageResponseScanner) valueStart(c byte) {
 			}
 		}
 	case s.depth == 2 && s.inDataArr && s.top() == '[':
+		if c == '{' {
+			s.evObjects++
+		}
 		s.elements++
 		s.elemKeyLen = 0
 		s.elemIndex = 0
@@ -696,6 +786,15 @@ func (s *imageResponseScanner) valueStart(c byte) {
 // inspected.
 func (s *imageResponseScanner) endString() {
 	if !s.tokIsKey {
+		if s.errPending == errString {
+			s.errPending = errNone
+			if s.tokLen > 0 || s.tokOver {
+				s.setFailed()
+			}
+		}
+		if s.depth == 1 && string(s.topKey[:s.topKeyLen]) == "type" {
+			s.evTypeLen = copy(s.evType[:], s.tok[:s.tokLen])
+		}
 		s.elementValue(true)
 		return
 	}
@@ -720,7 +819,56 @@ func (s *imageResponseScanner) endScalar() {
 		return
 	}
 	s.inScalar = false
+	if s.errPending == errScalar {
+		s.errPending = errNone
+		if scalarTruthy(s.tok[:s.tokLen], s.tokOver) {
+			s.setFailed()
+		}
+	}
 	s.elementValue(false)
+}
+
+const (
+	errNone = iota
+	errString
+	errContainer
+	errScalar
+)
+
+func (s *imageResponseScanner) setFailed() {
+	if s.sse {
+		s.evFailed = true
+	} else {
+		s.failed = true
+	}
+}
+
+// scalarTruthy is Python's truthiness of a JSON literal or number: null,
+// false and zero are falsy.
+func scalarTruthy(tok []byte, over bool) bool {
+	if over {
+		return true
+	}
+	switch string(tok) {
+	case "null", "false":
+		return false
+	}
+	f, err := strconv.ParseFloat(string(tok), 64)
+	return err != nil || f != 0
+}
+
+// finalFrameImages is the number of images a final frame without
+// finish_reason delivers: the objects of a vLLM-Omni `"type": "image"`
+// frame's `data[]`, or 1 for an OpenAI `image_*.completed` event. 0 for any
+// other event.
+func (s *imageResponseScanner) finalFrameImages() int64 {
+	switch string(s.evType[:s.evTypeLen]) {
+	case "image":
+		return s.evObjects
+	case "image_generation.completed", "image_edit.completed":
+		return 1
+	}
+	return 0
 }
 
 // elementValue records data[].index / data[].finish_reason from the value

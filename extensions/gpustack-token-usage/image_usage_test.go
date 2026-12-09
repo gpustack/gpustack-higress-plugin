@@ -205,10 +205,19 @@ func TestScanJSONImagesResponse(t *testing.T) {
 		{"nested arrays inside an element", `{"data":[{"meta":{"tags":[1,[2,3]]},"url":"u"}]}`, scanResult{sawData: true, images: 1}},
 		{"error object", `{"error":{"message":"bad","code":400}}`, scanResult{failed: true}},
 		{"error string", `{"error":"bad"}`, scanResult{failed: true}},
-		// The server tests `"error" in payload`: the key fails a response
-		// whatever its value, and the images in it still count.
-		{"null error still fails", `{"error":null,"data":[{"url":"u"}]}`, scanResult{failed: true, sawData: true, images: 1}},
-		{"error key alone", `{"error":null}`, scanResult{failed: true}},
+		// Only a truthy error fails, as the server's payload.get("error").
+		{"null error is not a failure", `{"error":null,"data":[{"url":"u"}]}`, scanResult{sawData: true, images: 1}},
+		{"null error alone", `{"error":null}`, scanResult{}},
+		{"false error", `{"error":false}`, scanResult{}},
+		{"empty string error", `{"error":""}`, scanResult{}},
+		{"zero error", `{"error":0.0}`, scanResult{}},
+		{"empty object error", `{"error":{ }}`, scanResult{}},
+		{"empty array error", `{"error":[]}`, scanResult{}},
+		{"true error", `{"error":true}`, scanResult{failed: true}},
+		{"numeric error", `{"error":503}`, scanResult{failed: true}},
+		{"non-empty array error", `{"error":[0]}`, scanResult{failed: true}},
+		{"nested empty error", `{"error":{"x":{}}}`, scanResult{failed: true}},
+		{"escaped error string", `{"error":"b"}`, scanResult{failed: true}},
 		{"nested data key is not the images", `{"usage":{"data":[1,2]}}`, scanResult{}},
 		{"no data", `{"created":1}`, scanResult{}},
 	}
