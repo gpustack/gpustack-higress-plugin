@@ -220,6 +220,15 @@ func TestScanJSONImagesResponse(t *testing.T) {
 		{"escaped error string", `{"error":"b"}`, scanResult{failed: true}},
 		{"nested data key is not the images", `{"usage":{"data":[1,2]}}`, scanResult{}},
 		{"no data", `{"created":1}`, scanResult{}},
+		{"surrounding whitespace", " \r\n{\"data\":[{\"url\":\"u\"}]}\n ", scanResult{sawData: true, images: 1}},
+		// Not one complete JSON object: the server's json.loads raises and
+		// it meters nothing, however many images were seen.
+		{"cut short", `{"data":[{"url":"u"},{"url":"v"}`, scanResult{failed: true}},
+		{"cut inside a string", `{"data":[{"b64_json":"aGVs`, scanResult{failed: true}},
+		{"trailing bytes", `{"data":[{"url":"u"}]}x`, scanResult{failed: true}},
+		{"two documents", `{"data":[]}{"data":[]}`, scanResult{failed: true}},
+		{"top-level array", `[{"url":"u"}]`, scanResult{failed: true}},
+		{"empty body", ``, scanResult{failed: true}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

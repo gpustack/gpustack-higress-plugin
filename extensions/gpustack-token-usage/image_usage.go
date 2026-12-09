@@ -481,6 +481,12 @@ func (s *imageResponseScanner) Outcome() (failed, sawData bool, images int64) {
 		images = int64(len(s.finished)) + s.overflow + s.delivered
 		return s.failed, images > 0, images
 	}
+	if s.doc != docClosed {
+		// Not one complete JSON object (cut short, not an object, or
+		// trailing bytes): the server's json.loads raises and it meters
+		// nothing, so neither are the elements seen before the cut.
+		return true, false, 0
+	}
 	return s.failed, s.sawData, s.elements
 }
 

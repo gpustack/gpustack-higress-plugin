@@ -204,6 +204,7 @@ Reports for an image endpoint (`imageOnPathSuffix`: `/images/generations`, `/ima
 | --- | --- |
 | 2xx JSON body | `len(data)`: the images the upstream returned, which can be fewer than `n` |
 | 2xx JSON body with `data: null` or no `data` array | the requested `n`, as on the server (`if data is not None`) |
+| 2xx JSON body that is not one complete JSON object (cut short, trailing bytes, not an object) | `0`: the server's `json.loads` fails and it meters nothing |
 | 2xx SSE stream | the distinct `data[].index` values that reached a non-empty `finish_reason`, plus final frames that carry none: every `data[]` object of a vLLM-Omni `"type": "image"` frame, and one per OpenAI `image_generation.completed` / `image_edit.completed` event |
 | 2xx body with a truthy top-level `error` (the server's `payload.get("error")`; `null`, `false`, `""`, `0`, `{}` and `[]` are not failures) | the images it finished; `0` if none |
 | 2xx stream that finished no image without an error (e.g. progress or usage only), ended by `[DONE]` or a usage event | the requested `n` |
