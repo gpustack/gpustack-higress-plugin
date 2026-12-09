@@ -353,7 +353,7 @@ func splitEvery(b []byte, n int) [][]byte {
 	return append(out, b)
 }
 
-func editBody(t *testing.T, n int, size string) ([]byte, string) {
+func editBody(t *testing.T, n int, size string, extra ...[2]string) ([]byte, string) {
 	t.Helper()
 	var buf bytes.Buffer
 	w := multipart.NewWriter(&buf)
@@ -361,10 +361,111 @@ func editBody(t *testing.T, n int, size string) ([]byte, string) {
 	_, _ = img.Write(bytes.Repeat([]byte{0x89, 'P', 'N', 'G'}, 1<<16))
 	mask, _ := w.CreateFormFile("mask", "mask.png")
 	_, _ = mask.Write(bytes.Repeat([]byte{0}, 1<<14))
-	for _, f := range [][2]string{{"model", "flux"}, {"prompt", "add a hat"}, {"n", fmt.Sprint(n)}, {"size", size}} {
+	fields := append([][2]string{{"model", "flux"}, {"prompt", "add a hat"}, {"n", fmt.Sprint(n)}, {"size", size}}, extra...)
+	for _, f := range fields {
 		fw, _ := w.CreateFormField(f[0])
 		fmt.Fprint(fw, f[1])
 	}
 	w.Close()
 	return buf.Bytes(), "multipart/form-data; boundary=" + w.Boundary()
+}
+
+// The cases gpustack/gpustack#6663 meters on the direct path, through the
+// host: both paths must agree on the same backend samples.
+func TestImageFinalFramesAndDimensionsThroughTheHost(t *testing.T) {
+	streamBody := []byte(`{"model":"hunyuan","prompt":"a cat","n":3,"size":"512x512","stream":true}`)
+	px := int64(512 * 512)
+	arDelta := sseEvent(map[string]any{"object": "image.edit.chunk", "type": "ar_delta", "delta": "A close-up", "index": 0})
+	omniFinal := func(images int) string {
+		data := make([]any, images)
+		for i := range data {
+			data[i] = map[string]any{"b64_json": strings.Repeat("QUJD", 1<<12), "url": nil}
+		}
+		// `type` after `data`, as a reordering encoder may send it.
+		return `data: {"object":"image.edit.chunk","data":` + mustJSON(data) + `,"type":"image","created":1}` + "\n\n"
+	}
+	omniErr := sseEvent(map[string]any{"object": "error", "error": map[string]any{"message": "x", "code": 500}})
+	completed := func(kind string) string {
+		return sseEvent(map[string]any{"type": kind, "b64_json": "QUJD", "size": "512x512",
+			"usage": map[string]any{"input_tokens": 1, "output_tokens": 2, "total_tokens": 3}})
+	}
+	partial := sseEvent(map[string]any{"type": "image_generation.partial_image", "b64_json": "QQ=="})
+	sse := func(events ...string) [][]byte { return splitEvery([]byte(strings.Join(events, "")), 97) }
+
+	cases := []struct {
+		name          string
+		x             imageExchange
+		count, pixels int64
+	}{
+		{"omni final frame counts its images",
+			imageExchange{path: "/v1/images/edits", contentType: "application/json", body: streamBody,
+				status: "200", respHeaders: sseType(), chunks: sse(arDelta, omniFinal(2), "data: [DONE]\n\n")},
+			2, 2 * px},
+		{"error after omni final frame meters its images",
+			imageExchange{path: "/v1/images/edits", contentType: "application/json", body: streamBody,
+				status: "200", respHeaders: sseType(), chunks: sse(arDelta, omniFinal(2), omniErr, "data: [DONE]\n\n")},
+			2, 2 * px},
+		{"omni error before any image meters nothing",
+			imageExchange{path: "/v1/images/edits", contentType: "application/json", body: streamBody,
+				status: "200", respHeaders: sseType(), chunks: sse(arDelta, omniErr, "data: [DONE]\n\n")},
+			0, 0},
+		{"openai completed events count one image each",
+			imageExchange{path: "/v1/images/generations", contentType: "application/json", body: streamBody,
+				status: "200", respHeaders: sseType(), chunks: sse(partial, completed("image_generation.completed"),
+					partial, completed("image_generation.completed"))},
+			2, 2 * px},
+		{"error after an openai completed event meters it",
+			imageExchange{path: "/v1/images/edits", contentType: "application/json", body: streamBody,
+				status: "200", respHeaders: sseType(), chunks: sse(completed("image_edit.completed"), omniErr)},
+			1, px},
+		{"null error does not fail a clean progress-only stream",
+			imageExchange{path: "/v1/images/generations", contentType: "application/json", body: streamBody,
+				status: "200", respHeaders: sseType(), chunks: sse(
+					sseEvent(map[string]any{"created": 1, "data": []any{map[string]any{"index": 0, "progress": 50.0}}, "error": nil}),
+					"data: [DONE]\n\n")},
+			3, 3 * px},
+		{"long zero error does not fail a clean progress-only stream",
+			imageExchange{path: "/v1/images/generations", contentType: "application/json", body: streamBody,
+				status: "200", respHeaders: sseType(), chunks: sse(
+					`data: {"created":1,"error":0.`+strings.Repeat("0", 40)+`,"data":[{"index":0,"progress":50.0}]}`+"\n\n",
+					"data: [DONE]\n\n")},
+			3, 3 * px},
+		{"null error keeps finished images",
+			imageExchange{path: "/v1/images/generations", contentType: "application/json", body: streamBody,
+				status: "200", respHeaders: sseType(), chunks: sse(
+					`data: {"created":1,"error":null,"data":[{"index":0,"finish_reason":"stop"}]}`+"\n\n", "data: [DONE]\n\n")},
+			1, px},
+		{"json width and height override size",
+			imageExchange{path: "/v1/images/generations", contentType: "application/json",
+				body:   []byte(`{"model":"flux","prompt":"p","n":2,"size":"1024x1024","width":512,"height":768}`),
+				status: "200", respHeaders: jsonType(), chunks: [][]byte{[]byte(imagesBody(2, "aGk="))}},
+			2, 2 * 512 * 768},
+		{"json width alone overrides one side",
+			imageExchange{path: "/v1/images/generations", contentType: "application/json",
+				body:   []byte(`{"model":"flux","prompt":"p","size":"1024x1024","width":512}`),
+				status: "200", respHeaders: jsonType(), chunks: [][]byte{[]byte(imagesBody(1, "aGk="))}},
+			1, 512 * 1024},
+		{"multipart width and height override size",
+			func() imageExchange {
+				body, ct := editBody(t, 2, "1024x1024", [2]string{"width", "512"}, [2]string{"height", "768"})
+				return imageExchange{path: "/v1/images/edits", contentType: ct, body: body,
+					status: "200", respHeaders: jsonType(), chunks: [][]byte{[]byte(imagesBody(2, "aGk="))}}
+			}(),
+			2, 2 * 512 * 768},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			wasmtest.RunGoTest(t, func(t *testing.T) {
+				assertImageReport(t, runImageExchange(t, c.x), c.count, c.pixels)
+			})
+		})
+	}
+}
+
+func mustJSON(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
 }

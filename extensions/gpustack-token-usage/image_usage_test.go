@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/rand"
 	"mime/multipart"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -205,12 +206,30 @@ func TestScanJSONImagesResponse(t *testing.T) {
 		{"nested arrays inside an element", `{"data":[{"meta":{"tags":[1,[2,3]]},"url":"u"}]}`, scanResult{sawData: true, images: 1}},
 		{"error object", `{"error":{"message":"bad","code":400}}`, scanResult{failed: true}},
 		{"error string", `{"error":"bad"}`, scanResult{failed: true}},
-		// The server tests `"error" in payload`: the key fails a response
-		// whatever its value, and the images in it still count.
-		{"null error still fails", `{"error":null,"data":[{"url":"u"}]}`, scanResult{failed: true, sawData: true, images: 1}},
-		{"error key alone", `{"error":null}`, scanResult{failed: true}},
+		// Only a truthy error fails, as the server's payload.get("error").
+		{"null error is not a failure", `{"error":null,"data":[{"url":"u"}]}`, scanResult{sawData: true, images: 1}},
+		{"null error alone", `{"error":null}`, scanResult{}},
+		{"false error", `{"error":false}`, scanResult{}},
+		{"empty string error", `{"error":""}`, scanResult{}},
+		{"zero error", `{"error":0.0}`, scanResult{}},
+		{"empty object error", `{"error":{ }}`, scanResult{}},
+		{"empty array error", `{"error":[]}`, scanResult{}},
+		{"true error", `{"error":true}`, scanResult{failed: true}},
+		{"numeric error", `{"error":503}`, scanResult{failed: true}},
+		{"non-empty array error", `{"error":[0]}`, scanResult{failed: true}},
+		{"nested empty error", `{"error":{"x":{}}}`, scanResult{failed: true}},
+		{"escaped error string", `{"error":"b"}`, scanResult{failed: true}},
 		{"nested data key is not the images", `{"usage":{"data":[1,2]}}`, scanResult{}},
 		{"no data", `{"created":1}`, scanResult{}},
+		{"surrounding whitespace", " \r\n{\"data\":[{\"url\":\"u\"}]}\n ", scanResult{sawData: true, images: 1}},
+		// Not one complete JSON object: the server's json.loads raises and
+		// it meters nothing, however many images were seen.
+		{"cut short", `{"data":[{"url":"u"},{"url":"v"}`, scanResult{failed: true}},
+		{"cut inside a string", `{"data":[{"b64_json":"aGVs`, scanResult{failed: true}},
+		{"trailing bytes", `{"data":[{"url":"u"}]}x`, scanResult{failed: true}},
+		{"two documents", `{"data":[]}{"data":[]}`, scanResult{failed: true}},
+		{"top-level array", `[{"url":"u"}]`, scanResult{failed: true}},
+		{"empty body", ``, scanResult{failed: true}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -628,5 +647,73 @@ func TestMultipartModelOnlyStopsEarly(t *testing.T) {
 	readMultipartFrom(r, w.Boundary(), multipartFieldLimit, "model", "n", "size")
 	if r.n != len(body) {
 		t.Errorf("image read consumed %d of %d bytes; want all", r.n, len(body))
+	}
+}
+
+// A numeric error longer than imageScalarCap is judged by its value, as
+// json.loads reads it: zero (or a float that underflows) is falsy.
+func TestLongNumericErrorTruthiness(t *testing.T) {
+	zeros := strings.Repeat("0", 40)
+	cases := []struct {
+		num    string
+		failed bool
+	}{
+		{"0." + zeros, false},
+		{"-0." + zeros, false},
+		{"0." + zeros + "e+50", false},
+		{"0." + zeros + "1", true},
+		{"1" + zeros, true},
+		{"0." + zeros + "1e-300", false}, // underflows to 0.0
+		{"0." + zeros + "1e-200", true},
+		{"0." + zeros + "1e999", true}, // inf
+		{"1" + zeros + "e-360", true}, // 1e-320, a subnormal
+		{"1" + zeros + "e-400", false},
+	}
+	for _, c := range cases {
+		body := `{"error":` + c.num + `,"data":[]}`
+		want := scanResult{failed: c.failed, sawData: true}
+		for _, chunk := range []int{0, 1, 7} {
+			if got := scan(false, body, chunk); got != want {
+				t.Fatalf("%s chunk=%d: got %+v; want %+v", c.num, chunk, got, want)
+			}
+		}
+	}
+
+	// Random long numbers against ParseFloat on the whole text, which
+	// rounds as Python's float() does.
+	rng := rand.New(rand.NewSource(7))
+	digits := func(n int, zeroBias int) string {
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			if rng.Intn(zeroBias+1) > 0 {
+				b.WriteByte('0')
+			} else {
+				b.WriteByte(byte('1' + rng.Intn(9)))
+			}
+		}
+		return b.String()
+	}
+	for i := 0; i < 20000; i++ {
+		var num strings.Builder
+		if rng.Intn(2) == 0 {
+			num.WriteByte('-')
+		}
+		if rng.Intn(3) == 0 {
+			num.WriteString(string(byte('1'+rng.Intn(9))) + digits(rng.Intn(60), rng.Intn(20)))
+		} else {
+			num.WriteByte('0')
+		}
+		if rng.Intn(4) > 0 {
+			num.WriteString("." + digits(1+rng.Intn(80), rng.Intn(80)))
+		}
+		if rng.Intn(2) == 0 {
+			num.WriteString([]string{"e", "E", "e+", "e-", "E-"}[rng.Intn(5)])
+			num.WriteString(strconv.Itoa([]int{rng.Intn(10), 250 + rng.Intn(150), rng.Intn(1000)}[rng.Intn(3)]))
+		}
+		f, _ := strconv.ParseFloat(num.String(), 64)
+		body := `{"error":` + num.String() + `}`
+		if got := scan(false, body, 1+rng.Intn(9)); got.failed != (f != 0) {
+			t.Fatalf("%s: failed=%v; float %v", num.String(), got.failed, f)
+		}
 	}
 }
