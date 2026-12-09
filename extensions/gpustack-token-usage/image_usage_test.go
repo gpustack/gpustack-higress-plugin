@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/rand"
 	"mime/multipart"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -646,5 +647,73 @@ func TestMultipartModelOnlyStopsEarly(t *testing.T) {
 	readMultipartFrom(r, w.Boundary(), multipartFieldLimit, "model", "n", "size")
 	if r.n != len(body) {
 		t.Errorf("image read consumed %d of %d bytes; want all", r.n, len(body))
+	}
+}
+
+// A numeric error longer than imageScalarCap is judged by its value, as
+// json.loads reads it: zero (or a float that underflows) is falsy.
+func TestLongNumericErrorTruthiness(t *testing.T) {
+	zeros := strings.Repeat("0", 40)
+	cases := []struct {
+		num    string
+		failed bool
+	}{
+		{"0." + zeros, false},
+		{"-0." + zeros, false},
+		{"0." + zeros + "e+50", false},
+		{"0." + zeros + "1", true},
+		{"1" + zeros, true},
+		{"0." + zeros + "1e-300", false}, // underflows to 0.0
+		{"0." + zeros + "1e-200", true},
+		{"0." + zeros + "1e999", true}, // inf
+		{"1" + zeros + "e-360", true}, // 1e-320, a subnormal
+		{"1" + zeros + "e-400", false},
+	}
+	for _, c := range cases {
+		body := `{"error":` + c.num + `,"data":[]}`
+		want := scanResult{failed: c.failed, sawData: true}
+		for _, chunk := range []int{0, 1, 7} {
+			if got := scan(false, body, chunk); got != want {
+				t.Fatalf("%s chunk=%d: got %+v; want %+v", c.num, chunk, got, want)
+			}
+		}
+	}
+
+	// Random long numbers against ParseFloat on the whole text, which
+	// rounds as Python's float() does.
+	rng := rand.New(rand.NewSource(7))
+	digits := func(n int, zeroBias int) string {
+		var b strings.Builder
+		for i := 0; i < n; i++ {
+			if rng.Intn(zeroBias+1) > 0 {
+				b.WriteByte('0')
+			} else {
+				b.WriteByte(byte('1' + rng.Intn(9)))
+			}
+		}
+		return b.String()
+	}
+	for i := 0; i < 20000; i++ {
+		var num strings.Builder
+		if rng.Intn(2) == 0 {
+			num.WriteByte('-')
+		}
+		if rng.Intn(3) == 0 {
+			num.WriteString(string(byte('1'+rng.Intn(9))) + digits(rng.Intn(60), rng.Intn(20)))
+		} else {
+			num.WriteByte('0')
+		}
+		if rng.Intn(4) > 0 {
+			num.WriteString("." + digits(1+rng.Intn(80), rng.Intn(80)))
+		}
+		if rng.Intn(2) == 0 {
+			num.WriteString([]string{"e", "E", "e+", "e-", "E-"}[rng.Intn(5)])
+			num.WriteString(strconv.Itoa([]int{rng.Intn(10), 250 + rng.Intn(150), rng.Intn(1000)}[rng.Intn(3)]))
+		}
+		f, _ := strconv.ParseFloat(num.String(), 64)
+		body := `{"error":` + num.String() + `}`
+		if got := scan(false, body, 1+rng.Intn(9)); got.failed != (f != 0) {
+			t.Fatalf("%s: failed=%v; float %v", num.String(), got.failed, f)
+		}
 	}
 }

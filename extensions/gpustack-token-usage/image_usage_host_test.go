@@ -424,6 +424,12 @@ func TestImageFinalFramesAndDimensionsThroughTheHost(t *testing.T) {
 					sseEvent(map[string]any{"created": 1, "data": []any{map[string]any{"index": 0, "progress": 50.0}}, "error": nil}),
 					"data: [DONE]\n\n")},
 			3, 3 * px},
+		{"long zero error does not fail a clean progress-only stream",
+			imageExchange{path: "/v1/images/generations", contentType: "application/json", body: streamBody,
+				status: "200", respHeaders: sseType(), chunks: sse(
+					`data: {"created":1,"error":0.`+strings.Repeat("0", 40)+`,"data":[{"index":0,"progress":50.0}]}`+"\n\n",
+					"data: [DONE]\n\n")},
+			3, 3 * px},
 		{"null error keeps finished images",
 			imageExchange{path: "/v1/images/generations", contentType: "application/json", body: streamBody,
 				status: "200", respHeaders: sseType(), chunks: sse(

@@ -378,18 +378,21 @@ type imageResponseScanner struct {
 	evObjects int64
 
 	// JSON tokenizer.
-	stack      [imageMaxDepth]byte // '{' or '['
-	expectKey  [imageMaxDepth]bool
-	depth      int
-	inString   bool
-	escape     bool
-	uLeft      int // hex digits still due in a \uXXXX escape
-	uVal       rune
-	inScalar   bool
-	tok        [imageScalarCap]byte
-	tokLen     int
-	tokOver    bool
-	tokIsKey   bool
+	stack     [imageMaxDepth]byte // '{' or '['
+	expectKey [imageMaxDepth]bool
+	depth     int
+	inString  bool
+	escape    bool
+	uLeft     int // hex digits still due in a \uXXXX escape
+	uVal      rune
+	inScalar  bool
+	tok       [imageScalarCap]byte
+	tokLen    int
+	tokOver   bool
+	tokIsKey  bool
+	// num is the value of a numeric `error`, kept as it is read: the token
+	// itself is cut at imageScalarCap, and a long number can still be zero.
+	num        errNumber
 	topKey     [imageScalarCap]byte
 	topKeyLen  int
 	inDataArr  bool // the top-level `data` array is open
@@ -621,6 +624,9 @@ func (s *imageResponseScanner) jsonByte(c byte) {
 	if s.inScalar {
 		if isScalarByte(c) {
 			s.tokByte(c)
+			if s.errPending == errScalar {
+				s.num.add(c)
+			}
 			return
 		}
 		s.endScalar()
@@ -686,6 +692,10 @@ func (s *imageResponseScanner) jsonByte(c byte) {
 		s.resetTok()
 		s.tokIsKey = false
 		s.tokByte(c)
+		if s.errPending == errScalar {
+			s.num = errNumber{}
+			s.num.add(c)
+		}
 	}
 }
 
@@ -827,7 +837,7 @@ func (s *imageResponseScanner) endScalar() {
 	s.inScalar = false
 	if s.errPending == errScalar {
 		s.errPending = errNone
-		if scalarTruthy(s.tok[:s.tokLen], s.tokOver) {
+		if scalarTruthy(s.tok[:s.tokLen], s.tokOver, &s.num) {
 			s.setFailed()
 		}
 	}
@@ -851,8 +861,13 @@ func (s *imageResponseScanner) setFailed() {
 
 // scalarTruthy is Python's truthiness of a JSON literal or number: null,
 // false and zero are falsy.
-func scalarTruthy(tok []byte, over bool) bool {
+func scalarTruthy(tok []byte, over bool, num *errNumber) bool {
 	if over {
+		// Too long to have kept: a number is judged by its value, any
+		// other token (not a literal) by being there.
+		if len(tok) > 0 && (tok[0] == '-' || (tok[0] >= '0' && tok[0] <= '9')) {
+			return !num.zero()
+		}
 		return true
 	}
 	switch string(tok) {
@@ -921,4 +936,75 @@ func (s *imageResponseScanner) markFinished(index int64) {
 		return
 	}
 	s.finished[index] = struct{}{}
+}
+
+// errNumber keeps what decides whether a JSON number of any length is zero
+// as Python reads it: its first significant digits and its decimal
+// exponent. json.loads turns a number with a fraction or an exponent into a
+// float, so one past the float range rounds to 0.0 (falsy) or inf (truthy).
+type errNumber struct {
+	sig    [24]byte // significant digits, from the first non-zero one
+	sigLen int
+	sticky bool // a non-zero digit past sig, for rounding
+	intSig int  // integer-part digits from the first non-zero one
+	fracLZ int  // fraction zeros before the first non-zero digit
+	frac   bool // past the decimal point
+	exp    bool // in the exponent
+	expNeg bool
+	expVal int64 // capped: past the cap the float is 0 or inf anyway
+}
+
+func (n *errNumber) add(c byte) {
+	switch {
+	case n.exp:
+		switch {
+		case c == '-':
+			n.expNeg = true
+		case c >= '0' && c <= '9' && n.expVal < 1e9:
+			n.expVal = n.expVal*10 + int64(c-'0')
+		}
+	case c == 'e' || c == 'E':
+		n.exp = true
+	case c == '.':
+		n.frac = true
+	case c >= '0' && c <= '9':
+		if n.sigLen == 0 && !n.sticky && c == '0' {
+			if n.frac {
+				n.fracLZ++
+			}
+			return
+		}
+		if !n.frac {
+			n.intSig++
+		}
+		if n.sigLen < len(n.sig) {
+			n.sig[n.sigLen] = c
+			n.sigLen++
+		} else if c != '0' {
+			n.sticky = true
+		}
+	}
+}
+
+// zero reports whether the number reads as 0 (0.0, -0.0, or a float that
+// underflows).
+func (n *errNumber) zero() bool {
+	if n.sigLen == 0 {
+		return true
+	}
+	mant := string(n.sig[:n.sigLen])
+	if n.sticky {
+		mant += "1"
+	}
+	e := n.expVal
+	if n.expNeg {
+		e = -e
+	}
+	if n.intSig > 0 {
+		e += int64(n.intSig)
+	} else {
+		e -= int64(n.fracLZ)
+	}
+	f, _ := strconv.ParseFloat("0."+mant+"e"+strconv.FormatInt(e, 10), 64)
+	return f == 0
 }
