@@ -618,7 +618,7 @@ func resolveFromKeys(config PluginConfig, requestHeaders [][2]string, now time.T
 	if credential == "" {
 		return identity{}, false
 	}
-	accessKey, secretKey := parseAPIKey(credential)
+	accessKey, secretKey := parseAPIKeyWithPrefixes(credential, config.LocalAuth.APIKeyPrefixes)
 	entry, found := config.LocalAuth.Keys[accessKey]
 	if !found || entry.expired(now) {
 		return identity{}, false
@@ -676,6 +676,14 @@ func resolveFromMarker(config PluginConfig, requestHeaders [][2]string, conn str
 	}
 	claims, ok := verifyMarker(config.AuthCache.SigningKey, raw, now)
 	if !ok {
+		return identity{}, false
+	}
+	// A marker is a verdict about the authorization inputs as they stood when
+	// it was minted. The server bumps the epoch when those inputs change, so a
+	// marker from another revision must go back and ask rather than replay a
+	// verdict the change invalidated. Missing claim means "older than the
+	// scheme", which also falls back.
+	if !markerEpochMatches(config, claims) {
 		return identity{}, false
 	}
 	if claims.Model == "" || claims.Model != extractHeader(requestHeaders, headerLLMModel) {
@@ -1038,7 +1046,28 @@ func markerClaimsFor(config PluginConfig, id identity, model, consumer, conn str
 	if conn == "" {
 		return markerClaims{}, false
 	}
-	return markerClaims{ID: normalized, Consumer: consumer, Model: model, Conn: conn}, true
+	return markerClaims{ID: normalized, Consumer: consumer, Model: model, Conn: conn, AuthzEpoch: configuredEpoch(config)}, true
+}
+
+// configuredEpoch returns the revision to stamp on a minted marker, or nil when
+// the server has not adopted epochs.
+func configuredEpoch(config PluginConfig) *int64 {
+	if !config.AuthzEpochConfigured {
+		return nil
+	}
+	epoch := config.AuthzEpoch
+	return &epoch
+}
+
+// markerEpochMatches reports whether a verified marker was minted under the
+// revision the server currently publishes. With no configured epoch there is
+// nothing to compare, so every marker qualifies -- the behaviour before the
+// field existed.
+func markerEpochMatches(config PluginConfig, claims markerClaims) bool {
+	if !config.AuthzEpochConfigured {
+		return true
+	}
+	return claims.AuthzEpoch != nil && *claims.AuthzEpoch == config.AuthzEpoch
 }
 
 // describeCaller renders an identity for a log line, never including a
@@ -1079,9 +1108,25 @@ func isMarkerHeader(config PluginConfig, name string) bool {
 // the authenticated form allows callers the plugin named itself, which keeps an
 // outage from interrupting legitimate traffic; the blanket form allows everyone,
 // including requests carrying no credential at all.
-func failureModeAllows(config PluginConfig, id identity, statusCode int) bool {
+func failureModeAllows(config PluginConfig, id identity, statusCode int, now time.Time) bool {
 	if statusCode < http.StatusInternalServerError {
 		return false
+	}
+	// A named mode wins over the legacy booleans, so an override cannot ask
+	// for fail-closed and inherit a flag that opens it.
+	switch config.FailureMode {
+	case failureModeFailClosed:
+		return false
+	case failureModeOpenAuthenticated:
+		return id.State == identityResolved && !id.Anonymous
+	case failureModeAuthenticatedUnrestricted:
+		// The narrowest of the three: the caller is known locally *and* the
+		// key behind it adds no restriction of its own. A restricted key may
+		// reach exactly the set the server would have narrowed it to, which
+		// this plugin cannot evaluate without the server, so it is refused
+		// rather than allowed on a guess.
+		return id.State == identityResolved && !id.Anonymous &&
+			config.LocalAuth.unrestricted(id, now)
 	}
 	if config.FailureModeAllow {
 		return true
@@ -1112,14 +1157,14 @@ func statusForFailure(config PluginConfig, statusCode int) uint32 {
 // request that is still iterating on the synchronous dispatch-error path.
 func handleAuthzFailure(config PluginConfig, id identity, model, conn string, statusCode int,
 	responseHeaders http.Header, responseBody []byte) (allowed bool) {
-	if failureModeAllows(config, id, statusCode) {
+	now := time.Now()
+	if failureModeAllows(config, id, statusCode, now) {
 		// Letting a request through means finishing it like any other allowing
 		// path, not just returning true. Skipping this would send the client's
 		// own cookie to the model -- and through ai-proxy to a third-party
 		// provider -- which is the one thing headers_to_remove exists to
 		// prevent, and it would leave the consumer unset in the access log.
 		consumer, _ := localConsumer(id)
-		now := time.Now()
 		applyUpstreamRewrites(config, consumer, id, now)
 		// Same rule as everywhere else: no server 200, so the plugin owes the
 		// marker. Without it the redirect pass of this very request would fail

@@ -102,7 +102,7 @@ func TestTier2SurvivesAnOutage(t *testing.T) {
 		{"authorization", "Bearer " + customCredential},
 	}, vectorMarkerConn, time.Unix(1_790_000_000, 0))
 
-	if !failureModeAllows(config, id, 503) {
+	if !failureModeAllows(config, id, 503, time.Now()) {
 		t.Error("a cached custom key was rejected while the server was unreachable")
 	}
 }

@@ -15,7 +15,9 @@ comments. This file documents configuration.
 Implemented: the authorization call, the route gate, marker verification
 and minting, local key authentication, the verification cache, identity
 assertion, local allow on public and authed routes, and a narrow fail-open for
-authenticated callers.
+authenticated callers. The v0.3 additions are configurable API key prefixes
+(including `sk-`), the marker `authz_epoch`, the
+`authenticated_unrestricted` outage mode and key/refs shards.
 
 The verification cache needs the server to return `X-GPUStack-Key-Ref` on the
 authorization response. Until it does, credentials without a digest keep going
@@ -43,6 +45,9 @@ spec:
 
     local_auth:
       enabled: true
+      # Credential formats this table understands. Empty/absent means the
+      # built-in default (`gpustack_` and `sk-`).
+      api_key_prefixes: ["gpustack_", "sk-"]
       keys:
         "3192253c1f4a9b7e":
           exp: 1790000000 # Unix seconds; null or absent means never
@@ -79,7 +84,11 @@ spec:
       signing_key: <64 hex chars>
 
     status_on_error: 403
-    failure_mode_allow_authenticated: false
+    # Marker revision check: a marker minted under another epoch falls back to
+    # the server instead of replaying a verdict the change invalidated.
+    authz_epoch: 42
+    # Named failure policy. The named form wins over the legacy booleans.
+    failure_mode: fail_closed
 
   # One entry per route whose policy the gateway can act on, which is every
   # public and every authed route. A route with any other policy needs none: it
@@ -103,6 +112,10 @@ spec:
 | Field | Meaning |
 | --- | --- |
 | `local_auth.enabled` | Master switch for local authentication. Off ⇒ every request forwards its credential to the server, as before. |
+| `local_auth.api_key_prefixes` | Credential formats the local table understands, complete with their separator (`gpustack_`, `sk-`). Absent means the built-in default. An explicit empty list is rejected: it would silently turn every key into a custom key. |
+| `local_auth.keys_shards` | Optional list of `{keys, refs}` shards, merged in order into the same lookup tables. First shard wins for a duplicate access key; a malformed shard is skipped rather than taking the healthy ones down. When present it replaces top-level `keys`/`refs`. |
+| `authz_epoch` | Non-negative integer revision the server publishes. Minted markers carry it; a marker whose claim is missing or differs is not a cache hit and the request goes back to the server. Absent means the server has not adopted epochs. |
+| `failure_mode` | `fail_closed`, `fail_open_authenticated` or `authenticated_unrestricted`. Takes precedence over the two legacy booleans. `authenticated_unrestricted` allows only callers whose key (or ref) is live and marked `unrestricted`; restricted keys are refused with `status_on_error`. |
 | `local_auth.keys` | `access_key` → `{exp, digest, user_id, unrestricted, priority}`. Drives authentication, expiry and revocation. |
 | `local_auth.refs` | `api_keys.id` → `{exp, unrestricted, priority}`. Validity index only; cannot verify a credential, but gates and invalidates the verification cache. |
 | `local_auth.keys.*.unrestricted`, `local_auth.refs.*.unrestricted` | Same field on either table: the key adds nothing to its user's own reach, i.e. its scope admits inference and it names no `allowed_model_names`. Absent means false. Read only on an `authed` route. |
@@ -163,7 +176,7 @@ step of its own — removing the entry is the whole of it.
 | Tier | Source | Covers |
 | --- | --- | --- |
 | 0 | Signed marker on the request | Any identity, on a redirect pass where `Authorization` has already been replaced |
-| 1 | `keys` lookup + one `sha256` | Any key that has a digest. The access key comes from the credential: read from it for `gpustack_<ak>_<sk>`, recomputed by hashing the whole string for a custom key, exactly as `get_key_pair` does |
+| 1 | `keys` lookup + one `sha256` | Any key that has a digest. The access key comes from the credential: read from it for `gpustack_<ak>_<sk>` or `sk-<ak>_<sk>`, recomputed by hashing the whole string for a custom key, exactly as `get_key_pair` does |
 | 2 | Verification cache in shared data | Keys without a digest — after the server has named them once |
 | 3 | No credential at all, public route | Anonymous access |
 
@@ -494,22 +507,24 @@ characters of the hex digest; it does not decode them.
 503 when it cannot connect, and a timeout surfaces as 502. A 401 or 403 is a
 real verdict and is never waived.
 
-| Request during an outage | neither flag | `failure_mode_allow_authenticated` | `failure_mode_allow` |
-| --- | --- | --- | --- |
-| Identity resolved locally | Rejected | **Allowed** | Allowed |
-| Known key, wrong secret | Rejected before the call | Rejected before the call | Rejected before the call |
-| Unknown key, or no credential | Rejected | Rejected | **Allowed** |
+| Request during an outage | neither flag | `failure_mode_allow_authenticated` | `authenticated_unrestricted` | `failure_mode_allow` |
+| --- | --- | --- | --- | --- |
+| Identity resolved locally, key unrestricted | Rejected | **Allowed** | **Allowed** | Allowed |
+| Identity resolved locally, key restricted | Rejected | **Allowed** | Rejected | Allowed |
+| Known key, wrong secret | Rejected before the call | Rejected before the call | Rejected before the call | Rejected before the call |
+| Unknown key, or no credential | Rejected | Rejected | Rejected | **Allowed** |
 
 An allowed request still gets the same rewrites as any other: the consumer is
 stamped when the gateway knows it, the client's cookie is stripped, and a marker
 is minted so the request survives its own redirect pass.
 
-Both flags default off, so the shipped behaviour is fail closed. The
-authenticated form keeps an outage from interrupting legitimate traffic;
-authorization is skipped for its duration, so a key valid for one model can
-reach another until the server returns. The blanket form additionally admits
-callers carrying no credential at all, which on an internet-facing gateway turns
-an outage into an open inference proxy.
+All modes default to fail closed. `failure_mode_allow_authenticated` keeps an
+outage from interrupting legitimate traffic; `authenticated_unrestricted`
+narrows that to keys that carry no restriction of their own, so a key with a
+scope or `allowed_model_names` cannot reach another model during the outage.
+The blanket form additionally admits callers carrying no credential at all,
+which on an internet-facing gateway turns an outage into an open inference
+proxy.
 
 Skipped requests are unaffected: they never call the server. An authed route
 whose callers all hold unrestricted keys therefore rides out an outage with no

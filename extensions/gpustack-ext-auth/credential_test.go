@@ -228,6 +228,54 @@ func TestParseAPIKey(t *testing.T) {
 	}
 }
 
+func TestParseAPIKeyWithPrefixes(t *testing.T) {
+	cases := []struct {
+		name          string
+		key           string
+		prefixes      []string
+		wantAccessKey string
+		wantSecretKey string
+	}{
+		{
+			// The built-in set covers both formats the server mints. Without
+			// `sk-` every new key would take the custom-key branch, hash its
+			// whole string, miss the table and go to the server every time.
+			name: "sk- default", key: "sk-3192253c1f4a9b7e_" + vectorSecret,
+			wantAccessKey: "3192253c1f4a9b7e", wantSecretKey: vectorSecret,
+		},
+		{
+			name: "sk- secret containing underscores", key: "sk-3192253c1f4a9b7e_a_b_c",
+			wantAccessKey: "3192253c1f4a9b7e", wantSecretKey: "a_b_c",
+		},
+		{
+			name: "sk- without separator is custom", key: "sk-abcdef",
+			wantAccessKey: "66c0d96dbe52fc861c683c0d043c6261", wantSecretKey: "sk-abcdef",
+		},
+		{
+			// A server that publishes only the legacy prefix must not get
+			// `sk-` keys parsed as minted keys: the lookup would miss anyway,
+			// but the custom-key hash is the value the server would use.
+			name: "published prefixes exclude sk-", key: "sk-3192253c1f4a9b7e_" + vectorSecret,
+			prefixes:      []string{"gpustack_"},
+			wantAccessKey: customKeyHash("sk-3192253c1f4a9b7e_" + vectorSecret),
+			wantSecretKey: "sk-3192253c1f4a9b7e_" + vectorSecret,
+		},
+		{
+			name: "custom prefix", key: "custom-ak_sk",
+			prefixes:      []string{"custom-"},
+			wantAccessKey: "ak", wantSecretKey: "sk",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			accessKey, secretKey := parseAPIKeyWithPrefixes(tc.key, tc.prefixes)
+			if accessKey != tc.wantAccessKey || secretKey != tc.wantSecretKey {
+				t.Errorf("got (%q, %q), want (%q, %q)", accessKey, secretKey, tc.wantAccessKey, tc.wantSecretKey)
+			}
+		})
+	}
+}
+
 func TestExtractCredential(t *testing.T) {
 	cases := []struct {
 		name    string

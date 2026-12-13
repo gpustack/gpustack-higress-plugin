@@ -80,6 +80,12 @@ type markerClaims struct {
 	// while anyone else presenting the marker necessarily has their own. See
 	// resolveFromMarker.
 	Conn string `json:"conn"`
+
+	// AuthzEpoch is the authorization revision this marker was minted under.
+	// A pointer so "the claim is absent" stays distinguishable from "the
+	// revision is 0": when the server publishes epochs, a marker without one
+	// predates the scheme and must fall back to the server.
+	AuthzEpoch *int64 `json:"authz_epoch,omitempty"`
 }
 
 type markerPayload struct {
