@@ -14,10 +14,18 @@ import (
 // customKeyHashBytes is the digest size gpustack's custom_key_hash uses.
 const customKeyHashBytes = 16
 
-// apiKeyPrefix is the literal that opens every GPUStack API key:
-// `gpustack_<access_key>_<secret_key>`. Mirrors API_KEY_PREFIX in
-// gpustack/security.py.
-const apiKeyPrefix = "gpustack"
+// defaultAPIKeyPrefixes are the credential formats this build understands when
+// the server does not publish `api_key_prefixes`.
+//
+// The server mints `gpustack_<access_key>_<secret_key>` and `sk-<access_key>_<secret_key>`
+// (see API_KEY_PREFIXES in gpustack/security.py) and keeps accepting both. A
+// gateway that only knows the first sends every `sk-` key to the server on
+// every request, which is the round trip this plugin exists to remove.
+//
+// The prefix includes its separator. `sk-` is not underscore-delimited, so
+// splitting the whole credential on `_` would read `sk-<access_key>` as the
+// access key; the prefix has to be stripped first.
+var defaultAPIKeyPrefixes = []string{"sk-", "gpustack_"}
 
 // The `secret_key_digest` constructions this build can check. The algorithm
 // name is the value's own prefix (the convention argon2 uses for
@@ -63,14 +71,15 @@ const (
 // must agree, since the name is what tells a reader how the value was built.
 const truncatedDigestBytes = 16
 
-// parseAPIKey derives the pair a credential is indexed and verified by.
+// parseAPIKey derives the pair a credential is indexed and verified by, using
+// the built-in prefix set.
 //
 // Deliberately identical to get_key_pair in gpustack/security.py, both branches
-// of it. A credential shaped `gpustack_<ak>_<sk>` splits on the first two
-// underscores, so a secret containing underscores survives. Anything else is a
-// custom key, whose access key the server derives by hashing the whole string --
-// the credential *is* the secret in that case, and there is no embedded access
-// key to read.
+// of it. A credential shaped `gpustack_<ak>_<sk>` or `sk-<ak>_<sk>` splits
+// after its prefix on the first underscore, so a secret containing underscores
+// survives. Anything else is a custom key, whose access key the server derives
+// by hashing the whole string -- the credential *is* the secret in that case,
+// and there is no embedded access key to read.
 //
 // The second branch is what lets a custom key be authenticated here at all. Its
 // absence would not be visible as an error: the lookup would simply never find
@@ -83,10 +92,25 @@ const truncatedDigestBytes = 16
 // custom ones; eligibility is the server's call, expressed by whether the key
 // appears in the `keys` table at all.
 func parseAPIKey(key string) (accessKey, secretKey string) {
-	if strings.HasPrefix(key, apiKeyPrefix+"_") {
-		if parts := strings.SplitN(key, "_", 3); len(parts) == 3 {
-			return parts[1], parts[2]
+	return parseAPIKeyWithPrefixes(key, nil)
+}
+
+// parseAPIKeyWithPrefixes is parseAPIKey with the prefix set the server
+// published. Empty means the built-in default.
+func parseAPIKeyWithPrefixes(key string, prefixes []string) (accessKey, secretKey string) {
+	if len(prefixes) == 0 {
+		prefixes = defaultAPIKeyPrefixes
+	}
+	for _, prefix := range prefixes {
+		if !strings.HasPrefix(key, prefix) {
+			continue
 		}
+		rest := key[len(prefix):]
+		if ak, sk, ok := strings.Cut(rest, "_"); ok {
+			return ak, sk
+		}
+		// A prefix with nothing after it is not a key this server minted.
+		// Keep looking rather than returning early, matching the server's loop.
 	}
 	return customKeyHash(key), key
 }

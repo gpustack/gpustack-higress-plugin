@@ -37,6 +37,72 @@ var vectorMarkerClaims = markerClaims{
 
 func markerNow() time.Time { return time.Unix(vectorMarkerExp-60, 0) }
 
+func TestMarkerCarriesAuthzEpoch(t *testing.T) {
+	epoch := int64(42)
+	claims := vectorMarkerClaims
+	claims.AuthzEpoch = &epoch
+
+	token, err := signMarker([]byte(vectorMarkerKey), claims, time.Unix(vectorMarkerExp, 0))
+	if err != nil {
+		t.Fatalf("signMarker: %v", err)
+	}
+	got, ok := verifyMarker([]byte(vectorMarkerKey), token, markerNow())
+	if !ok {
+		t.Fatal("a marker carrying an epoch must still verify")
+	}
+	if got.AuthzEpoch == nil || *got.AuthzEpoch != epoch {
+		t.Errorf("authz_epoch = %v, want %d", got.AuthzEpoch, epoch)
+	}
+}
+
+func TestMarkerEpochMatches(t *testing.T) {
+	epoch := int64(42)
+	other := int64(7)
+	configured := PluginConfig{AuthzEpoch: 42, AuthzEpochConfigured: true}
+
+	cases := []struct {
+		name   string
+		config PluginConfig
+		claims markerClaims
+		want   bool
+	}{
+		{
+			name:   "not configured ignores the claim",
+			config: PluginConfig{},
+			claims: markerClaims{},
+			want:   true,
+		},
+		{
+			name:   "same revision",
+			config: configured,
+			claims: markerClaims{AuthzEpoch: &epoch},
+			want:   true,
+		},
+		{
+			name:   "stale revision",
+			config: configured,
+			claims: markerClaims{AuthzEpoch: &other},
+			want:   false,
+		},
+		{
+			// A marker minted before the server adopted epochs carries no
+			// claim; treating it as current would replay the very verdict the
+			// epoch exists to invalidate.
+			name:   "missing revision",
+			config: configured,
+			claims: markerClaims{},
+			want:   false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := markerEpochMatches(tc.config, tc.claims); got != tc.want {
+				t.Errorf("matches = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestVerifyMarkerAcceptsPyJWTVector(t *testing.T) {
 	claims, ok := verifyMarker([]byte(vectorMarkerKey), vectorMarkerToken, markerNow())
 	if !ok {

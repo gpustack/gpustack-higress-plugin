@@ -323,6 +323,134 @@ func TestConfigRejectsMalformedInput(t *testing.T) {
 	}
 }
 
+func TestAuthzEpochConfig(t *testing.T) {
+	var config PluginConfig
+	if err := parseGlobalConfig(gjson.Parse(`{"authz_epoch": 42}`), &config); err != nil {
+		t.Fatalf("parseGlobalConfig: %v", err)
+	}
+	if !config.AuthzEpochConfigured || config.AuthzEpoch != 42 {
+		t.Errorf("authz_epoch = %d configured=%v, want 42/true", config.AuthzEpoch, config.AuthzEpochConfigured)
+	}
+
+	// Absent means the server has not adopted epochs, which is different from
+	// publishing revision zero.
+	var absent PluginConfig
+	if err := parseGlobalConfig(gjson.Parse(`{}`), &absent); err != nil {
+		t.Fatalf("parseGlobalConfig: %v", err)
+	}
+	if absent.AuthzEpochConfigured {
+		t.Error("an absent authz_epoch must not count as configured")
+	}
+
+	for _, raw := range []string{`{"authz_epoch": -1}`, `{"authz_epoch": "42"}`, `{"authz_epoch": 1.5}`} {
+		var bad PluginConfig
+		if err := parseGlobalConfig(gjson.Parse(raw), &bad); err == nil {
+			t.Errorf("%s: expected a parse error", raw)
+		}
+	}
+}
+
+func TestFailureModeConfig(t *testing.T) {
+	for _, mode := range []string{
+		failureModeFailClosed,
+		failureModeOpenAuthenticated,
+		failureModeAuthenticatedUnrestricted,
+		"FAIL_OPEN_AUTHENTICATED",
+	} {
+		var config PluginConfig
+		raw := `{"failure_mode": "` + mode + `"}`
+		if err := parseGlobalConfig(gjson.Parse(raw), &config); err != nil {
+			t.Errorf("%s: %v", mode, err)
+			continue
+		}
+		if config.FailureMode == "" {
+			t.Errorf("%s: mode not parsed", mode)
+		}
+	}
+
+	for _, raw := range []string{
+		`{"failure_mode": "always"}`,
+		`{"failure_mode": 1}`,
+	} {
+		var config PluginConfig
+		if err := parseGlobalConfig(gjson.Parse(raw), &config); err == nil {
+			t.Errorf("%s: expected a parse error", raw)
+		}
+	}
+}
+
+func TestAPIKeyPrefixesConfig(t *testing.T) {
+	var config PluginConfig
+	if err := parseGlobalConfig(gjson.Parse(
+		`{"local_auth": {"api_key_prefixes": ["gpustack_", "sk-"]}}`), &config); err != nil {
+		t.Fatalf("parseGlobalConfig: %v", err)
+	}
+	want := []string{"gpustack_", "sk-"}
+	if len(config.LocalAuth.APIKeyPrefixes) != len(want) {
+		t.Fatalf("prefixes = %v, want %v", config.LocalAuth.APIKeyPrefixes, want)
+	}
+	for i := range want {
+		if config.LocalAuth.APIKeyPrefixes[i] != want[i] {
+			t.Errorf("prefixes = %v, want %v", config.LocalAuth.APIKeyPrefixes, want)
+		}
+	}
+
+	// An explicit empty list would turn every credential into a custom key.
+	// Rejecting it keeps the default in force.
+	for _, raw := range []string{
+		`{"local_auth": {"api_key_prefixes": []}}`,
+		`{"local_auth": {"api_key_prefixes": ["gpustack_", ""]}}`,
+	} {
+		var bad PluginConfig
+		if err := parseGlobalConfig(gjson.Parse(raw), &bad); err == nil {
+			t.Errorf("%s: expected a parse error", raw)
+		}
+	}
+}
+
+func TestKeysShardsMerge(t *testing.T) {
+	var config PluginConfig
+	err := parseGlobalConfig(gjson.Parse(`{
+	  "local_auth": {
+	    "keys": {"top-level": {"digest": "s128$aa$bb", "user_id": 1}},
+	    "keys_shards": [
+	      {
+	        "keys": {"ak1": {"digest": "s128$aa$bb", "user_id": 7, "unrestricted": true}},
+	        "refs": {"58": {"unrestricted": true}}
+	      },
+	      "not-an-object",
+	      {
+	        "keys": {"ak2": {"digest": "s128$cc$dd", "user_id": 9}},
+	        "refs": {"77": {"exp": 1790000000}}
+	      },
+	      {"keys": {"ak1": {"digest": "s128$zz$zz", "user_id": 99}}}
+	    ]
+	  }
+	}`), &config)
+	if err != nil {
+		t.Fatalf("parseGlobalConfig: %v", err)
+	}
+
+	// Shards are authoritative when present: the server sends one shape or the
+	// other, and mixing them would leave two tables with the same job.
+	if _, ok := config.LocalAuth.Keys["top-level"]; ok {
+		t.Error("top-level keys must be replaced by keys_shards")
+	}
+	if len(config.LocalAuth.Keys) != 2 {
+		t.Fatalf("keys = %v, want two shard entries", config.LocalAuth.Keys)
+	}
+	// First shard wins for a duplicate access key.
+	if got := config.LocalAuth.Keys["ak1"]; got.UserID != 7 || !got.Unrestricted {
+		t.Errorf("ak1 = %+v, want the first shard's entry", got)
+	}
+	if got := config.LocalAuth.Keys["ak2"]; got.UserID != 9 {
+		t.Errorf("ak2 = %+v", got)
+	}
+	if len(config.LocalAuth.Refs) != 2 || !config.LocalAuth.Refs["58"].Unrestricted {
+		t.Errorf("refs = %v", config.LocalAuth.Refs)
+	}
+}
+
 func TestStatusOnErrorDefaults(t *testing.T) {
 	var config PluginConfig
 	if err := parseGlobalConfig(gjson.Parse(`{}`), &config); err != nil {

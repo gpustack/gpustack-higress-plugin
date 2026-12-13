@@ -18,6 +18,14 @@ const (
 	defaultTimeoutMillis = 1000
 	defaultServicePort   = 80
 
+	// The failure-mode names the CR may declare. The two legacy booleans stay
+	// supported because shipped configs use them; a named mode takes precedence
+	// and is the only way to ask for the narrowest form, which has no boolean
+	// spelling: allow only callers whose key carries `unrestricted`.
+	failureModeFailClosed                = "fail_closed"
+	failureModeOpenAuthenticated         = "fail_open_authenticated"
+	failureModeAuthenticatedUnrestricted = "authenticated_unrestricted"
+
 	// endpointModeForwardAuth is the only supported mode, so the field never
 	// needs to be written. Upstream ext-auth also offers `envoy` mode (proxy
 	// the original method and path under a prefix); GPUStack has only ever used
@@ -82,6 +90,12 @@ type PluginConfig struct {
 	// genuinely what is wanted.
 	FailureModeAllow bool
 
+	// FailureMode names the policy explicitly. Empty means "derive it from the
+	// legacy boolean flags", which is what a config written before this field
+	// existed gets. A non-empty value wins over them, so an override cannot
+	// accidentally combine a named mode with a legacy flag.
+	FailureMode string
+
 	// FailureModeAllowAuthenticated is the narrow form: allow the request only
 	// when the plugin resolved the caller locally. It keeps a server outage from
 	// interrupting legitimate traffic without opening the models to anyone who
@@ -90,6 +104,17 @@ type PluginConfig struct {
 	// Authorization is still skipped for the duration, so a key valid for one
 	// model can reach another until the server returns.
 	FailureModeAllowAuthenticated bool
+
+	// AuthzEpoch is the authorization revision the server published. Markers
+	// carry the value they were minted under; a marker from another revision is
+	// not a cache hit, so the request falls back to the server instead of
+	// reusing a verdict the input change invalidated.
+	//
+	// Configured distinguishes "the server never adopted epochs" from "the
+	// server published epoch 0": only the latter should make a marker without
+	// the claim stale.
+	AuthzEpoch           int64
+	AuthzEpochConfigured bool
 }
 
 // LocalAuth holds the authentication state pushed down to the gateway.
@@ -104,6 +129,15 @@ type LocalAuth struct {
 	Enabled bool
 	Keys    map[string]keyEntry
 	Refs    map[string]refEntry
+
+	// APIKeyPrefixes are the credential formats this table understands,
+	// complete with their separator (`gpustack_`, `sk-`). Empty means the
+	// built-in default in credential.go.
+	//
+	// Configurable because the server can mint more than one format and a
+	// gateway that only knows one sends every credential in the other to the
+	// server -- the exact round trip this plugin exists to remove.
+	APIKeyPrefixes []string
 }
 
 // unrestricted reports whether the key behind this identity is still live and
@@ -306,6 +340,27 @@ func parseInto(raw gjson.Result, config *PluginConfig) error {
 	if v := raw.Get("failure_mode_allow_authenticated"); v.Exists() {
 		config.FailureModeAllowAuthenticated = v.Bool()
 	}
+	if v := raw.Get("failure_mode"); v.Exists() {
+		mode := strings.ToLower(strings.TrimSpace(v.String()))
+		switch mode {
+		case failureModeFailClosed, failureModeOpenAuthenticated, failureModeAuthenticatedUnrestricted:
+			config.FailureMode = mode
+		default:
+			return fmt.Errorf("failure_mode %q is not supported", v.String())
+		}
+	}
+	if v := raw.Get("authz_epoch"); v.Exists() {
+		// Reject anything that is not a plain non-negative integer. A missing
+		// epoch is a supported state; a malformed one is not, because silently
+		// reading it as zero would make it collide with a real revision.
+		// gjson's Int() truncates fractions, so the raw literal is parsed.
+		epoch, err := strconv.ParseInt(strings.TrimSpace(v.Raw), 10, 64)
+		if v.Type != gjson.Number || err != nil || epoch < 0 {
+			return fmt.Errorf("authz_epoch must be a non-negative integer")
+		}
+		config.AuthzEpoch = epoch
+		config.AuthzEpochConfigured = true
+	}
 	if v := raw.Get("auth_cache"); v.IsObject() {
 		if h := v.Get("header"); h.Exists() {
 			config.AuthCache.Header = strings.ToLower(h.String())
@@ -353,51 +408,113 @@ func parseLocalAuth(raw gjson.Result, local *LocalAuth) error {
 	if v := raw.Get("enabled"); v.Exists() {
 		local.Enabled = v.Bool()
 	}
+	if v := raw.Get("api_key_prefixes"); v.IsArray() {
+		prefixes := make([]string, 0, len(v.Array()))
+		for i, entry := range v.Array() {
+			prefix := entry.String()
+			if prefix == "" {
+				return fmt.Errorf("api_key_prefixes[%d]: empty prefix", i)
+			}
+			prefixes = append(prefixes, prefix)
+		}
+		if len(prefixes) == 0 {
+			// Explicitly empty is a configuration mistake, not "use the
+			// default": it would silently turn every key into a custom key.
+			return errors.New("api_key_prefixes must not be empty")
+		}
+		local.APIKeyPrefixes = prefixes
+	}
 	if v := raw.Get("keys"); v.IsObject() {
 		keys := make(map[string]keyEntry)
-		var err error
-		v.ForEach(func(k, entry gjson.Result) bool {
-			accessKey := k.String()
-			if accessKey == "" {
-				// The legacy cluster token is the row with an empty access key.
-				// It never receives a digest, so it can never legitimately be
-				// here; refusing it keeps a malformed config from creating a
-				// key that matches a credential with no access key at all.
-				err = errors.New("keys: empty access_key")
-				return false
-			}
-			digest := entry.Get("digest").String()
-			if digest == "" {
-				err = fmt.Errorf("keys[%s]: missing digest", accessKey)
-				return false
-			}
-			keys[accessKey] = keyEntry{
-				Exp:          optionalUnixSeconds(entry.Get("exp")),
-				Digest:       digest,
-				UserID:       entry.Get("user_id").Int(),
-				Unrestricted: entry.Get("unrestricted").Bool(),
-				Priority:     optionalPriority(entry.Get("priority")),
-			}
-			return true
-		})
-		if err != nil {
+		if err := parseKeys(v, keys, "keys"); err != nil {
 			return err
 		}
 		local.Keys = keys
 	}
 	if v := raw.Get("refs"); v.IsObject() {
 		refs := make(map[string]refEntry)
-		v.ForEach(func(k, entry gjson.Result) bool {
-			refs[k.String()] = refEntry{
-				Exp:          optionalUnixSeconds(entry.Get("exp")),
-				Unrestricted: entry.Get("unrestricted").Bool(),
-				Priority:     optionalPriority(entry.Get("priority")),
+		parseRefs(v, refs)
+		local.Refs = refs
+	}
+	if v := raw.Get("keys_shards"); v.IsArray() {
+		// Shards are merged into the two lookup maps so every reader -- the
+		// authentication path, `unrestricted`, `priority`, the revocation
+		// re-check -- keeps one interface. Order is shard order: the first
+		// entry for an access key wins, which matches "look through the shards
+		// in order" without carrying a second indexing scheme.
+		keys := make(map[string]keyEntry)
+		refs := make(map[string]refEntry)
+		for i, shard := range v.Array() {
+			if !shard.IsObject() {
+				// A malformed shard must not take the healthy ones down with
+				// it; keys it held simply miss and go to the server.
+				continue
 			}
-			return true
-		})
+			label := fmt.Sprintf("keys_shards[%d].keys", i)
+			if err := parseKeys(shard.Get("keys"), keys, label); err != nil {
+				return err
+			}
+			parseRefs(shard.Get("refs"), refs)
+		}
+		local.Keys = keys
 		local.Refs = refs
 	}
 	return nil
+}
+
+// parseKeys merges one `keys` object into dst. First writer wins, so shard
+// order decides when rebalancing briefly leaves the same access key in two
+// shards.
+func parseKeys(raw gjson.Result, dst map[string]keyEntry, label string) error {
+	if !raw.IsObject() {
+		return nil
+	}
+	var err error
+	raw.ForEach(func(k, entry gjson.Result) bool {
+		accessKey := k.String()
+		if accessKey == "" {
+			// The legacy cluster token is the row with an empty access key.
+			// It never receives a digest, so it can never legitimately be
+			// here; refusing it keeps a malformed config from creating a
+			// key that matches a credential with no access key at all.
+			err = fmt.Errorf("%s: empty access_key", label)
+			return false
+		}
+		if _, exists := dst[accessKey]; exists {
+			return true
+		}
+		digest := entry.Get("digest").String()
+		if digest == "" {
+			err = fmt.Errorf("%s[%s]: missing digest", label, accessKey)
+			return false
+		}
+		dst[accessKey] = keyEntry{
+			Exp:          optionalUnixSeconds(entry.Get("exp")),
+			Digest:       digest,
+			UserID:       entry.Get("user_id").Int(),
+			Unrestricted: entry.Get("unrestricted").Bool(),
+			Priority:     optionalPriority(entry.Get("priority")),
+		}
+		return true
+	})
+	return err
+}
+
+func parseRefs(raw gjson.Result, dst map[string]refEntry) {
+	if !raw.IsObject() {
+		return
+	}
+	raw.ForEach(func(k, entry gjson.Result) bool {
+		if _, exists := dst[k.String()]; exists {
+			return true
+		}
+		dst[k.String()] = refEntry{
+			Exp:          optionalUnixSeconds(entry.Get("exp")),
+			Unrestricted: entry.Get("unrestricted").Bool(),
+			Priority:     optionalPriority(entry.Get("priority")),
+		}
+		return true
+	})
 }
 
 // optionalUnixSeconds maps an absent or null `exp` to "never expires".

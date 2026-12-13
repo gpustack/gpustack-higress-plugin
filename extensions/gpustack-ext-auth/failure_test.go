@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/tidwall/gjson"
 )
@@ -19,7 +20,7 @@ func TestFailureModeDefaultsToClosed(t *testing.T) {
 		http.StatusServiceUnavailable,
 		http.StatusGatewayTimeout,
 	} {
-		if failureModeAllows(config, resolvedCaller, statusCode) {
+		if failureModeAllows(config, resolvedCaller, statusCode, time.Now()) {
 			t.Errorf("status %d was allowed through with both flags unset", statusCode)
 		}
 	}
@@ -40,9 +41,66 @@ func TestFailureModeAllowsOnlyServiceFailures(t *testing.T) {
 		{http.StatusTooManyRequests, false, "same"},
 	}
 	for _, tc := range cases {
-		if got := failureModeAllows(config, resolvedCaller, tc.statusCode); got != tc.want {
+		if got := failureModeAllows(config, resolvedCaller, tc.statusCode, time.Now()); got != tc.want {
 			t.Errorf("status %d: allowed = %v, want %v. %s", tc.statusCode, got, tc.want, tc.why)
 		}
+	}
+}
+
+func TestFailureModeNamedModes(t *testing.T) {
+	now := time.Now()
+	past := now.Add(-time.Minute).Unix()
+	config := PluginConfig{
+		FailureMode: failureModeAuthenticatedUnrestricted,
+		LocalAuth: LocalAuth{
+			Keys: map[string]keyEntry{
+				"ak-open":     {Unrestricted: true},
+				"ak-restrict": {},
+				"ak-expired":  {Unrestricted: true, Exp: &past},
+			},
+			Refs: map[string]refEntry{
+				"58": {Unrestricted: true},
+				"77": {},
+			},
+		},
+	}
+
+	cases := []struct {
+		name string
+		id   identity
+		want bool
+	}{
+		{"unrestricted key", identity{State: identityResolved, AccessKey: "ak-open"}, true},
+		{"restricted key", identity{State: identityResolved, AccessKey: "ak-restrict"}, false},
+		{"expired unrestricted key", identity{State: identityResolved, AccessKey: "ak-expired"}, false},
+		{"unknown key", identity{State: identityResolved, AccessKey: "ak-missing"}, false},
+		{"unrestricted ref", identity{State: identityResolved, Ref: "58"}, true},
+		{"restricted ref", identity{State: identityResolved, Ref: "77"}, false},
+		{"anonymous", identity{State: identityResolved, Anonymous: true}, false},
+		{"unresolved", identity{State: identityUnresolved}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := failureModeAllows(config, tc.id, http.StatusServiceUnavailable, now); got != tc.want {
+				t.Errorf("allowed = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// The named mode beats a legacy flag that would otherwise open the door.
+	config.FailureMode = failureModeFailClosed
+	config.FailureModeAllow = true
+	if failureModeAllows(config, resolvedCaller, http.StatusServiceUnavailable, now) {
+		t.Error("fail_closed must override failure_mode_allow")
+	}
+
+	// fail_open_authenticated is the named spelling of the legacy narrow flag.
+	config = PluginConfig{FailureMode: failureModeOpenAuthenticated}
+	if !failureModeAllows(config, resolvedCaller, http.StatusServiceUnavailable, now) {
+		t.Error("fail_open_authenticated must allow a locally resolved caller")
+	}
+	if failureModeAllows(config, identity{State: identityResolved, Anonymous: true}, http.StatusServiceUnavailable, now) {
+		t.Error("fail_open_authenticated must not allow an anonymous caller")
 	}
 }
 
@@ -94,13 +152,13 @@ func TestFailureModeAllowAuthenticated(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := failureModeAllows(config, tc.id, http.StatusServiceUnavailable); got != tc.want {
+			if got := failureModeAllows(config, tc.id, http.StatusServiceUnavailable, time.Now()); got != tc.want {
 				t.Errorf("allowed = %v, want %v. %s", got, tc.want, tc.why)
 			}
 		})
 	}
 
-	if failureModeAllows(config, resolvedCaller, http.StatusForbidden) {
+	if failureModeAllows(config, resolvedCaller, http.StatusForbidden, time.Now()) {
 		t.Error("a real verdict was waived")
 	}
 }
@@ -108,7 +166,7 @@ func TestFailureModeAllowAuthenticated(t *testing.T) {
 // The blanket form is a superset and must not be narrowed by the other flag.
 func TestBlanketFailureModeCoversUnresolvedCallers(t *testing.T) {
 	config := PluginConfig{FailureModeAllow: true, FailureModeAllowAuthenticated: true}
-	if !failureModeAllows(config, identity{State: identityUnresolved}, http.StatusServiceUnavailable) {
+	if !failureModeAllows(config, identity{State: identityUnresolved}, http.StatusServiceUnavailable, time.Now()) {
 		t.Error("failure_mode_allow must still allow everything when both are set")
 	}
 }
