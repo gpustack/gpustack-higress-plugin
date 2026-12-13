@@ -1,0 +1,43 @@
+# Deployment example for gpustack-lb-prefix-cache.
+#
+# Priority within the capability band carries no meaning -- opinions combine by
+# weighted sum -- but the conventional positions are kept:
+#
+#   336  session-affinity
+#   333  prefix-affinity (enterprise edition)
+#   331  this plugin
+#   330  least-load
+#
+# Prerequisite: the route already carries the two gpustack-lb CRs (context
+# 340, finisher 325) and the context role has candidates configured.
+#
+# The control plane (gpustack/routes/plugins/kv_cache) creates this CR itself
+# and renders one matchRule per route with a prefix-cache policy. This file is
+# the manual equivalent.
+apiVersion: extensions.higress.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: gpustack-lb-prefix-cache
+  namespace: higress-system
+spec:
+  phase: AUTHN
+  priority: 331
+  url: oci://<registry>/<org>/gpustack-lb-prefix-cache:0.1.0
+  failStrategy: FAIL_OPEN
+  defaultConfigDisable: false
+
+  # Inert everywhere a matchRule does not enable it: the CR must exist on every
+  # route so the filter chain membership is stable, but it votes nowhere by
+  # default.
+  defaultConfig:
+    enabled: false
+
+  matchRules:
+    - ingress:
+        - ai-route-route-2.internal
+      config:
+        enabled: true
+        blockSize: 64         # bytes per block
+        weight: 1             # vote multiplier in the finisher's weighted sum
+        # maxBlocksToMatch: 128
+        # enableOnPathSuffix: ["/chat/completions", "/completions", "/responses", "/messages"]

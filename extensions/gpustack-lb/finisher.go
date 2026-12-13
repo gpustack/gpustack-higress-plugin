@@ -227,6 +227,27 @@ func finalizeSelection(ctx wrapper.HttpContext, config Config, ordered []Candida
 	// token means nothing was written, and the release is skipped.
 	ctx.SetContext(ctxKeyChosen, chosen{cluster: c.Cluster, key: c.Key(), modelName: c.ModelName, kind: c.Kind, probation: c.Probation})
 	ctx.SetContext(ctxKeyInflightToken, token)
+
+	// Publish the choice for capability plugins whose opinion depends on the
+	// outcome rather than the request: prefix-cache records the chosen
+	// instance's blocks on the stream-done path, and it runs before this role
+	// in the chain, so this property is the only way the two can meet.
+	//
+	// **JSON-encoded, not the raw key.** Candidate keys join cluster and
+	// targetId with NUL, and a raw property value carrying NUL does not come
+	// back through the host: the writer succeeds and the reader gets "not
+	// found". JSON escapes it as \u0000 and the reader decodes it back.
+	//
+	// A write failure is not fatal: the selection is already made and the
+	// cluster header below is what routes the request. The cost is only that
+	// one request goes unrecorded.
+	chosenData, err := json.Marshal(c.Key())
+	if err != nil {
+		proxywasm.LogWarnf("%s: encode chosen candidate failed: %v", pluginName, err)
+	} else if err := proxywasm.SetProperty([]string{FilterStateChosen}, chosenData); err != nil {
+		proxywasm.LogWarnf("%s: publish chosen candidate failed: %v", pluginName, err)
+	}
+
 	proxywasm.LogDebugf("%s: selected %s (model=%s, reserve=%d)",
 		pluginName, c.Cluster, c.ModelName, pick)
 

@@ -32,6 +32,7 @@ type (
 const (
 	FilterStateCandidates = wire.FilterStateCandidates
 	FilterStateRanks      = wire.FilterStateRanks
+	FilterStateChosen     = wire.FilterStateChosen
 
 	// FilterStateRequestContext: request measurements (body length, the model
 	// name the body carries) written
