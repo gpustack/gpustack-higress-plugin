@@ -66,8 +66,9 @@ const (
 	headerDownstreamConn = "x-gpustack-downstream-conn"
 
 	// headerRequestPriority carries the caller's inference request priority,
-	// as GPustack defines it: a non-negative integer, larger meaning more
-	// urgent, absent meaning "no priority configured". ai-proxy translates it
+	// as GPustack defines it: an integer, larger meaning more urgent, 0 the
+	// baseline and a negative value below it, absent meaning "no priority
+	// configured". ai-proxy translates it
 	// into the backend's own form (gpustack/gpustack#6739); this plugin only
 	// answers "how urgent is this caller", never "how does vLLM want it".
 	//
