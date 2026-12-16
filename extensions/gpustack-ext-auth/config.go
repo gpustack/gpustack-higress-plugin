@@ -410,18 +410,22 @@ func optionalUnixSeconds(v gjson.Result) *int64 {
 }
 
 // requestPriorityMax bounds a published priority to what the consuming
-// backends accept as a 32-bit scheduling value; vLLM validates its header
-// against exactly this range and rejects the request otherwise.
+// backends accept as a 32-bit scheduling value, on either side of the
+// baseline: vLLM validates its header against exactly that range and
+// rejects the request otherwise, and ai-proxy negates the value for vLLM,
+// so the bound is on the absolute value. Which values an operator may
+// publish is the server's to say; this is only what can be carried.
 const requestPriorityMax = int64(1<<31 - 1)
 
 // parseRequestPriority is the one spelling of a priority this plugin
-// publishes or relays: the JSON literal must be a plain non-negative 32-bit
-// integer. gjson's Number includes fractions and Int() truncates them
-// (`1.9` -> 1, `-0.5` -> 0), so the raw literal is parsed instead of the
-// converted value. Returns false for anything else.
+// publishes or relays: the JSON literal must be a plain 32-bit integer, a
+// negative one placing the caller below the baseline. gjson's Number
+// includes fractions and Int() truncates them (`1.9` -> 1, `-0.5` -> 0), so
+// the raw literal is parsed instead of the converted value. Returns false
+// for anything else.
 func parseRequestPriority(raw string) (int64, bool) {
 	p, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if err != nil || p < 0 || p > requestPriorityMax {
+	if err != nil || p < -requestPriorityMax || p > requestPriorityMax {
 		return 0, false
 	}
 	return p, true

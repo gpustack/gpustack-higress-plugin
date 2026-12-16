@@ -42,6 +42,9 @@ func TestBackendPriority(t *testing.T) {
 		{0, 0, 0},
 		{20, -20, 20},
 		{5, -5, 5},
+		// Below the baseline: the same sign flip, so still the less urgent.
+		{-20, 20, -20},
+		{-2147483647, 2147483647, -2147483647},
 	}
 	for _, c := range cases {
 		if got := backendPriority(RequestPriorityTargetVllm, c.p); got != c.vllm {
@@ -263,6 +266,10 @@ func TestParseRequestPriority(t *testing.T) {
 		want int64
 	}{
 		{"", 0}, {"20", 20}, {" 7 ", 7}, {"0", 0},
+		// Negative is a caller below the baseline, not a malformed value.
+		{"-20", -20}, {"-2147483647", -2147483647},
+		// Out of range on either side reads as 0.
+		{"2147483648", 0}, {"-2147483648", 0},
 	}
 	for _, c := range cases {
 		if got := parseRequestPriority(c.raw); got != c.want {

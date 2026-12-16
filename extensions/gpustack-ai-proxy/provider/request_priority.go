@@ -2,8 +2,9 @@
 // for gpustack/gpustack#6739.
 //
 // gpustack-ext-auth resolves the caller and, when the caller's key carries a
-// priority, writes it as x-gpustack-request-priority: a non-negative integer,
-// larger meaning more urgent, absent meaning "none configured". This file
+// priority, writes it as x-gpustack-request-priority: an integer, larger
+// meaning more urgent, 0 the baseline, absent meaning "none configured".
+// This file
 // turns that into the scheduling input of the backend behind the active
 // provider, which is decided per provider by `requestPriorityTarget`:
 //
@@ -17,10 +18,13 @@
 //
 // Both backends see the same ordering for the same p; only the sign differs,
 // because each backend's own direction differs. The translation is a sign,
-// not a range mapping, so p = 0 lands on each backend's own baseline and
-// GPustack never has to tell the plugin a max. SGLang must therefore NOT be
-// started with --schedule-low-priority-values-first, which would flip its
-// direction under this plugin's feet.
+// not a range mapping, so p = 0 lands on each backend's own baseline, a
+// negative p below it, and GPustack never has to tell the plugin a max.
+//
+// A target names the direction the engine reads, not the engine: an SGLang
+// started with --schedule-low-priority-values-first reads the lower value
+// first, and GPustack gives it the vllm target for that reason. The header
+// that target adds is one SGLang does not read.
 //
 // Nothing here interprets the value: no clamping, no tiers, no defaults
 // beyond 0. The source is trusted because ext-auth removes any client copy
@@ -152,24 +156,31 @@ func normalizeRequestPriorityTarget(raw string) (RequestPriorityTarget, string) 
 }
 
 // requestPriorityMax bounds the value to what the backends accept as a 32-bit
-// scheduling value (vLLM validates its header against exactly this range and
-// rejects the request otherwise). ext-auth bounds the table the same way;
-// this is the consumer-side copy of that rule, because the server-authorised
-// path relays the header without it.
+// scheduling value, on either side of the baseline: the accepted range is
+// [-(2^31-1), 2^31-1]. vLLM validates its header against exactly that range
+// and rejects the request otherwise, and the vLLM form negates p, so the
+// int32 minimum is excluded: its negation, 2^31, does not fit. ext-auth
+// bounds the table the same way; this is the consumer-side copy of that
+// rule, because the server-authorised path relays the header without it.
 const requestPriorityMax = int64(1<<31 - 1)
 
-// parseRequestPriority reads the source header. Absent is 0. A value that is
-// not a non-negative 32-bit integer is 0 plus one warning -- one per VM, not
-// per distinct bad value: the key is client-influenced here, and a per-value
-// key would let a client grow the warnOnce map without bound.
+// requestPriorityRange spells out the accepted range for the invalid-value
+// warning, so that a rejected caller sees what would have been accepted
+// rather than being told a valid int32 was "not a 32-bit integer".
+const requestPriorityRange = "-2147483647 to 2147483647"
+
+// parseRequestPriority reads the source header. Absent is 0. A value outside
+// [-requestPriorityMax, requestPriorityMax] is 0 plus one warning -- one per
+// VM, not per distinct bad value: the key is client-influenced here, and a
+// per-value key would let a client grow the warnOnce map without bound.
 func parseRequestPriority(raw string) int64 {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return 0
 	}
 	p, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || p < 0 || p > requestPriorityMax {
-		warnfOnce("request_priority_invalid", "[gpustack-ai-proxy] request priority %q is not a non-negative 32-bit integer; using 0 (warned once, later bad values are silent)", raw)
+	if err != nil || p < -requestPriorityMax || p > requestPriorityMax {
+		warnfOnce("request_priority_invalid", "[gpustack-ai-proxy] request priority %q is not a 32-bit integer in [%s]; using 0 (warned once, later bad values are silent)", raw, requestPriorityRange)
 		return 0
 	}
 	return p

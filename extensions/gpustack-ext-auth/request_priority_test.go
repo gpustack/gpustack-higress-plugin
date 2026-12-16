@@ -10,8 +10,9 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// priorityConfigJSON has one key and one ref carrying a priority, one of each
-// without, and one key whose priority is out of range.
+// priorityConfigJSON has one key and one ref carrying a priority, one of
+// each without, one key below the baseline, and one whose priority is out
+// of range on either side.
 const priorityConfigJSON = `{
   "local_auth": {
     "enabled": true,
@@ -21,7 +22,8 @@ const priorityConfigJSON = `{
       "null":    {"digest": "sha256$ee$ff", "user_id": 10, "priority": null},
       "junk":    {"digest": "sha256$11$22", "user_id": 11, "priority": "20"},
       "huge":    {"digest": "sha256$33$44", "user_id": 12, "priority": 2147483648},
-      "negative": {"digest": "sha256$55$66", "user_id": 13, "priority": -1},
+      "tooLow":  {"digest": "sha256$55$66", "user_id": 13, "priority": -2147483649},
+      "below":   {"digest": "sha256$aa$bc", "user_id": 17, "priority": -1},
       "frac":     {"digest": "sha256$66$77", "user_id": 15, "priority": 1.9},
       "negfrac":  {"digest": "sha256$77$99", "user_id": 16, "priority": -0.5},
       "expired": {"digest": "sha256$77$88", "user_id": 14, "priority": 5, "exp": 1000}
@@ -46,9 +48,10 @@ func priorityConfig(t *testing.T) PluginConfig {
 
 func int64p(v int64) *int64 { return &v }
 
-// The published value is copied verbatim when it is a non-negative int32;
-// everything else -- absent, null, a string, out of range -- is "not
-// configured", never an error and never a clipped value.
+// The published value is copied verbatim when it is an int32, negative
+// included; everything else -- absent, null, a string, out of range on
+// either side -- is "not configured", never an error and never a clipped
+// value.
 func TestParsePriority(t *testing.T) {
 	config := priorityConfig(t)
 
@@ -61,7 +64,8 @@ func TestParsePriority(t *testing.T) {
 		{"null", nil},
 		{"junk", nil},
 		{"huge", nil},
-		{"negative", nil},
+		{"tooLow", nil},
+		{"below", int64p(-1)},
 		// gjson's Number includes fractions and Int() truncates them; the
 		// literal itself must be an integer.
 		{"frac", nil},
@@ -90,13 +94,18 @@ func TestParsePriority(t *testing.T) {
 		t.Errorf("refs[88].priority = %d, want unset", *v)
 	}
 
-	// The full range is inclusive at the top.
-	var edge PluginConfig
-	if err := parseGlobalConfig(gjson.Parse(`{"local_auth":{"keys":{"edge":{"digest":"x","priority":2147483647}}}}`), &edge); err != nil {
-		t.Fatalf("parseGlobalConfig: %v", err)
-	}
-	if v := edge.LocalAuth.Keys["edge"].Priority; v == nil || *v != requestPriorityMax {
-		t.Errorf("priority 2^31-1 = %v, want accepted", v)
+	// The full range is inclusive at both ends.
+	for raw, want := range map[string]int64{
+		"2147483647":  requestPriorityMax,
+		"-2147483647": -requestPriorityMax,
+	} {
+		var edge PluginConfig
+		if err := parseGlobalConfig(gjson.Parse(`{"local_auth":{"keys":{"edge":{"digest":"x","priority":`+raw+`}}}}`), &edge); err != nil {
+			t.Fatalf("parseGlobalConfig(%s): %v", raw, err)
+		}
+		if v := edge.LocalAuth.Keys["edge"].Priority; v == nil || *v != want {
+			t.Errorf("priority %s = %v, want %d", raw, v, want)
+		}
 	}
 }
 
@@ -113,6 +122,7 @@ func TestLocalAuthPriority(t *testing.T) {
 		ok   bool
 	}{
 		{"key with priority", identity{State: identityResolved, AccessKey: "with"}, 20, true},
+		{"key below the baseline", identity{State: identityResolved, AccessKey: "below"}, -1, true},
 		{"ref with priority", identity{State: identityResolved, Ref: "58"}, 5, true},
 		{"key without priority", identity{State: identityResolved, AccessKey: "without"}, 0, false},
 		{"ref without priority", identity{State: identityResolved, Ref: "77"}, 0, false},
@@ -154,6 +164,7 @@ func TestRequestPriority(t *testing.T) {
 		ok   bool
 	}{
 		{"key", identity{State: identityResolved, Source: sourceKeys, AccessKey: "with"}, "20", true},
+		{"key below the baseline", identity{State: identityResolved, Source: sourceKeys, AccessKey: "below"}, "-1", true},
 		{"ref", identity{State: identityResolved, Source: sourceMarker, Ref: "58"}, "5", true},
 		{"unconfigured", identity{State: identityResolved, AccessKey: "without"}, "", false},
 		{"anonymous", identity{State: identityResolved, Anonymous: true}, "", false},
@@ -211,8 +222,8 @@ func TestRelayResponseHeaderCarriesTheServerPriority(t *testing.T) {
 		value string
 		want  bool
 	}{
-		{"20", true}, {"2147483647", true},
-		{"abc", false}, {"1.5", false}, {"-0.5", false}, {"-1", false}, {"2147483648", false},
+		{"20", true}, {"2147483647", true}, {"-1", true}, {"-2147483647", true},
+		{"abc", false}, {"1.5", false}, {"-0.5", false}, {"2147483648", false}, {"-2147483648", false},
 	} {
 		if got := relayUpstreamHeader(config, "X-GpuStack-Request-Priority", c.value); got != c.want {
 			t.Errorf("relay priority %q = %v, want %v", c.value, got, c.want)
