@@ -156,17 +156,23 @@ func normalizeRequestPriorityTarget(raw string) (RequestPriorityTarget, string) 
 }
 
 // requestPriorityMax bounds the value to what the backends accept as a 32-bit
-// scheduling value, on either side of the baseline (vLLM validates its
-// header against exactly that range and rejects the request otherwise; the
-// bound is on the absolute value since the vLLM form negates it). ext-auth
+// scheduling value, on either side of the baseline: the accepted range is
+// [-(2^31-1), 2^31-1]. vLLM validates its header against exactly that range
+// and rejects the request otherwise, and the vLLM form negates p, so the
+// int32 minimum is excluded: its negation, 2^31, does not fit. ext-auth
 // bounds the table the same way; this is the consumer-side copy of that
 // rule, because the server-authorised path relays the header without it.
 const requestPriorityMax = int64(1<<31 - 1)
 
-// parseRequestPriority reads the source header. Absent is 0. A value that is
-// not a 32-bit integer is 0 plus one warning -- one per VM, not per distinct
-// bad value: the key is client-influenced here, and a per-value key would
-// let a client grow the warnOnce map without bound.
+// requestPriorityRange spells out the accepted range for the invalid-value
+// warning, so that a rejected caller sees what would have been accepted
+// rather than being told a valid int32 was "not a 32-bit integer".
+const requestPriorityRange = "-2147483647 to 2147483647"
+
+// parseRequestPriority reads the source header. Absent is 0. A value outside
+// [-requestPriorityMax, requestPriorityMax] is 0 plus one warning -- one per
+// VM, not per distinct bad value: the key is client-influenced here, and a
+// per-value key would let a client grow the warnOnce map without bound.
 func parseRequestPriority(raw string) int64 {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -174,7 +180,7 @@ func parseRequestPriority(raw string) int64 {
 	}
 	p, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil || p < -requestPriorityMax || p > requestPriorityMax {
-		warnfOnce("request_priority_invalid", "[gpustack-ai-proxy] request priority %q is not a 32-bit integer; using 0 (warned once, later bad values are silent)", raw)
+		warnfOnce("request_priority_invalid", "[gpustack-ai-proxy] request priority %q is not a 32-bit integer in [%s]; using 0 (warned once, later bad values are silent)", raw, requestPriorityRange)
 		return 0
 	}
 	return p
