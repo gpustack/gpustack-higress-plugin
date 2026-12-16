@@ -2501,9 +2501,10 @@ func getUsageExtra(ctx wrapper.HttpContext, data []byte) map[string]any {
 	var usageExtraInfo map[string]any
 	extra := ctx.GetContext(UsageExtraKey)
 	if extra != nil {
-		// vLLM can emit cumulative usage on more than one chat chunk.
+		// vLLM can emit cumulative usage on chat and text completion chunks.
 		// Keep the cached timing extras, but report the latest token counts.
-		if gjson.GetBytes(data, "object").String() == "chat.completion.chunk" &&
+		object := gjson.GetBytes(data, "object").String()
+		if (object == "chat.completion.chunk" || object == "text_completion") &&
 			gjson.GetBytes(data, "usage.completion_tokens").Type == gjson.Number {
 			usage := tokenusage.GetTokenUsage(ctx, data)
 			if usage.TotalToken > 0 {
