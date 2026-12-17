@@ -2501,8 +2501,16 @@ func getUsageExtra(ctx wrapper.HttpContext, data []byte) map[string]any {
 	var usageExtraInfo map[string]any
 	extra := ctx.GetContext(UsageExtraKey)
 	if extra != nil {
-		// vLLM can emit cumulative usage on chat and text completion chunks.
-		// Keep the cached timing extras, but report the latest token counts.
+		// vLLM's continuous_usage_stats puts a usage object on every chat and
+		// text completion chunk, counting up from completion_tokens: 0. The
+		// timing extras were computed on the first such frame; keep them, but
+		// let every later frame refresh the reported counts (last one wins,
+		// the counts are cumulative). Responses API / Anthropic / Gemini
+		// report output_tokens or usageMetadata and never pass the
+		// completion_tokens check. The object whitelist names only the
+		// upstream shapes observed doing this; it is not a safety boundary:
+		// a server labelling its chunks differently stays on first-frame
+		// behavior until seen in the wild.
 		object := gjson.GetBytes(data, "object").String()
 		if (object == "chat.completion.chunk" || object == "text_completion") &&
 			gjson.GetBytes(data, "usage.completion_tokens").Type == gjson.Number {
@@ -2534,7 +2542,10 @@ func getUsageExtra(ctx wrapper.HttpContext, data []byte) map[string]any {
 		timePerOutputToken = float64(outputTokenDuration) / float64(usage.OutputToken-1)
 	}
 	var tokensPerSecond float64 = 0
-	if outputTokenDuration > 0 {
+	// Same > 1 guard as TPOT above: a cumulative stream's first usage frame
+	// carries 0 completion tokens, and with a 1 ms duration the unguarded
+	// expression handed the client tokens_per_second: -1000.
+	if usage.OutputToken > 1 && outputTokenDuration > 0 {
 		tokensPerSecond = float64(usage.OutputToken-1) / (float64(outputTokenDuration) / 1000)
 	}
 
