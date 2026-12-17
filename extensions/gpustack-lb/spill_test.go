@@ -157,6 +157,51 @@ func TestWeightedSpillZeroWeightIsTail(t *testing.T) {
 	}
 }
 
+// A zero-weight candidate is behind EVERY positive-weight one, including a
+// snapshot-full positive-weight target whose snapshot is stale: B has in fact
+// freed a slot, so B must be tried before the canary sees any traffic.
+func TestWeightedSpillZeroWeightBehindStaleFull(t *testing.T) {
+	set := CandidateSet{Candidates: []Candidate{
+		{Cluster: "a", Weight: weight(1), Inflight: 1, MaxRunningRequests: 1},
+		{Cluster: "z", Weight: weight(0)},
+		{Cluster: "b", Weight: weight(1), Inflight: 9, MaxRunningRequests: 1},
+	}}
+	got := reserveOrder(set, &set.Candidates[0], nil, "req")
+	if want := []string{"a", "b", "z"}; !equal(candidateNames(got), want) {
+		t.Errorf("order = %v, want %v", candidateNames(got), want)
+	}
+}
+
+// Regression for the hash the draws use: with FNV-1a over `reqID + "#" + step`
+// the per-step values were correlated, and four equal-weight targets with A
+// and C actually full sent ~58% to B rather than 50%. Stale snapshots (every
+// target looks under cap) so the reserve, not the order, finds them full.
+func TestWeightedSpillDrawsAreUncorrelatedAcrossSteps(t *testing.T) {
+	set := CandidateSet{Candidates: []Candidate{
+		{Cluster: "a", Weight: weight(1), MaxRunningRequests: 1},
+		{Cluster: "b", Weight: weight(1), MaxRunningRequests: 1},
+		{Cluster: "c", Weight: weight(1), MaxRunningRequests: 1},
+		{Cluster: "d", Weight: weight(1), MaxRunningRequests: 1},
+	}}
+	full := map[string]bool{"a": true, "c": true}
+	counts := map[string]int{}
+	const n = 100000
+	for i := 0; i < n; i++ {
+		reqID := "req-" + strconv.Itoa(i)
+		order := reserveOrder(set, selectWeighted(set, reqID), nil, reqID)
+		for _, c := range order {
+			if !full[c.Cluster] {
+				counts[c.Cluster]++
+				break
+			}
+		}
+	}
+	share := float64(counts["b"]) / float64(n)
+	if share < 0.485 || share > 0.515 {
+		t.Errorf("b share with a and c full = %.3f, want ~0.500 (counts %v)", share, counts)
+	}
+}
+
 // Deterministic for a retried request, deduplicated by Key, and it does not
 // mutate the published candidate set.
 func TestWeightedSpillDeterministicAndNonMutating(t *testing.T) {

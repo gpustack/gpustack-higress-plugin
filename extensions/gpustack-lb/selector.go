@@ -5,7 +5,6 @@ import (
 	"hash/fnv"
 	"math"
 	"math/rand"
-	"strconv"
 
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 )
@@ -88,9 +87,12 @@ func selectCandidate(set CandidateSet) (*Candidate, []float64, string) {
 //
 // Deduplicated by Candidate.Key() like the scored order: the same target means
 // the same budget. Zero-weight candidates are never drawn (their share is
-// zero); they follow in published order as the tail, which also means a
-// canary at 0% is reachable when everything else is full -- consistent with
-// `weight: 0` being "usable, zero share".
+// zero) and form a **global** tail after every bucket: a positive-weight
+// candidate whose snapshot looks full but has in fact freed a slot must be
+// tried before a zero-weight one gets traffic. The tail also means a canary
+// at 0% is reachable when everything else is full -- consistent with
+// `weight: 0` being "usable, zero share". A set in which every weight is
+// zero is uniform at every draw, like selectWeighted.
 //
 // Pure in the inputs apart from reqID, so it is unit-testable.
 func weightedSpillOrder(cands []Candidate, reqID string, first *Candidate) []Candidate {
@@ -101,12 +103,17 @@ func weightedSpillOrder(cands []Candidate, reqID string, first *Candidate) []Can
 	// Bucket order: same tier and under cap, other tier under cap, same
 	// tier at cap, other tier at cap.
 	var buckets [4][]Candidate
+	var tail []Candidate // zero-weight candidates, after every bucket
 	for i := range cands {
 		c := cands[i]
 		if _, dup := seen[c.Key()]; dup {
 			continue
 		}
 		seen[c.Key()] = struct{}{}
+		if weightOf(&c) <= 0 {
+			tail = append(tail, c)
+			continue
+		}
 		b := 0
 		if c.Fallback != first.Fallback {
 			b |= 1
@@ -116,30 +123,23 @@ func weightedSpillOrder(cands []Candidate, reqID string, first *Candidate) []Can
 		}
 		buckets[b] = append(buckets[b], c)
 	}
-	for b := range buckets {
-		pool := buckets[b]
-		// A bucket where every weight is zero is uniform, like selectWeighted;
-		// otherwise the zero-weight ones are a tail no draw can reach.
-		uniform := true
-		for i := range pool {
-			if weightOf(&pool[i]) > 0 {
-				uniform = false
-				break
-			}
-		}
+	drawAll := func(pool []Candidate, bucket int) {
 		for step := 0; len(pool) > 0; step++ {
-			idx, ok := weightedDraw(pool, reqID, b, step, uniform)
-			if !ok {
-				// Only zero-weight candidates are left: they cannot be
-				// drawn, so they follow in published order.
-				out = append(out, pool...)
-				break
-			}
+			idx := weightedDraw(pool, reqID, bucket, step)
 			out = append(out, pool[idx])
 			pool = append(pool[:idx], pool[idx+1:]...)
 		}
 	}
-	return out
+	for b := range buckets {
+		drawAll(buckets[b], b)
+	}
+	// Nothing carries a positive weight: the winner came from the uniform
+	// branch of selectWeighted, so the rest is uniform too.
+	if len(buckets[0])+len(buckets[1])+len(buckets[2])+len(buckets[3]) == 0 {
+		drawAll(tail, 4)
+		return out
+	}
+	return append(out, tail...)
 }
 
 // snapshotAtCap reports whether the context role's **snapshot** of the
@@ -152,29 +152,19 @@ func snapshotAtCap(c Candidate) bool {
 
 // weightedDraw picks one candidate out of pool by a hash of the request id,
 // the bucket and the draw index -- deterministic for a retried request, like
-// selectWeighted's winner. uniform says the whole bucket carries no positive
-// weight (drawn evenly, as selectWeighted does for an all-zero set). ok is
-// false when positive weights existed but have all been drawn: what is left
-// is the zero-weight tail, which no draw can reach.
-func weightedDraw(pool []Candidate, reqID string, bucket, step int, uniform bool) (int, bool) {
+// selectWeighted's winner. Candidates without a positive weight are never
+// drawn (the caller keeps them out of the pool).
+func weightedDraw(pool []Candidate, reqID string, bucket, step int) int {
 	var total int64
-	positives := 0
 	for i := range pool {
-		w := weightOf(&pool[i])
-		if w <= 0 {
-			continue
+		if w := weightOf(&pool[i]); w > 0 {
+			total += w // parseLB rejects a set whose weights overflow int64
 		}
-		positives++
-		total += w // parseLB rejects a set whose weights overflow int64
 	}
-	seed := reqID + "#" + strconv.Itoa(bucket) + "." + strconv.Itoa(step)
-	if positives == 0 {
-		if !uniform {
-			return 0, false
-		}
-		return int(hash64(seed) % uint64(len(pool))), true
+	if total <= 0 {
+		return int(drawHash(reqID, bucket, step) % uint64(len(pool))) // uniform
 	}
-	point := int64(hash64(seed) % uint64(total))
+	point := int64(drawHash(reqID, bucket, step) % uint64(total))
 	var acc int64
 	for i := range pool {
 		w := weightOf(&pool[i])
@@ -183,10 +173,26 @@ func weightedDraw(pool []Candidate, reqID string, bucket, step int, uniform bool
 		}
 		acc += w
 		if point < acc {
-			return i, true
+			return i
 		}
 	}
-	return len(pool) - 1, true
+	return len(pool) - 1
+}
+
+// drawHash is the per-draw random source: the request id hashed once, then
+// mixed with the bucket and the draw index through a 64-bit finalizer
+// (splitmix64). No string building on the hot path, and -- the reason it is
+// not `hash64(reqID + "#" + step)` -- the step is **mixed**, not appended:
+// FNV-1a of a shared prefix with a one-digit suffix leaves the values for
+// step 0..N correlated, which measurably skews the redistribution when the
+// walk has to skip several full targets.
+func drawHash(reqID string, bucket, step int) uint64 {
+	h := hash64(reqID) ^ uint64(bucket)<<32 ^ uint64(step)*0x9E3779B97F4A7C15
+	h ^= h >> 30
+	h *= 0xBF58476D1CE4E5B9
+	h ^= h >> 27
+	h *= 0x94D049BB133111EB
+	return h ^ h>>31
 }
 
 // isWeighted: if **any** candidate carries a weight, the whole set is treated
