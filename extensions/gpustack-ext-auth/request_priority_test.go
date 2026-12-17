@@ -151,8 +151,8 @@ func TestLocalAuthPriority(t *testing.T) {
 	}
 }
 
-// The header value is the decimal priority, and only a resolved, named caller
-// with a configured key gets one.
+// The header value is the decimal priority: the caller's own when it has one,
+// otherwise the configured default -- except where the server already said.
 func TestRequestPriority(t *testing.T) {
 	config := priorityConfig(t)
 	now := markerNow()
@@ -171,17 +171,188 @@ func TestRequestPriority(t *testing.T) {
 		{"unresolved", identity{State: identityUnresolved}, "", false},
 	}
 	for _, c := range cases {
-		got, ok := requestPriority(config, c.id, now)
+		got, ok := requestPriority(config, c.id, now, false)
 		if ok != c.ok || got != c.want {
 			t.Errorf("%s: requestPriority = (%q, %v), want (%q, %v)", c.name, got, ok, c.want, c.ok)
+		}
+		// With no default configured a relayed header changes nothing.
+		if got, ok := requestPriority(config, c.id, now, true); ok != c.ok || got != c.want {
+			t.Errorf("%s (relayed): requestPriority = (%q, %v), want (%q, %v)", c.name, got, ok, c.want, c.ok)
 		}
 	}
 
 	// With local authentication off there is no table to answer from.
 	off := priorityConfig(t)
 	off.LocalAuth.Enabled = false
-	if _, ok := requestPriority(off, identity{State: identityResolved, AccessKey: "with"}, now); ok {
+	if _, ok := requestPriority(off, identity{State: identityResolved, AccessKey: "with"}, now, false); ok {
 		t.Error("a priority was published with local_auth disabled")
+	}
+}
+
+// defaultPriorityConfigJSON is priorityConfigJSON plus the default class.
+const defaultPriorityConfigJSON = `{
+  "local_auth": {
+    "enabled": true,
+    "request_priority_default": -20,
+    "keys": {
+      "with":    {"digest": "sha256$aa$bb", "user_id": 7, "priority": 20},
+      "without": {"digest": "sha256$cc$dd", "user_id": 9},
+      "null":    {"digest": "sha256$ee$ff", "user_id": 10, "priority": null},
+      "junk":    {"digest": "sha256$11$22", "user_id": 11, "priority": "20"},
+      "expired": {"digest": "sha256$77$88", "user_id": 14, "priority": 5, "exp": 1000}
+    },
+    "refs": {
+      "58": {"priority": 5},
+      "77": {}
+    }
+  },
+  "route_match_regexes": ["^ns/ai-route-route-"]
+}`
+
+func defaultPriorityConfig(t *testing.T) PluginConfig {
+	t.Helper()
+	var config PluginConfig
+	if err := parseGlobalConfig(gjson.Parse(defaultPriorityConfigJSON), &config); err != nil {
+		t.Fatalf("parseGlobalConfig: %v", err)
+	}
+	if v := config.LocalAuth.RequestPriorityDefault; v == nil || *v != -20 {
+		t.Fatalf("request_priority_default = %v, want -20", v)
+	}
+	return config
+}
+
+// A configured default is what every caller without a priority of its own
+// runs at: an entry with none, a server response without the header, an
+// anonymous caller on a public route. A caller's own value is untouched, and
+// the server's relayed header outranks the default even when they differ.
+func TestRequestPriorityFallsBackToDefault(t *testing.T) {
+	config := defaultPriorityConfig(t)
+	now := markerNow()
+
+	cases := []struct {
+		name    string
+		id      identity
+		relayed bool
+		want    string
+		ok      bool
+	}{
+		{"key with priority keeps it", identity{State: identityResolved, AccessKey: "with"}, false, "20", true},
+		{"key with priority over a relayed header", identity{State: identityResolved, AccessKey: "with"}, true, "20", true},
+		{"key without priority", identity{State: identityResolved, AccessKey: "without"}, false, "-20", true},
+		{"key with null priority", identity{State: identityResolved, AccessKey: "null"}, false, "-20", true},
+		{"key with junk priority", identity{State: identityResolved, AccessKey: "junk"}, false, "-20", true},
+		{"ref without priority", identity{State: identityResolved, Ref: "77"}, false, "-20", true},
+		{"expired key", identity{State: identityResolved, AccessKey: "expired"}, false, "-20", true},
+		{"unknown key", identity{State: identityResolved, AccessKey: "nope"}, false, "-20", true},
+		{"anonymous", identity{State: identityResolved, Source: sourceAnonymous, Anonymous: true}, false, "-20", true},
+		{"server named nobody and said nothing", identity{State: identityUnresolved}, false, "-20", true},
+		{"server said it", identity{State: identityUnresolved}, true, "", false},
+		{"server said it for a key without priority", identity{State: identityResolved, AccessKey: "without"}, true, "", false},
+	}
+	for _, c := range cases {
+		got, ok := requestPriority(config, c.id, now, c.relayed)
+		if ok != c.ok || got != c.want {
+			t.Errorf("%s: requestPriority = (%q, %v), want (%q, %v)", c.name, got, ok, c.want, c.ok)
+		}
+	}
+
+	// The fallback is switched off with everything else: the kill switch
+	// restores the old behaviour whole, not mostly.
+	off := defaultPriorityConfig(t)
+	off.LocalAuth.Enabled = false
+	for _, id := range []identity{
+		{State: identityResolved, Anonymous: true},
+		{State: identityUnresolved},
+		{State: identityResolved, AccessKey: "without"},
+	} {
+		if _, ok := requestPriority(off, id, now, false); ok {
+			t.Errorf("the default was published with local_auth disabled for %v", id)
+		}
+	}
+}
+
+// A rule inherits the global default, can turn it off with null, and can
+// set its own -- without reaching into the global value.
+func TestRequestPriorityDefaultOverride(t *testing.T) {
+	var global PluginConfig
+	if err := parseGlobalConfig(gjson.Parse(`{"local_auth":{"enabled":true,"request_priority_default":-20}}`), &global); err != nil {
+		t.Fatalf("parseGlobalConfig: %v", err)
+	}
+	anon := identity{State: identityResolved, Anonymous: true}
+
+	var inherit PluginConfig
+	if err := parseOverrideRuleConfig(gjson.Parse(`{"access_policy":"public"}`), global, &inherit); err != nil {
+		t.Fatalf("parseOverrideRuleConfig: %v", err)
+	}
+	if got, ok := requestPriority(inherit, anon, markerNow(), false); !ok || got != "-20" {
+		t.Errorf("a rule that redeclares nothing got (%q, %v), want the inherited default", got, ok)
+	}
+
+	var off PluginConfig
+	if err := parseOverrideRuleConfig(gjson.Parse(`{"local_auth":{"request_priority_default":null}}`), global, &off); err != nil {
+		t.Fatalf("parseOverrideRuleConfig: %v", err)
+	}
+	if got, ok := requestPriority(off, anon, markerNow(), false); ok {
+		t.Errorf("an explicit null did not switch the default off: got %q", got)
+	}
+
+	var own PluginConfig
+	if err := parseOverrideRuleConfig(gjson.Parse(`{"local_auth":{"request_priority_default":5}}`), global, &own); err != nil {
+		t.Fatalf("parseOverrideRuleConfig: %v", err)
+	}
+	if got, ok := requestPriority(own, anon, markerNow(), false); !ok || got != "5" {
+		t.Errorf("a rule's own default got (%q, %v), want 5", got, ok)
+	}
+	if v := global.LocalAuth.RequestPriorityDefault; v == nil || *v != -20 {
+		t.Errorf("the global default was mutated through a rule: %v", v)
+	}
+}
+
+// request_priority_default is held to the same contract as a table entry's
+// priority -- a plain 32-bit integer, negative and zero included -- and an
+// unreadable one is "not set" plus a flag, never an error.
+func TestParseRequestPriorityDefault(t *testing.T) {
+	cases := []struct {
+		raw     string
+		want    *int64
+		invalid bool
+	}{
+		{`"request_priority_default": 20`, int64p(20), false},
+		{`"request_priority_default": -20`, int64p(-20), false},
+		{`"request_priority_default": 0`, int64p(0), false},
+		{`"request_priority_default": 2147483647`, int64p(requestPriorityMax), false},
+		{`"request_priority_default": -2147483647`, int64p(-requestPriorityMax), false},
+		{``, nil, false},
+		{`"request_priority_default": null`, nil, false},
+		{`"request_priority_default": "20"`, nil, true},
+		{`"request_priority_default": 1.5`, nil, true},
+		{`"request_priority_default": -0.5`, nil, true},
+		{`"request_priority_default": 20.0`, nil, true},
+		{`"request_priority_default": 2147483648`, nil, true},
+		{`"request_priority_default": -2147483648`, nil, true},
+		{`"request_priority_default": true`, nil, true},
+		{`"request_priority_default": [20]`, nil, true},
+	}
+	for _, c := range cases {
+		t.Run(c.raw, func(t *testing.T) {
+			var config PluginConfig
+			if err := parseGlobalConfig(gjson.Parse(`{"local_auth":{`+c.raw+`}}`), &config); err != nil {
+				t.Fatalf("parseGlobalConfig: %v", err)
+			}
+			got := config.LocalAuth.RequestPriorityDefault
+			switch {
+			case c.want == nil && got != nil:
+				t.Errorf("request_priority_default = %d, want unset", *got)
+			case c.want != nil && got == nil:
+				t.Errorf("request_priority_default unset, want %d", *c.want)
+			case c.want != nil && *got != *c.want:
+				t.Errorf("request_priority_default = %d, want %d", *got, *c.want)
+			}
+			if config.LocalAuth.RequestPriorityDefaultInvalid != c.invalid {
+				t.Errorf("RequestPriorityDefaultInvalid = %v, want %v",
+					config.LocalAuth.RequestPriorityDefaultInvalid, c.invalid)
+			}
+		})
 	}
 }
 
