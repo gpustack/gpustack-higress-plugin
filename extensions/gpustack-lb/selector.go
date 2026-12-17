@@ -5,6 +5,7 @@ import (
 	"hash/fnv"
 	"math"
 	"math/rand"
+	"strconv"
 
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 )
@@ -47,14 +48,145 @@ var rrCursor = rand.Uint64()
 // The request id is read here rather than by the caller because only the
 // weighted branch uses it: reading it costs a host call, and on the scored path
 // a miss also burns a random draw, both for a value that is then discarded.
-func selectCandidate(set CandidateSet) (*Candidate, []float64) {
+//
+// The request id is also returned, but only on the weighted branch (empty
+// elsewhere): weightedSpillOrder has to derive its spill order from the same
+// id the winner was drawn with, and the random fallback of a missing id must
+// not be drawn twice.
+func selectCandidate(set CandidateSet) (*Candidate, []float64, string) {
 	if len(set.Candidates) == 0 {
-		return nil, nil
+		return nil, nil, ""
 	}
 	if isWeighted(set.Candidates) {
-		return selectWeighted(set, requestID()), nil
+		reqID := requestID()
+		return selectWeighted(set, reqID), nil, reqID
 	}
-	return selectScored(set)
+	pick, totals := selectScored(set)
+	return pick, totals, ""
+}
+
+// weightedSpillOrder is the reserve walk for a weighted set:
+// the winner first, then every other candidate by **successive weighted draws
+// without replacement** (a Plackett-Luce order). A weighted permutation has
+// exactly the property gpustack/gpustack#7224 asks for: conditioned on the
+// first k draws being full, draw k+1 is distributed over the remaining
+// candidates in proportion to their weights -- 60/30/10 with A full becomes
+// 75/25 between B and C, and goes back to 60/30/10 the moment A has room
+// again, with nothing to remember.
+//
+// Two refinements over a plain weighted permutation, both about **order**
+// rather than distribution (the store's Reserve is still the only thing that
+// decides what is full -- the snapshot here is stale by definition):
+//
+//   - Candidates whose **snapshot** is at or over the cap go into the last
+//     buckets. An accurate snapshot gives the issue's expected split on the
+//     very first pass; a stale one only costs one extra reserve step, and the
+//     candidate is still walked -- a snapshot must never exclude anybody.
+//   - Candidates of the winner's own tier are walked before the other tier, so
+//     a full main target spills to its main peers first and reaches the
+//     fallback tier only once they are full too.
+//
+// Deduplicated by Candidate.Key() like the scored order: the same target means
+// the same budget. Zero-weight candidates are never drawn (their share is
+// zero); they follow in published order as the tail, which also means a
+// canary at 0% is reachable when everything else is full -- consistent with
+// `weight: 0` being "usable, zero share".
+//
+// Pure in the inputs apart from reqID, so it is unit-testable.
+func weightedSpillOrder(cands []Candidate, reqID string, first *Candidate) []Candidate {
+	out := make([]Candidate, 0, len(cands))
+	out = append(out, *first)
+	seen := map[string]struct{}{first.Key(): {}}
+
+	// Bucket order: same tier and under cap, other tier under cap, same
+	// tier at cap, other tier at cap.
+	var buckets [4][]Candidate
+	for i := range cands {
+		c := cands[i]
+		if _, dup := seen[c.Key()]; dup {
+			continue
+		}
+		seen[c.Key()] = struct{}{}
+		b := 0
+		if c.Fallback != first.Fallback {
+			b |= 1
+		}
+		if snapshotAtCap(c) {
+			b |= 2
+		}
+		buckets[b] = append(buckets[b], c)
+	}
+	for b := range buckets {
+		pool := buckets[b]
+		// A bucket where every weight is zero is uniform, like selectWeighted;
+		// otherwise the zero-weight ones are a tail no draw can reach.
+		uniform := true
+		for i := range pool {
+			if weightOf(&pool[i]) > 0 {
+				uniform = false
+				break
+			}
+		}
+		for step := 0; len(pool) > 0; step++ {
+			idx, ok := weightedDraw(pool, reqID, b, step, uniform)
+			if !ok {
+				// Only zero-weight candidates are left: they cannot be
+				// drawn, so they follow in published order.
+				out = append(out, pool...)
+				break
+			}
+			out = append(out, pool[idx])
+			pool = append(pool[:idx], pool[idx+1:]...)
+		}
+	}
+	return out
+}
+
+// snapshotAtCap reports whether the context role's **snapshot** of the
+// candidate shows it at or over its cap. A ranking hint only: the snapshot
+// is stale by the time the finisher runs, and the store's Reserve is what
+// actually enforces the cap.
+func snapshotAtCap(c Candidate) bool {
+	return c.MaxRunningRequests > 0 && c.Inflight >= c.MaxRunningRequests
+}
+
+// weightedDraw picks one candidate out of pool by a hash of the request id,
+// the bucket and the draw index -- deterministic for a retried request, like
+// selectWeighted's winner. uniform says the whole bucket carries no positive
+// weight (drawn evenly, as selectWeighted does for an all-zero set). ok is
+// false when positive weights existed but have all been drawn: what is left
+// is the zero-weight tail, which no draw can reach.
+func weightedDraw(pool []Candidate, reqID string, bucket, step int, uniform bool) (int, bool) {
+	var total int64
+	positives := 0
+	for i := range pool {
+		w := weightOf(&pool[i])
+		if w <= 0 {
+			continue
+		}
+		positives++
+		total += w // parseLB rejects a set whose weights overflow int64
+	}
+	seed := reqID + "#" + strconv.Itoa(bucket) + "." + strconv.Itoa(step)
+	if positives == 0 {
+		if !uniform {
+			return 0, false
+		}
+		return int(hash64(seed) % uint64(len(pool))), true
+	}
+	point := int64(hash64(seed) % uint64(total))
+	var acc int64
+	for i := range pool {
+		w := weightOf(&pool[i])
+		if w <= 0 {
+			continue
+		}
+		acc += w
+		if point < acc {
+			return i, true
+		}
+	}
+	return len(pool) - 1, true
 }
 
 // isWeighted: if **any** candidate carries a weight, the whole set is treated

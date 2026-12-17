@@ -228,18 +228,6 @@ func TestNarrowByGroupName(t *testing.T) {
 	}
 }
 
-// The legacy selector keeps working for one minor version.
-func TestNarrowByGroupLegacyTargets(t *testing.T) {
-	cands := []candidateSpec{
-		{Candidate: Candidate{Cluster: "a", TargetID: "1"}, groups: []string{"vip"}},
-		{Candidate: Candidate{Cluster: "b", TargetID: "2"}},
-	}
-	got := narrowByGroup(cands, &routeGroup{name: "legacy", targets: []string{"2"}})
-	if len(got) != 1 || got[0].TargetID != "2" {
-		t.Errorf("targets=[2] = %v, want [2]", targetIDs(got))
-	}
-}
-
 // Fallback candidates survive a group that would otherwise exclude them.
 func TestNarrowByGroupKeepsFallback(t *testing.T) {
 	cands := []candidateSpec{
@@ -259,35 +247,25 @@ func TestNarrowByGroupKeepsFallback(t *testing.T) {
 	}
 }
 
-// A legacy `targets` group ignores membership, so a candidate naming it is
-// just as unreachable as one naming an absent group -- and gets its own
-// message so the fix is obvious. A mixed config stays legal as long as
-// nothing references the targets group by name.
-func TestCandidateGroupsRejectLegacyTargetsGroup(t *testing.T) {
-	referenced := `{"candidates":[{"cluster":"a","targetId":"1","groups":["legacy"]}],
-		"groups":[{"name":"legacy","match":{},"targets":["1"]}]}`
-	err := parseConfig(gjson.Parse(referenced), &Config{})
-	if err == nil || !strings.Contains(err.Error(), "legacy targets") {
-		t.Errorf("naming a targets group should be rejected as such, got %v", err)
-	}
-
-	mixed := `{"candidates":[
-		{"cluster":"a","targetId":"1","groups":["vip"]},
-		{"cluster":"b","targetId":"2"}],
-		"groups":[{"name":"vip","match":{}},{"name":"legacy","match":{},"targets":["2"]}]}`
-	if err := parseConfig(gjson.Parse(mixed), &Config{}); err != nil {
-		t.Errorf("an unreferenced targets group should stay legal, got %v", err)
+// groups[].targets (the legacy targetId selector) is gone: a config that
+// still carries it must fail loudly, not fall back to the name selector and
+// silently publish the full pool.
+func TestLegacyTargetsGroupRejected(t *testing.T) {
+	raw := `{"candidates":[{"cluster":"a","targetId":"1"}],
+		"groups":[{"name":"vip","match":{},"targets":["1"]}]}`
+	err := parseConfig(gjson.Parse(raw), &Config{})
+	if err == nil || !strings.Contains(err.Error(), "groups[].targets was removed in 0.4.0") {
+		t.Errorf("a targets group should be rejected as removed, got %v", err)
 	}
 }
 
-// cluster, targetId and legacy targets[] are routing identities: gjson
+// cluster and targetId are routing identities: gjson
 // renders a non-string as its string form, so `true` would become "true" and
 // match whatever is literally named that.
 func TestIdentityFieldsTypeChecked(t *testing.T) {
 	for name, raw := range map[string]string{
-		"cluster":   `{"candidates":[{"cluster":true,"targetId":"1"}]}`,
-		"targetId":  `{"candidates":[{"cluster":"a","targetId":true}]}`,
-		"targets[]": `{"candidates":[{"cluster":"a","targetId":"1"}],"groups":[{"name":"g","match":{},"targets":[true]}]}`,
+		"cluster":  `{"candidates":[{"cluster":true,"targetId":"1"}]}`,
+		"targetId": `{"candidates":[{"cluster":"a","targetId":true}]}`,
 	} {
 		if err := parseConfig(gjson.Parse(raw), &Config{}); err == nil {
 			t.Errorf("%s: a non-string identity should be rejected for %s", name, raw)

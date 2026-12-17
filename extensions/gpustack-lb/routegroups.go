@@ -87,22 +87,11 @@ type routeGroup struct {
 	// (image_url / input_image / image). nil means no condition. False is a
 	// real setting ("this pool has no vision"), so a pointer.
 	hasImage *bool
-
-	// targets is the legacy selector, retained for one minor version and
-	// removed in 0.4.0. It names targetIds, so it breaks whenever a target is
-	// rebuilt. When present it selects by targetId and `name` is only a
-	// label; when absent the group selects by its own name.
-	targets []string
 }
 
 // parseRouteGroups is a pure function (host calls are in the callers), so it
-// is directly unit-testable. candidateIDs is the set of valid targetId
-// values from the same config's `candidates`; a legacy `targets` entry
-// referencing anything else is an **error, not a silent skip** -- a typo'd
-// targetId would otherwise read as "narrow to a pool that does not exist"
-// and, depending on the narrowing result, either reject traffic or route to
-// the wrong place with nothing in the config saying why.
-func parseRouteGroups(j gjson.Result, candidateIDs map[string]struct{}) ([]routeGroup, error) {
+// is directly unit-testable.
+func parseRouteGroups(j gjson.Result) ([]routeGroup, error) {
 	if !j.Exists() || j.Type == gjson.Null {
 		return nil, nil
 	}
@@ -200,16 +189,14 @@ func parseRouteGroups(j gjson.Result, candidateIDs map[string]struct{}) ([]route
 			v := hi.Type == gjson.True
 			grp.hasImage = &v
 		}
-		// `targets` is the legacy selector. Its presence is what selects by
-		// targetId; without it the group selects by its own name. There is
-		// no precedence question: the field is either there or not.
-		targetsRes := r.Get("targets")
-		if hasTargets := targetsRes.Exists() && targetsRes.Type != gjson.Null; hasTargets {
-			targets, err := parseLegacyTargets(targetsRes, what, candidateIDs)
-			if err != nil {
-				return nil, err
-			}
-			grp.targets = targets
+		// `targets` was the legacy targetId selector, removed in 0.4.0 (it
+		// broke on every target rebuild, and a group carrying it could not
+		// be named from candidates[].groups). Ignoring the key would
+		// silently turn the group into a name-selector nothing references,
+		// i.e. a no-op indistinguishable from "no group matched" -- reject
+		// it by name and point at the replacement.
+		if t := r.Get("targets"); t.Exists() && t.Type != gjson.Null {
+			return nil, fmt.Errorf("%s: groups[].targets was removed in 0.4.0; list the group's name in candidates[].groups instead", what)
 		}
 		// Duplicate name: replace the earlier definition in place so the
 		// override keeps the original slot in the first-match order.
@@ -256,53 +243,11 @@ func parseBounds(cl gjson.Result, what, key string) (min, max *int64, err error)
 	return min, max, nil
 }
 
-// parseLegacyTargets validates the legacy `targets` array against the
-// config's candidate targetIds. Same convention as modelMappers: a malformed
-// value must not be read as "absent".
-func parseLegacyTargets(ts gjson.Result, what string, candidateIDs map[string]struct{}) ([]string, error) {
-	if !ts.Exists() || ts.Type == gjson.Null || !ts.IsArray() || len(ts.Array()) == 0 {
-		return nil, fmt.Errorf("%s targets must be a non-empty array", what)
-	}
-	var targets []string
-	seen := make(map[string]struct{}, len(ts.Array()))
-	for _, t := range ts.Array() {
-		// A targetId is a routing identity, so a non-string is a config
-		// error rather than its string form: gjson renders `true` as "true",
-		// which would then match a candidate whose targetId is literally
-		// "true".
-		if t.Type != gjson.String {
-			return nil, fmt.Errorf("%s targets[] must be a string, got %s", what, t.Raw)
-		}
-		id := t.String()
-		if id == "" {
-			return nil, fmt.Errorf("%s targets[] must not be empty", what)
-		}
-		if _, ok := candidateIDs[id]; !ok {
-			return nil, fmt.Errorf("%s targets references %q, which is not a candidate targetId in this config", what, id)
-		}
-		if _, dup := seen[id]; dup {
-			return nil, fmt.Errorf("%s targets lists %q twice", what, id)
-		}
-		seen[id] = struct{}{}
-		targets = append(targets, id)
-	}
-	return targets, nil
-}
-
 // selects reports whether a candidate belongs to this group's pool. The
 // group's name is the selector: a candidate is in when its `groups` lists
-// that name. `targets` is the legacy selector -- when present it selects by
-// targetId and the name is only a label. Fallback candidates are handled by
-// the caller and never reach here as a rejection -- see applyRouteGroups.
+// that name. Fallback candidates are handled by the caller and never reach
+// here as a rejection -- see applyRouteGroups.
 func (g *routeGroup) selects(c candidateSpec) bool {
-	if len(g.targets) > 0 {
-		for _, t := range g.targets {
-			if c.TargetID == t {
-				return true
-			}
-		}
-		return false
-	}
 	for _, name := range c.groups {
 		if name == g.name {
 			return true
@@ -328,8 +273,7 @@ func matchModelPattern(pattern, clientModel string) bool {
 // it. All inputs are injected (headerGetter returns "" for an absent header,
 // m carries the body measurements or their absence), keeping this pure and
 // unit-testable -- host calls live in applyRouteGroups. The caller reads the
-// returned group's selector (its name, or the legacy targets); returning the
-// group rather than just the selector is what lets it tell the two apart.
+// returned group's name.
 //
 // Every body-derived condition follows one rule: **no measurement, no
 // match**. The request then stays on the full pool, which is the safe

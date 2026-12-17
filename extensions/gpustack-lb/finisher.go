@@ -116,8 +116,8 @@ func finisherOnHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 		// The reserve walk order: the winner of the usual selection first,
 		// then the rest -- so "the best candidate is momentarily full"
 		// degrades to the second-best rather than to a rejection.
-		pick, totals := selectCandidate(set)
-		ordered = reserveOrder(set, pick, totals)
+		pick, totals, reqID := selectCandidate(set)
+		ordered = reserveOrder(set, pick, totals, reqID)
 	}
 	targets := make([]reserveTarget, 0, len(ordered))
 	for i := range ordered {
@@ -143,19 +143,27 @@ func finisherOnHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 // de-duplicated by Candidate.Key() (same target = same budget, trying it
 // twice can only waste a round-trip). Without scores, retain published order.
 //
-// A **weighted** set stops at the winner: weight is a business traffic split,
-// and "the canary is full, send to stable instead" silently rewrites the
-// split the route promised. Full is full; the caller rejects.
+// A **weighted** set used to stop at the winner: weight was read as a business
+// traffic split, and "the canary is full, send to stable instead" was taken to
+// rewrite the split the route promised. That made a weighted route the one
+// place where "the best candidate is momentarily full" degraded to a 429
+// while the other targets idled (gpustack/gpustack#7224) -- and `maxRunningRequests`
+// is a cap on a target, not a promise to reject. Since 0.4.0 the walk
+// continues through the remaining candidates by successive weighted draws,
+// so a full target's share is redistributed over the rest in proportion to
+// their weights. A target that must not take more traffic says so with its
+// own cap, which the reserve enforces all the same. See weightedSpillOrder.
 //
-// A pure function (the winner is passed in because selectCandidate reads the
-// request id, a host call), so the ordering is unit-testable.
-func reserveOrder(set CandidateSet, pick *Candidate, totals []float64) []Candidate {
+// A pure function (the winner and the request id are passed in because
+// selectCandidate reads them through host calls), so the ordering is
+// unit-testable.
+func reserveOrder(set CandidateSet, pick *Candidate, totals []float64, reqID string) []Candidate {
 	if pick == nil {
 		return nil
 	}
 	out := []Candidate{*pick}
 	if isWeighted(set.Candidates) {
-		return out
+		return weightedSpillOrder(set.Candidates, reqID, pick)
 	}
 	indices := make([]int, len(set.Candidates))
 	for i := range indices {
