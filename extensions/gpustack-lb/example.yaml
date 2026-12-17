@@ -110,8 +110,7 @@ spec:
             #   Optional membership, multi-valued. Each entry is the `name` of
             #   a `groups` entry; that group narrows to the candidates listing
             #   it. Absent means "in no group", which every group excludes.
-            #   Unlike targetId it survives an instance rebuild. A group that
-            #   still uses legacy `targets` cannot be named here.
+            #   Unlike targetId it survives an instance rebuild.
         # Kept apart from candidates: adding a model alias should not touch
         # candidates, and adjusting a weight should not touch the mapping table.
         # Keys within a group use model-mapper syntax (exact / "prefix*" / "*").
@@ -156,10 +155,10 @@ spec:
         # A group's `name` IS its selector: it narrows to the candidates whose
         # `groups` list that name. Required, and unique by last-wins -- a
         # redefinition replaces the earlier one in place, so the list order
-        # (first match wins) is preserved and a warning is logged. `targets`
-        # is the legacy selector, REMOVED IN 0.4.0; it names targetIds, so it
-        # breaks when a target is rebuilt, and a group that still carries it
-        # cannot be named from candidates[].groups.
+        # (first match wins) is preserved and a warning is logged. `targets`,
+        # the legacy targetId selector, was **removed in 0.4.0**: a group
+        # carrying it is now a config error -- list the group's name in
+        # candidates[].groups.
         #
         # Fallback candidates are never narrowed away: a group pins the main
         # pool, and the route-level fallback stays reachable on failure.

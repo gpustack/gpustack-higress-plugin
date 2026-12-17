@@ -13,9 +13,9 @@ import (
 
 const threeTargets = `{
 	"candidates": [
-		{"cluster": "a", "targetId": "t1"},
+		{"cluster": "a", "targetId": "t1", "groups": ["vip"]},
 		{"cluster": "b", "targetId": "t2"},
-		{"cluster": "c", "targetId": "t3"}
+		{"cluster": "c", "targetId": "t3", "groups": ["long"]}
 	],
 	"groups": [
 		{
@@ -26,13 +26,11 @@ const threeTargets = `{
 					{"name": "x-api-key", "prefix": "sk-vip-*"}
 				],
 				"model": "deepseek-r1*"
-			},
-			"targets": ["t1"]
+			}
 		},
 		{
 			"name": "long",
-			"match": {"contextLength": {"min": 65536}},
-			"targets": ["t3"]
+			"match": {"contextLength": {"min": 65536}}
 		}
 	]
 }`
@@ -43,7 +41,7 @@ func TestParseRouteGroups(t *testing.T) {
 		t.Fatalf("parsed %d groups, want 2", len(c.groups))
 	}
 	r0 := c.groups[0]
-	if r0.name != "vip" || len(r0.headers) != 2 || r0.model != "deepseek-r1*" || len(r0.targets) != 1 || r0.targets[0] != "t1" {
+	if r0.name != "vip" || len(r0.headers) != 2 || r0.model != "deepseek-r1*" {
 		t.Errorf("group 0 parsed wrong: %+v", r0)
 	}
 	// The glob habit is tolerated: a trailing '*' is stripped.
@@ -63,15 +61,14 @@ func TestParseRouteGroupsRejectsBadConfigs(t *testing.T) {
 	cases := []struct {
 		name, raw, wantErr string
 	}{
-		{"unknown target", `[{"name":"r","match":{},"targets":["nope"]}]`, "not a candidate targetId"},
-		{"empty targets", `[{"name":"r","match":{},"targets":[]}]`, "non-empty array"},
-		{"header without matcher", `[{"name":"r","match":{"headers":[{"name":"x"}]},"targets":["t1"]}]`, "exactly one of exact / prefix"},
-		{"header both matchers", `[{"name":"r","match":{"headers":[{"name":"x","exact":"a","prefix":"b"}]},"targets":["t1"]}]`, "exactly one of exact / prefix"},
-		{"min above max", `[{"name":"r","match":{"contextLength":{"min":10,"max":5}},"targets":["t1"]}]`, "greater than max"},
+		// Removed in 0.4.0: ignoring it would silently make the group a
+		// no-op, indistinguishable from "no group matched".
+		{"removed targets", `[{"name":"r","match":{},"targets":["t1"]}]`, "groups[].targets was removed in 0.4.0"},
+		{"header without matcher", `[{"name":"r","match":{"headers":[{"name":"x"}]}}]`, "exactly one of exact / prefix"},
+		{"header both matchers", `[{"name":"r","match":{"headers":[{"name":"x","exact":"a","prefix":"b"}]}}]`, "exactly one of exact / prefix"},
+		{"min above max", `[{"name":"r","match":{"contextLength":{"min":10,"max":5}}}]`, "greater than max"},
 		{"not an array", `{"x":1}`, "must be an array"},
-		{"duplicate target", `[{"name":"r","match":{},"targets":["t1","t1"]}]`, "twice"},
-		{"non-string target", `[{"name":"r","match":{},"targets":[true]}]`, "must be a string"},
-		{"match not an object", `[{"name":"r","match":[{"model":"m*"}],"targets":["t1"]}]`, "match must be an object"},
+		{"match not an object", `[{"name":"r","match":[{"model":"m*"}]}]`, "match must be an object"},
 	}
 	for _, tc := range cases {
 		var c Config
@@ -93,15 +90,15 @@ func TestEvaluateRouteGroupsMatching(t *testing.T) {
 		"x-api-key":       "sk-vip-001",
 	}
 	getter := func(n string) string { return hdrs[n] }
-	if r, ok := evaluateRouteGroups(groups, "deepseek-r1-distill", getter, requestMeasurements{}); !ok || r.targets[0] != "t1" {
-		t.Errorf("vip group: targets=%v matched=%v, want [t1] true", r.targets, ok)
+	if r, ok := evaluateRouteGroups(groups, "deepseek-r1-distill", getter, requestMeasurements{}); !ok || r.name != "vip" {
+		t.Errorf("vip group: %v matched=%v, want vip true", r, ok)
 	}
 	// Model does not match -> falls through to group 1 only if long enough.
 	if _, ok := evaluateRouteGroups(groups, "gpt-4o", getter, requestMeasurements{length: 100, hasLength: true}); ok {
 		t.Errorf("short gpt-4o request matched a group; want no match (full pool)")
 	}
-	if r, ok := evaluateRouteGroups(groups, "gpt-4o", getter, requestMeasurements{length: 100000, hasLength: true}); !ok || r.targets[0] != "t3" {
-		t.Errorf("long gpt-4o: targets=%v matched=%v, want [t3] true", r.targets, ok)
+	if r, ok := evaluateRouteGroups(groups, "gpt-4o", getter, requestMeasurements{length: 100000, hasLength: true}); !ok || r.name != "long" {
+		t.Errorf("long gpt-4o: %v matched=%v, want long true", r, ok)
 	}
 	// Missing headers: group 0 fails, and without a length group 1 does too.
 	if _, ok := evaluateRouteGroups(groups, "deepseek-r1", noHeaders, requestMeasurements{}); ok {
@@ -117,8 +114,8 @@ func TestEvaluateRouteGroupsLengthSemantics(t *testing.T) {
 		t.Errorf("no measurement matched the min-length group")
 	}
 	// Exactly at min counts (>= semantics).
-	if r, ok := evaluateRouteGroups(groups, "whatever", noHeaders, requestMeasurements{length: 65536, hasLength: true}); !ok || r.targets[0] != "t3" {
-		t.Errorf("length == min did not match: %v %v", r.targets, ok)
+	if r, ok := evaluateRouteGroups(groups, "whatever", noHeaders, requestMeasurements{length: 65536, hasLength: true}); !ok || r.name != "long" {
+		t.Errorf("length == min did not match long: %v %v", r, ok)
 	}
 	// Below min does not.
 	if _, ok := evaluateRouteGroups(groups, "whatever", noHeaders, requestMeasurements{length: 65535, hasLength: true}); ok {
@@ -128,10 +125,10 @@ func TestEvaluateRouteGroupsLengthSemantics(t *testing.T) {
 
 func TestEvaluateRouteGroupsCatchAll(t *testing.T) {
 	raw := `{"candidates":[{"cluster":"a","targetId":"t1"},{"cluster":"b","targetId":"t2"}],
-		"groups":[{"name":"fallback","match":{},"targets":["t2"]}]}`
+		"groups":[{"name":"fallback","match":{}}]}`
 	groups := lbConfig(t, raw).groups
-	if r, ok := evaluateRouteGroups(groups, "", noHeaders, requestMeasurements{}); !ok || r.targets[0] != "t2" {
-		t.Errorf("empty match should always hit: %v %v", r.targets, ok)
+	if r, ok := evaluateRouteGroups(groups, "", noHeaders, requestMeasurements{}); !ok || r.name != "fallback" {
+		t.Errorf("empty match should always hit: %v %v", r, ok)
 	}
 }
 

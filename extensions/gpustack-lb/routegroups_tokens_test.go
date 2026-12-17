@@ -9,12 +9,15 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-const tokenGroups = `{"candidates":[{"cluster":"a","targetId":"t1"},{"cluster":"b","targetId":"t2"},{"cluster":"c","targetId":"t3"}],
+const tokenGroups = `{"candidates":[
+	{"cluster":"a","targetId":"t1","groups":["short","novision"]},
+	{"cluster":"b","targetId":"t2","groups":["mid"]},
+	{"cluster":"c","targetId":"t3","groups":["vision"]}],
 	"groups":[
-		{"name":"short","match":{"contextTokens":{"max":1000}},"targets":["t1"]},
-		{"name":"mid","match":{"contextTokens":{"min":1000,"max":4000}},"targets":["t2"]},
-		{"name":"vision","match":{"hasImage":true},"targets":["t3"]},
-		{"name":"novision","match":{"hasImage":false},"targets":["t1"]}
+		{"name":"short","match":{"contextTokens":{"max":1000}}},
+		{"name":"mid","match":{"contextTokens":{"min":1000,"max":4000}}},
+		{"name":"vision","match":{"hasImage":true}},
+		{"name":"novision","match":{"hasImage":false}}
 	]}`
 
 func TestParseRouteGroupsTokenAndImage(t *testing.T) {
@@ -97,7 +100,7 @@ func TestEvaluateRouteGroupsHasImage(t *testing.T) {
 
 func TestContextLengthTakesPrecedenceOverTokens(t *testing.T) {
 	raw := `{"candidates":[{"cluster":"a","targetId":"t1"},{"cluster":"b","targetId":"t2"}],
-		"groups":[{"name":"g","match":{"contextLength":{"min":10},"contextTokens":{"max":5}},"targets":["t1"]}]}`
+		"groups":[{"name":"g","match":{"contextLength":{"min":10},"contextTokens":{"max":5}}}]}`
 	var warns []string
 	warnf = func(format string, args ...interface{}) {
 		warns = append(warns, fmt.Sprintf(format, args...))

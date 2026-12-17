@@ -242,7 +242,6 @@ matchRules:
           #   Optional membership, multi-valued. Each entry is the `name` of
           #   a `groups` entry; that group narrows to the candidates listing
           #   it. Absent means "in no group", which every group excludes.
-          #   A group that still uses legacy `targets` cannot be named here.
       modelMappers:
         "2":
           "gpt-*": "qwen3-0.6b"
@@ -273,10 +272,9 @@ matchRules:
       # A group's `name` IS its selector: it narrows to the candidates whose
       # `groups` list that name. Required, and unique by last-wins — a
       # redefinition replaces the earlier one in place, so the list order
-      # (first match wins) is preserved and a warning is logged. `targets` is
-      # the legacy selector, kept for one minor version and REMOVED IN 0.4.0;
-      # it names targetIds, so it breaks on a target rebuild, and a group that
-      # still carries it cannot be named from candidates[].groups.
+      # (first match wins) is preserved and a warning is logged. `targets`, the
+      # legacy targetId selector, was **removed in 0.4.0**: a group carrying it
+      # is now a config error -- list the group's name in candidates[].groups.
       # No group matching (or no groups at all) = the full pool, behaviour
       # identical to before the feature existed.
       #
@@ -332,12 +330,43 @@ succeeded") is gone.
 
 The walk tries candidates in the finisher's preference order (selection winner
 first, then descending combined score with random tie-breaking; without scores,
-the remaining candidates follow published order). Weighted sets stop at the
-winner — falling back across a business traffic split would rewrite it. When
-**every** target is full the request is answered with the cap-reject response — `429` by default,
-message "max inflight requests reached, please retry later", both configurable
-as `reject.capStatus` / `reject.capMessage`. The old conflation of "capped"
+the remaining candidates follow published order).
+
+##### A full weighted target spills its share (since 0.4.0)
+
+Up to 0.3.x a **weighted** set stopped at the winner: the dice picked A, A
+was at its `maxRunningRequests`, the request got a 429 while B sat idle
+(gpustack/gpustack#7224: 99:1 with A capped at 1 rejected 4/4; the same
+route on round-robin served 10/10). `maxRunningRequests` is a cap on a
+target, not a promise to reject, so the walk now continues. The order is the
+weighted winner first, then **successive weighted draws without replacement**
+over the remaining candidates (a weighted permutation), so with 60/30/10
+and A full the walk reaches B or C at 75/25, and the original 60/30/10 is
+back the moment A has room — nothing is remembered, each request just rolls
+the dice over whoever is left. When **every** target is full the request is
+answered with the cap-reject response — `429` by default, message "max
+inflight requests reached, please retry later", both configurable as
+`reject.capStatus` / `reject.capMessage`. The old conflation of "capped"
 with "no healthy model instance" (a 503) is deliberate history.
+
+Details that are choices, not accidents:
+
+- The store's `Reserve` is still the **only** thing that declares a target
+  full — the check and the +1 stay one atomic operation per candidate, so the
+  hard cap is unchanged. The context role's in-flight snapshot only orders
+  the walk (snapshot-full candidates go last); a stale snapshot costs one
+  extra reserve step, never an exclusion.
+- Main-tier peers are walked before the fallback tier: a full main target
+  spills to its main peers first, and reaches the fallback tier only when
+  they are full too. All full → the cap-reject response as before.
+- `weight: 0` candidates are never drawn (zero share), but they stay at the
+  tail of the walk: a canary dialled to 0% is reachable when everything else
+  is full, consistent with "usable, zero share".
+- The draw is keyed by `x-request-id` like the winner, so a retried request
+  walks the same order.
+- Unweighted sets are unaffected: their walk already continued past a full
+  winner. If a target must not take spill-over traffic, cap **it** with its
+  own `maxRunningRequests` — the reserve enforces that the same way.
 
 The reservation is released at `onHttpStreamDone` with the same token
 mechanism as before; a crashed gateway's leaked reservations age out via

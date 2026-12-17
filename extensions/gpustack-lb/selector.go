@@ -47,14 +47,162 @@ var rrCursor = rand.Uint64()
 // The request id is read here rather than by the caller because only the
 // weighted branch uses it: reading it costs a host call, and on the scored path
 // a miss also burns a random draw, both for a value that is then discarded.
-func selectCandidate(set CandidateSet) (*Candidate, []float64) {
+//
+// The request id is also returned, but only on the weighted branch (empty
+// elsewhere): weightedSpillOrder has to derive its spill order from the same
+// id the winner was drawn with, and the random fallback of a missing id must
+// not be drawn twice.
+func selectCandidate(set CandidateSet) (*Candidate, []float64, string) {
 	if len(set.Candidates) == 0 {
-		return nil, nil
+		return nil, nil, ""
 	}
 	if isWeighted(set.Candidates) {
-		return selectWeighted(set, requestID()), nil
+		reqID := requestID()
+		return selectWeighted(set, reqID), nil, reqID
 	}
-	return selectScored(set)
+	pick, totals := selectScored(set)
+	return pick, totals, ""
+}
+
+// weightedSpillOrder is the reserve walk for a weighted set:
+// the winner first, then every other candidate by **successive weighted draws
+// without replacement** (a Plackett-Luce order). A weighted permutation has
+// exactly the property gpustack/gpustack#7224 asks for: conditioned on the
+// first k draws being full, draw k+1 is distributed over the remaining
+// candidates in proportion to their weights -- 60/30/10 with A full becomes
+// 75/25 between B and C, and goes back to 60/30/10 the moment A has room
+// again, with nothing to remember.
+//
+// Two refinements over a plain weighted permutation, both about **order**
+// rather than distribution (the store's Reserve is still the only thing that
+// decides what is full -- the snapshot here is stale by definition):
+//
+//   - Candidates whose **snapshot** is at or over the cap go into the last
+//     buckets. An accurate snapshot gives the issue's expected split on the
+//     very first pass; a stale one only costs one extra reserve step, and the
+//     candidate is still walked -- a snapshot must never exclude anybody.
+//   - Candidates of the winner's own tier are walked before the other tier, so
+//     a full main target spills to its main peers first and reaches the
+//     fallback tier only once they are full too.
+//
+// Deduplicated by Candidate.Key() like the scored order: the same target means
+// the same budget. Zero-weight candidates are never drawn (their share is
+// zero) and form a **global** tail after every bucket: a positive-weight
+// candidate whose snapshot looks full but has in fact freed a slot must be
+// tried before a zero-weight one gets traffic. The tail also means a canary
+// at 0% is reachable when everything else is full -- consistent with
+// `weight: 0` being "usable, zero share". A set in which every weight is
+// zero is uniform at every draw, like selectWeighted.
+//
+// Pure in the inputs apart from reqID, so it is unit-testable.
+func weightedSpillOrder(cands []Candidate, reqID string, first *Candidate) []Candidate {
+	out := make([]Candidate, 0, len(cands))
+	out = append(out, *first)
+	seen := map[string]struct{}{first.Key(): {}}
+
+	// Bucket order: same tier and under cap, other tier under cap, same
+	// tier at cap, other tier at cap.
+	var buckets [4][]Candidate
+	var tail []Candidate // zero-weight candidates, after every bucket
+	for i := range cands {
+		c := cands[i]
+		if _, dup := seen[c.Key()]; dup {
+			continue
+		}
+		seen[c.Key()] = struct{}{}
+		if weightOf(&c) <= 0 {
+			tail = append(tail, c)
+			continue
+		}
+		b := 0
+		if c.Fallback != first.Fallback {
+			b |= 1
+		}
+		if snapshotAtCap(c) {
+			b |= 2
+		}
+		buckets[b] = append(buckets[b], c)
+	}
+	drawAll := func(pool []Candidate, bucket int) {
+		// The total is maintained across draws rather than rescanned: the
+		// walk is O(n^2) in the bucket's size in the worst case, and n is
+		// the number of targets on one route (single digits), so a sort-based
+		// permutation would cost more per element than it saves.
+		var total int64
+		for i := range pool {
+			if w := weightOf(&pool[i]); w > 0 {
+				total += w
+			}
+		}
+		for step := 0; len(pool) > 0; step++ {
+			idx := weightedDraw(pool, total, reqID, bucket, step)
+			if w := weightOf(&pool[idx]); w > 0 {
+				total -= w
+			}
+			out = append(out, pool[idx])
+			pool = append(pool[:idx], pool[idx+1:]...)
+		}
+	}
+	for b := range buckets {
+		drawAll(buckets[b], b)
+	}
+	// Every weight is zero **including the winner's**: the winner came from
+	// the uniform branch of selectWeighted, so the tail is uniform too. A
+	// weighted winner with zero-weight peers is not that case -- the peers
+	// keep their published order.
+	if weightOf(first) <= 0 && len(buckets[0])+len(buckets[1])+len(buckets[2])+len(buckets[3]) == 0 {
+		drawAll(tail, 4)
+		return out
+	}
+	return append(out, tail...)
+}
+
+// snapshotAtCap reports whether the context role's **snapshot** of the
+// candidate shows it at or over its cap. A ranking hint only: the snapshot
+// is stale by the time the finisher runs, and the store's Reserve is what
+// actually enforces the cap.
+func snapshotAtCap(c Candidate) bool {
+	return c.MaxRunningRequests > 0 && c.Inflight >= c.MaxRunningRequests
+}
+
+// weightedDraw picks one candidate out of pool by a hash of the request id,
+// the bucket and the draw index -- deterministic for a retried request, like
+// selectWeighted's winner. total is the pool's positive-weight sum, maintained
+// by the caller across draws (0 means the pool is uniform). Candidates
+// without a positive weight are never drawn unless the whole pool is.
+func weightedDraw(pool []Candidate, total int64, reqID string, bucket, step int) int {
+	if total <= 0 {
+		return int(drawHash(reqID, bucket, step) % uint64(len(pool))) // uniform
+	}
+	point := int64(drawHash(reqID, bucket, step) % uint64(total))
+	var acc int64
+	for i := range pool {
+		w := weightOf(&pool[i])
+		if w <= 0 {
+			continue
+		}
+		acc += w
+		if point < acc {
+			return i
+		}
+	}
+	return len(pool) - 1
+}
+
+// drawHash is the per-draw random source: the request id hashed once, then
+// mixed with the bucket and the draw index through a 64-bit finalizer
+// (splitmix64). No string building on the hot path, and -- the reason it is
+// not `hash64(reqID + "#" + step)` -- the step is **mixed**, not appended:
+// FNV-1a of a shared prefix with a one-digit suffix leaves the values for
+// step 0..N correlated, which measurably skews the redistribution when the
+// walk has to skip several full targets.
+func drawHash(reqID string, bucket, step int) uint64 {
+	h := hash64(reqID) ^ uint64(bucket)<<32 ^ uint64(step)*0x9E3779B97F4A7C15
+	h ^= h >> 30
+	h *= 0xBF58476D1CE4E5B9
+	h ^= h >> 27
+	h *= 0x94D049BB133111EB
+	return h ^ h>>31
 }
 
 // isWeighted: if **any** candidate carries a weight, the whole set is treated

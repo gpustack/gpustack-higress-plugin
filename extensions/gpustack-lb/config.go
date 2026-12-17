@@ -828,9 +828,9 @@ func parseLB(j gjson.Result, config *Config) error {
 	var totalWeight int64
 	for _, c := range cands.Array() {
 		// cluster and targetId together are the candidate's identity (see the
-		// duplicate check below), and targetId is what a legacy `targets` entry
-		// names, so both are type-checked: gjson renders a non-string as its
-		// string form, and "true" is a legal-looking identity.
+		// duplicate check below); both are type-checked: gjson renders a
+		// non-string as its string form, and "true" is a legal-looking
+		// identity.
 		cl := c.Get("cluster")
 		if cl.Type != gjson.String || cl.String() == "" {
 			return fmt.Errorf("candidates[].cluster must be a non-empty string, got %s", cl.Raw)
@@ -1050,49 +1050,29 @@ func parseLB(j gjson.Result, config *Config) error {
 		}
 	}
 
-	// groups narrow the pool per request. Parsed **after** candidates
-	// so a legacy `targets` entry can be validated against the targetIds that
-	// actually exist -- a group pointing at a targetId that is not in this
-	// config is a config error, not a silent no-op.
-	ids := make(map[string]struct{}, len(config.candidates))
-	for _, c := range config.candidates {
-		ids[c.TargetID] = struct{}{}
-	}
+	// groups narrow the pool per request.
 	// An unrecognised top-level key is otherwise ignored, and a config still
 	// using the old section name would silently publish the full pool --
 	// indistinguishable from "no group matched". Reject it by name instead.
 	if old := j.Get("routeRules"); old.Exists() && old.Type != gjson.Null {
 		return errors.New("routeRules is not a recognised key; the section is named groups")
 	}
-	groups, err := parseRouteGroups(j.Get("groups"), ids)
+	groups, err := parseRouteGroups(j.Get("groups"))
 	if err != nil {
 		return err
 	}
-	// A candidate may only name a group that selects by membership. Naming an
-	// absent group leaves the candidate unreachable by that name; naming a
-	// legacy `targets` group is just as dead, because that group ignores
-	// membership entirely. Either way nothing in the config would say why --
-	// the same reasoning that makes a `targets` entry naming an unknown
-	// targetId an error. The two cases get their own message so the fix is
-	// obvious: rename the reference, or drop `targets` from the group.
+	// A candidate may only name a group that exists: naming an absent one
+	// leaves the candidate unreachable by that name, and nothing in the
+	// config would say why.
 	membership := make(map[string]struct{}, len(groups))
-	legacy := make(map[string]struct{}, len(groups))
 	for _, g := range groups {
-		if len(g.targets) == 0 {
-			membership[g.name] = struct{}{}
-		} else {
-			legacy[g.name] = struct{}{}
-		}
+		membership[g.name] = struct{}{}
 	}
 	for _, c := range config.candidates {
 		for _, name := range c.groups {
-			if _, ok := membership[name]; ok {
-				continue
+			if _, ok := membership[name]; !ok {
+				return fmt.Errorf("candidates[].groups references %q, which is not a group name in this config", name)
 			}
-			if _, ok := legacy[name]; ok {
-				return fmt.Errorf("candidates[].groups references %q, but that group selects by legacy targets and ignores membership; remove its targets or the reference", name)
-			}
-			return fmt.Errorf("candidates[].groups references %q, which is not a group name in this config", name)
 		}
 	}
 	config.groups = groups

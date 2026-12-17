@@ -229,30 +229,30 @@ func TestReserveOrderWinnerFirstThenPublishedOrder(t *testing.T) {
 		{Cluster: "c", TargetID: "3"},
 	}}
 	pick := &set.Candidates[1] // b wins
-	got := reserveOrder(set, pick, nil)
+	got := reserveOrder(set, pick, nil, "")
 	if len(got) != 3 || got[0].Cluster != "b" || got[1].Cluster != "a" || got[2].Cluster != "c" {
 		t.Errorf("reserveOrder = %v, want [b a c]", got)
 	}
 }
 
-// A weighted set is a business traffic split; "the canary is full, send to
-// stable" would silently rewrite the split the route promised. The walk stops
-// at the winner.
-func TestReserveOrderWeightedStopsAtWinner(t *testing.T) {
+// A weighted set walks the winner first and then every other candidate (the
+// capacity-aware spill, gpustack/gpustack#7224) -- it no longer stops at the
+// winner. The exact order is covered in spill_test.go.
+func TestReserveOrderWeightedWalksPastTheWinner(t *testing.T) {
 	w := int64(70)
 	set := CandidateSet{Candidates: []Candidate{
 		{Cluster: "a", TargetID: "1", Weight: &w},
 		{Cluster: "b", TargetID: "2", Weight: &w},
 	}}
-	got := reserveOrder(set, &set.Candidates[0], []float64{0, 1})
-	if len(got) != 1 || got[0].Cluster != "a" {
-		t.Errorf("reserveOrder = %v, want only the winner", got)
+	got := reserveOrder(set, &set.Candidates[0], []float64{0, 1}, "")
+	if len(got) != 2 || got[0].Cluster != "a" {
+		t.Errorf("reserveOrder = %v, want [a b]", got)
 	}
 }
 
 func TestReserveOrderNoPickIsEmpty(t *testing.T) {
 	set := CandidateSet{Candidates: []Candidate{{Cluster: "a"}}}
-	if got := reserveOrder(set, nil, nil); got != nil {
+	if got := reserveOrder(set, nil, nil, ""); got != nil {
 		t.Errorf("reserveOrder(nil pick) = %v, want nil", got)
 	}
 }
@@ -267,7 +267,7 @@ func TestReserveOrderPreservesScoresAfterFullWinner(t *testing.T) {
 		Weight: 1,
 		Scores: map[string]float64{"a": 1.0 / 91, "b": 1.0 / 2, "c": 1.0 / 3},
 	}})
-	ordered := reserveOrder(set, bestTotal(set.Candidates, totals), totals)
+	ordered := reserveOrder(set, bestTotal(set.Candidates, totals), totals, "")
 	for _, c := range ordered {
 		if c.MaxRunningRequests > 0 && c.Inflight >= c.MaxRunningRequests {
 			continue
@@ -290,7 +290,7 @@ func TestReserveOrderRandomizesTiedFallbacks(t *testing.T) {
 	}}
 	seen := map[string]bool{}
 	for range 200 {
-		ordered := reserveOrder(set, &set.Candidates[1], []float64{1, 2, 1, 1, 0})
+		ordered := reserveOrder(set, &set.Candidates[1], []float64{1, 2, 1, 1, 0}, "")
 		if len(ordered) != 4 || ordered[0].Cluster != "b" || ordered[3].TargetID != "4" {
 			t.Fatalf("unexpected reserve order: %+v", ordered)
 		}
