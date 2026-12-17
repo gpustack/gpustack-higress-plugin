@@ -14,8 +14,8 @@ comments. This file documents configuration.
 
 Implemented: the authorization call, the route gate, marker verification
 and minting, local key authentication, the verification cache, identity
-assertion, local allow on public and authed routes, and a narrow fail-open for
-authenticated callers.
+assertion, local allow on public and authed routes, a narrow fail-open for
+authenticated callers, and the default request priority.
 
 The verification cache needs the server to return `X-GPUStack-Key-Ref` on the
 authorization response. Until it does, credentials without a digest keep going
@@ -43,6 +43,7 @@ spec:
 
     local_auth:
       enabled: true
+      request_priority_default: -20 # optional; absent means no fallback
       keys:
         "3192253c1f4a9b7e":
           exp: 1790000000 # Unix seconds; null or absent means never
@@ -107,6 +108,7 @@ spec:
 | `local_auth.refs` | `api_keys.id` → `{exp, unrestricted, priority}`. Validity index only; cannot verify a credential, but gates and invalidates the verification cache. |
 | `local_auth.keys.*.unrestricted`, `local_auth.refs.*.unrestricted` | Same field on either table: the key adds nothing to its user's own reach, i.e. its scope admits inference and it names no `allowed_model_names`. Absent means false. Read only on an `authed` route. |
 | `local_auth.keys.*.priority`, `local_auth.refs.*.priority` | Inference request priority GPustack assigned to the key: an int (`-(2^31-1) ≤ p ≤ 2^31-1`), larger meaning more urgent, `0` the baseline and a negative value below it. Which values an operator may set is the server's to say; this is only what can be carried. Written to `x-gpustack-request-priority` for ai-proxy to translate. Absent, null, fractional or out of range means none, and the header is not written (the literal must be a plain integer: gjson would truncate `1.9` to `1`). Read live on every request from whichever table answers for the identity. |
+| `local_auth.request_priority_default` | The numeric value of the server's default request-priority class: what a caller that has no priority of its own runs at. Same range and same "absent, null, fractional or out of range means none" rule as a table entry's `priority`; an unreadable value is reported once per VM and otherwise ignored. Written to `x-gpustack-request-priority` for every request that would otherwise carry none: an entry without a `priority` (or with an unreadable one), a server response without the header, an anonymous caller on a `public` route. The server's own response header always outranks it. No effect while `local_auth.enabled` is false. |
 | `authz.endpoint` | `/token-auth` location. `service_name` and `path` are required. |
 | `authz.endpoint_mode` | Optional; `forward_auth` is the only accepted value. An explicit `envoy` is rejected at parse time. |
 | `authz.timeout` | Milliseconds, default 1000. |
@@ -329,7 +331,7 @@ only misconfigure them.
 | `X-Mse-Consumer` | Client copy removed on the way in, authoritative value stamped on the way out. Name is hard-coded, matching every other Higress plugin. |
 | `x-gpustack-auth-cache` | Forwarded to the authorization call and relayed to the upstream request. |
 | `X-GPUStack-Access-Key`, `X-GPUStack-Key-Ref` | Set when the plugin has resolved an identity; any client-supplied copy is dropped. |
-| `x-gpustack-request-priority` | Client copy removed on the way in. On the way out: set from the resolved identity's `priority` when it has one; the server's own response header of this name is relayed without needing to be declared (like the marker), provided its value is a well-formed priority; this is the only source when the identity was the server's to name. Absent means "no priority configured", which ai-proxy reads as the default. |
+| `x-gpustack-request-priority` | Client copy removed on the way in. On the way out: set from the resolved identity's `priority` when it has one; the server's own response header of this name is relayed without needing to be declared (like the marker), provided its value is a well-formed priority; this is the only source when the identity was the server's to name. When neither produced one and `local_auth.request_priority_default` is set, that value is written instead, so with a default configured the header is never absent; without one it is, which ai-proxy reads as the baseline. |
 | `Authorization`, `x-api-key`, `cookie` | Forwarded when the identity is unresolved, stripped when it is not. |
 
 `authorization_response.allowed_upstream_headers` is not supported: every header
@@ -395,6 +397,29 @@ On the server-authorised path (`/token-auth`) the same number must come back
 as the `X-GPUStack-Request-Priority` response header, which this plugin relays
 without it having to be declared (a malformed value is dropped, not forwarded). The plugin never interprets the value: ai-proxy translates it
 per backend (gpustack/gpustack#6739).
+
+### `request_priority_default`
+
+Render the **value** of the request-priority class marked `is_default`, once
+per CR under `local_auth`, and omit the key entirely when there is no class
+table or priorities are not enabled. Which caller has no class is this
+plugin's to decide (an entry with no `priority`, an anonymous caller, a server
+response without the header), so this is where the default is applied;
+ai-proxy only translates a number and must not learn what a default is.
+
+A value, not the class name: the class table travels in the same CR on the
+same reconcile tick, so a name would buy no fresher a default, only a second
+table and a lookup to resolve it. A change to the default class therefore
+lands within one `GATEWAY_AUTH_RECONCILE_INTERVAL_SECONDS`, like any entry
+change, and is read from the live config on every request — never carried on
+a marker — so nothing waits for a marker to expire.
+
+With this set, do not backfill a user's `request_priority_class_id` with the
+default class at creation or on start-up sync: leave it unset and let the
+gateway apply the default here. Rows already backfilled keep their meaning.
+
+A default of `0` is indistinguishable from today's behaviour: those requests
+already ran at the baseline.
 
 ### Route rules
 

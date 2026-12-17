@@ -104,6 +104,36 @@ type LocalAuth struct {
 	Enabled bool
 	Keys    map[string]keyEntry
 	Refs    map[string]refEntry
+
+	// RequestPriorityDefault is the numeric value of the server's default
+	// request-priority class: what a caller that has no class of its own
+	// runs at. Nil means "not configured", and then nothing changes -- a
+	// request that would not have carried a priority header still does not.
+	//
+	// A number rather than the class name: a name would need this plugin to
+	// hold the whole class table to resolve it, and that table travels in the
+	// same CR and on the same reconcile tick, so the delay would be identical
+	// for one more table and one more lookup.
+	RequestPriorityDefault *int64
+
+	// RequestPriorityDefaultInvalid records that `request_priority_default`
+	// was declared and could not be read as a priority. Reported rather than
+	// logged where it is found, for the same reason as
+	// identity.DigestUnusable: see PluginConfig.AccessPolicyInGlobalBlock.
+	// The value is treated as not set, like every other unreadable config
+	// value here -- a config mistake must not fail requests.
+	RequestPriorityDefaultInvalid bool
+}
+
+// priorityDefault reports the configured default priority, if there is one.
+// Read on every request from the live config rather than carried on a
+// marker, so a change to the default applies on the push that carries it
+// and never waits for a marker to expire.
+func (l LocalAuth) priorityDefault() (int64, bool) {
+	if l.RequestPriorityDefault == nil {
+		return 0, false
+	}
+	return *l.RequestPriorityDefault, true
 }
 
 // unrestricted reports whether the key behind this identity is still live and
@@ -138,8 +168,9 @@ func (l LocalAuth) unrestricted(id identity, now time.Time) bool {
 // A fresh table lookup for the same reasons as unrestricted, and one more:
 // on the server-authorised path the identity may only have been named by the
 // server a moment ago, so there was no entry to carry a value from. Anonymous
-// and unresolved identities have no key and therefore no priority -- the
-// header is simply not written for them, which ai-proxy reads as "default".
+// and unresolved identities have no key and therefore no priority of their
+// own; whether the request then carries the configured default is
+// requestPriority's decision, not the table's.
 func (l LocalAuth) priority(id identity, now time.Time) (int64, bool) {
 	var p *int64
 	switch {
@@ -352,6 +383,22 @@ func parseInto(raw gjson.Result, config *PluginConfig) error {
 func parseLocalAuth(raw gjson.Result, local *LocalAuth) error {
 	if v := raw.Get("enabled"); v.Exists() {
 		local.Enabled = v.Bool()
+	}
+	// Absent means inherit (the rule layering copies the global block first);
+	// an explicit null means "no default", which is how a rule turns the
+	// fallback off for its route.
+	if v := raw.Get("request_priority_default"); v.Exists() {
+		local.RequestPriorityDefault = nil
+		local.RequestPriorityDefaultInvalid = false
+		if v.Type != gjson.Null {
+			local.RequestPriorityDefault = optionalPriority(v)
+			if local.RequestPriorityDefault == nil {
+				// Same contract as a table entry's `priority`: a plain 32-bit
+				// integer or nothing. Never an error -- rejecting the config
+				// is not available at this layer (see parseGlobalConfig).
+				local.RequestPriorityDefaultInvalid = true
+			}
+		}
 	}
 	if v := raw.Get("keys"); v.IsObject() {
 		keys := make(map[string]keyEntry)

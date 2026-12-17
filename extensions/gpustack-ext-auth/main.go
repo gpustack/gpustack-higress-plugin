@@ -68,6 +68,10 @@ var nonEmptyRejectionBody = []byte(`{"error":{"message":"Invalid authentication 
 // is not.
 var warnedGlobalAccessPolicy bool
 
+// warnedRequestPriorityDefault is the once-per-VM guard for the unreadable
+// request_priority_default warning, on the same reasoning.
+var warnedRequestPriorityDefault bool
+
 func main() {}
 
 func init() {
@@ -203,6 +207,13 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		log.Warnf("%s: defaultConfig declared an access_policy and it was ignored; "+
 			"a policy names one route, while the global block is inherited by every one of them",
 			pluginName)
+	}
+	// Same shape, for a default priority that was declared but not readable:
+	// the symptom of the drop is only that the fallback never happens.
+	if config.LocalAuth.RequestPriorityDefaultInvalid && !warnedRequestPriorityDefault {
+		warnedRequestPriorityDefault = true
+		log.Warnf("%s: local_auth.request_priority_default is not a 32-bit integer and was ignored; "+
+			"requests without a priority keep running at the baseline", pluginName)
 	}
 
 	// Drop any client-supplied caller identity before anything else can read it.
@@ -495,10 +506,15 @@ func applyUpstreamRewrites(config PluginConfig, consumer string, id identity, no
 	if consumer != "" {
 		_ = proxywasm.ReplaceHttpRequestHeader(headerConsumer, consumer)
 	}
-	// Written only when the table says so. When it does not, whatever is on
-	// the request is left alone: on the server-authorised path that is the
-	// server's own header, relayed by applyUpstreamHeaders a moment earlier.
-	if priority, ok := requestPriority(config, id, now); ok {
+	// Written only when there is a value to write. The identity's own
+	// priority, when it has one, replaces whatever is on the request. The
+	// configured default does not: on the server-authorised path the
+	// server's own header was relayed by applyUpstreamHeaders a moment
+	// earlier, and it outranks the default -- so the request is read back
+	// first. A client's copy is already gone (removed on the way in), so a
+	// header present here is exactly the server's.
+	_, relayed := proxywasm.GetHttpRequestHeader(headerRequestPriority)
+	if priority, ok := requestPriority(config, id, now, relayed == nil); ok {
 		_ = proxywasm.ReplaceHttpRequestHeader(headerRequestPriority, priority)
 	}
 	for _, name := range config.UpstreamRequest.HeadersToRemove {
@@ -507,20 +523,40 @@ func applyUpstreamRewrites(config PluginConfig, consumer string, id identity, no
 }
 
 // requestPriority renders the caller's inference request priority as the
-// header value ai-proxy consumes, empty when the caller has none.
+// header value ai-proxy consumes, empty when there is none to publish.
 //
-// Pure, so the lookup can be tested without a host. Anonymous callers have no
-// key to carry a priority, and an unresolved caller's priority -- if any --
-// is the server's to publish on its response, not this plugin's to guess.
-func requestPriority(config PluginConfig, id identity, now time.Time) (string, bool) {
-	if id.State != identityResolved || id.Anonymous || !config.LocalAuth.Enabled {
+// Two sources, in order. The caller's own priority, from whichever table
+// entry answers for it. Then `request_priority_default`: the server's
+// default priority class, written for every caller that has no class of
+// its own -- an entry without a priority, a server response without the
+// header, an anonymous caller on a public route. Resolving "this caller
+// has no class, so it runs at the default" is this plugin's job, which is
+// why the fallback lives here and not in ai-proxy: ai-proxy only translates
+// p into each backend's dialect and does not know what a default is.
+//
+// `relayed` says the server already put its own priority header on the
+// request. It outranks the default even when the two differ: the default is
+// what to write when nobody said, not a correction of what the server said.
+//
+// Pure, so the lookup can be tested without a host. Nothing is written
+// while local authentication is off: the fallback is switched off with the
+// rest, so the kill switch still restores the old behaviour whole.
+func requestPriority(config PluginConfig, id identity, now time.Time, relayed bool) (string, bool) {
+	if !config.LocalAuth.Enabled {
 		return "", false
 	}
-	priority, ok := config.LocalAuth.priority(id, now)
-	if !ok {
+	if id.State == identityResolved && !id.Anonymous {
+		if priority, ok := config.LocalAuth.priority(id, now); ok {
+			return strconv.FormatInt(priority, 10), true
+		}
+	}
+	if relayed {
 		return "", false
 	}
-	return strconv.FormatInt(priority, 10), true
+	if priority, ok := config.LocalAuth.priorityDefault(); ok {
+		return strconv.FormatInt(priority, 10), true
+	}
+	return "", false
 }
 
 // resolveIdentity names the caller without leaving the gateway.
