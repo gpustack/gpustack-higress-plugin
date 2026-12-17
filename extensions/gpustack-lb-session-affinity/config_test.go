@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/tidwall/gjson"
@@ -55,8 +56,8 @@ func TestEmptySessionKeysIsInert(t *testing.T) {
 	if c.hasBodySource() {
 		t.Error("empty chain must not report a body source")
 	}
-	if _, key := firstHeaderKey(c); key != "" {
-		t.Errorf("empty chain must not yield a header key, got %q", key)
+	if src, key, needBody := walkSessionHeaders(c.sessionKeys, func(string) (string, bool) { return "", false }); key != "" || needBody {
+		t.Errorf("empty chain must resolve nothing, got (%+v, %q, needBody=%v)", src, key, needBody)
 	}
 }
 
@@ -85,6 +86,105 @@ func TestSessionKeysPreservesOrder(t *testing.T) {
 		if keys[i] != want[i] {
 			t.Errorf("position %d: got %+v, want %+v", i, keys[i], want[i])
 		}
+	}
+}
+
+// The chain is walked in array order with no exception: a bodyKey ahead of a
+// header outranks it (gpustack/gpustack#7219 -- the plugin used to answer
+// from header sources first, so `[{bodyKey}, {header}]` behaved as though
+// the header came first). What the header phase buys is only that a header
+// placed ahead of every body source is answered without buffering.
+func TestChainOrderIsStrict(t *testing.T) {
+	body := []byte(`{"prompt_cache_key":"body-1","other":"other-1"}`)
+	headers := map[string]string{"session-id": "sess-1", "blank": "   "}
+	lookup := func(name string) (string, bool) {
+		v, ok := headers[name]
+		if !ok {
+			return "", false
+		}
+		v = strings.TrimSpace(v)
+		return v, v != ""
+	}
+	bodyKey := keySource{sourceBody, "prompt_cache_key"}
+	header := keySource{sourceHeader, "session-id"}
+
+	chain := func(raw string) []keySource {
+		t.Helper()
+		keys, err := parseSessionKeys(gjson.Parse(`{"sessionKeys":[` + raw + `]}`))
+		if err != nil {
+			t.Fatalf("parseSessionKeys(%s): %v", raw, err)
+		}
+		return keys
+	}
+
+	cases := []struct {
+		name         string
+		keys         []keySource
+		wantSrc      keySource
+		wantKey      string
+		wantNeedBody bool
+	}{
+		// The issue's shape: body first, header second, both present. The
+		// header phase cannot answer; the body phase takes the body key.
+		{"body before header, both present", chain(`{"bodyKey":"prompt_cache_key"},{"header":"session-id"}`), keySource{}, "", true},
+		// A header ahead of the body source is still free: no buffer.
+		{"header before body, both present", chain(`{"header":"session-id"},{"bodyKey":"prompt_cache_key"}`), header, "sess-1", false},
+		{"header absent falls through to body", chain(`{"header":"absent"},{"bodyKey":"prompt_cache_key"}`), keySource{}, "", true},
+		{"blank header falls through to body", chain(`{"header":"blank"},{"bodyKey":"prompt_cache_key"}`), keySource{}, "", true},
+		// A header after the body source can only be judged once the body is
+		// in hand: the header phase must not answer for it.
+		{"header after body waits for the body", chain(`{"bodyKey":"nope"},{"header":"session-id"}`), keySource{}, "", true},
+		{"header-only chain never buffers", chain(`{"header":"absent"},{"header":"session-id"}`), header, "sess-1", false},
+		{"nothing yields", chain(`{"header":"absent"},{"bodyKey":"nope"}`), keySource{}, "", true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			src, key, needBody := walkSessionHeaders(c.keys, lookup)
+			if src != c.wantSrc || key != c.wantKey || needBody != c.wantNeedBody {
+				t.Errorf("header phase = (%+v, %q, needBody=%v), want (%+v, %q, %v)",
+					src, key, needBody, c.wantSrc, c.wantKey, c.wantNeedBody)
+			}
+			// When the header phase already answered, the body phase -- were it
+			// ever reached -- must agree: same chain, same order.
+			if !needBody {
+				if src, key := resolveSessionKey(c.keys, body, lookup); src != c.wantSrc || key != c.wantKey {
+					t.Errorf("body phase = (%+v, %q), want the header phase's (%+v, %q)", src, key, c.wantSrc, c.wantKey)
+				}
+			}
+		})
+	}
+
+	// The body phase outcomes spelled out, since the table above derives them.
+	bodyFirst := chain(`{"bodyKey":"prompt_cache_key"},{"header":"session-id"}`)
+	if src, key := resolveSessionKey(bodyFirst, body, lookup); src != bodyKey || key != "body-1" {
+		t.Errorf("body first: body phase = (%+v, %q), want the body key", src, key)
+	}
+	// Body key absent: the lower-priority header is what is left.
+	if src, key := resolveSessionKey(bodyFirst, []byte(`{}`), lookup); src != header || key != "sess-1" {
+		t.Errorf("body absent: body phase = (%+v, %q), want the header", src, key)
+	}
+	// Header after an unread body source, body absent: the header answers.
+	headerAfter := chain(`{"bodyKey":"nope"},{"header":"session-id"}`)
+	if src, key := resolveSessionKey(headerAfter, body, lookup); src != header || key != "sess-1" {
+		t.Errorf("header after body: body phase = (%+v, %q), want the header", src, key)
+	}
+	// Neither yields: no opinion.
+	if _, key := resolveSessionKey(chain(`{"bodyKey":"nope"}`), body, lookup); key != "" {
+		t.Errorf("nothing yielded but got %q", key)
+	}
+
+	// A body source the request cannot provide -- path outside
+	// enableOnPathSuffix, non-JSON, no body -- is a miss, and the headers
+	// after it still decide. Skipping outright would lose the session.
+	headerAfterBody := chain(`{"bodyKey":"prompt_cache_key"},{"header":"session-id"}`)
+	if src, key := firstSessionHeader(headerAfterBody, lookup); src != header || key != "sess-1" {
+		t.Errorf("body unavailable: header phase = (%+v, %q), want the header after the body key", src, key)
+	}
+	if src, key := resolveSessionKey(headerAfterBody, nil, lookup); src != header || key != "sess-1" {
+		t.Errorf("empty body: body phase = (%+v, %q), want the header after the body key", src, key)
+	}
+	if _, key := firstSessionHeader(chain(`{"header":"absent"}`), lookup); key != "" {
+		t.Errorf("no header yielded but got %q", key)
 	}
 }
 

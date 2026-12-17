@@ -82,18 +82,24 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 		return skip(ctx)
 	}
 
-	// **Header sources take precedence over body sources as a group**,
-	// regardless of their relative position in sessionKeys. Reading a header
-	// is free, whereas every body source requires stopping iteration to buffer
-	// the body; buffering first and only then discovering that a header was
-	// available all along is a pure loss. Order among the headers, and among
-	// the body keys, still follows the array strictly.
-	if src, key := firstHeaderKey(config); key != "" {
+	// The chain is walked in **array order, strictly** -- that is the field's
+	// entire meaning, and gpustack's UI lets the operator arrange it. A header
+	// source ahead of every body source is answered here for free; the first
+	// body source stops the walk, because everything after it can only be
+	// judged once the body is buffered -- including a header that follows it.
+	// A header-only chain still never buffers.
+	//
+	// This used to consult header sources as a group before body sources,
+	// regardless of position, to save a buffer. It made `[{bodyKey},
+	// {header}]` behave as `[{header}, {bodyKey}]`, i.e. the configured order
+	// was silently ignored (gpustack/gpustack#7219).
+	src, key, needBody := walkSessionHeaders(config.sessionKeys, headerLookup)
+	if key != "" {
 		publish(set, config, key, src)
 		return skip(ctx)
 	}
 
-	// With no body source there is nothing further to do.
+	// With no body source left to judge there is nothing further to do.
 	//
 	// ctx.HasRequestBody() is part of the gate, not an optimisation: it reports
 	// whether end_of_stream already arrived on the headers. If it did, Envoy
@@ -103,7 +109,18 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 	// `content-type: application/json` on a /responses or /messages path passes
 	// both of bodyLookupApplies' gates. The finisher checks the same thing
 	// before it stops iteration to buffer.
-	if !config.hasBodySource() || !ctx.HasRequestBody() || !bodyLookupApplies(config) {
+	if !needBody || !ctx.HasRequestBody() || !bodyLookupApplies(config) {
+		// A body source that cannot be read is a miss, the same as a body key
+		// that is absent: the chain falls through to the headers after it.
+		// Skipping outright here would drop a lower-priority header that is
+		// present -- `[{bodyKey}, {header}]` on /chat/completions, on a
+		// non-JSON request, on a bodyless one -- which is a session silently
+		// losing its affinity, and a regression from reading headers first.
+		if needBody {
+			if src, key := firstSessionHeader(config.sessionKeys, headerLookup); key != "" {
+				publish(set, config, key, src)
+			}
+		}
 		return skip(ctx)
 	}
 	// The buffer limit has to be raised **here**, not left to the finisher.
@@ -125,9 +142,10 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 }
 
 func onHttpRequestBody(ctx wrapper.HttpContext, config Config, body []byte) types.Action {
-	if len(body) == 0 || !config.hasBodySource() {
-		return types.ActionContinue
-	}
+	// Only reached when the header phase stopped iteration, i.e. the first
+	// body source in the chain is still in play. The body may still turn out
+	// to be empty or to lack the key: the walk below then falls through to
+	// the headers after that source, which is what the chain order says.
 	// The candidate set was read once in the header phase, and has to be read
 	// again here: the whole body buffering sits in between, and stashing it on
 	// the HttpContext would only keep a second copy of the same JSON.
@@ -136,34 +154,82 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config Config, body []byte) type
 		return types.ActionContinue
 	}
 
-	for _, src := range config.sessionKeys {
-		if src.isHeader() {
-			continue
-		}
-		if key := sessionKeyFromBody(body, src.name); key != "" {
-			publish(set, config, key, src)
-			return types.ActionContinue
-		}
+	src, key := resolveSessionKey(config.sessionKeys, body, headerLookup)
+	if key != "" {
+		publish(set, config, key, src)
 	}
 	return types.ActionContinue
 }
 
-// firstHeaderKey returns the first header source that yields a value, in array
-// order.
-func firstHeaderKey(config Config) (keySource, string) {
-	for _, src := range config.sessionKeys {
-		if !src.isHeader() {
+// walkSessionHeaders resolves as much of the chain as the header phase can,
+// in array order.
+//
+// Reports the source and key when a header source yielded one; `needBody`
+// when the walk stopped at a body source that has not been read yet. A
+// header source that is absent or blank is passed over exactly like a body
+// key that is absent -- the chain falls through to the next link.
+//
+// Pure, so the order is unit-testable without a host: `lookup` is the
+// header read.
+func walkSessionHeaders(keys []keySource, lookup func(string) (string, bool)) (src keySource, key string, needBody bool) {
+	for _, k := range keys {
+		if !k.isHeader() {
+			return keySource{}, "", true
+		}
+		if v, ok := lookup(k.name); ok {
+			return k, v, false
+		}
+	}
+	return keySource{}, "", false
+}
+
+// resolveSessionKey walks the whole chain in array order with the body in
+// hand: header sources are re-read (they are still on the request), body
+// sources read from `body`, and the first link to yield a value wins.
+//
+// Pure for the same reason as walkSessionHeaders.
+func resolveSessionKey(keys []keySource, body []byte, lookup func(string) (string, bool)) (keySource, string) {
+	for _, k := range keys {
+		if k.isHeader() {
+			if v, ok := lookup(k.name); ok {
+				return k, v
+			}
 			continue
 		}
-		v, err := proxywasm.GetHttpRequestHeader(src.name)
-		if err != nil {
-			continue
-		}
-		if v = strings.TrimSpace(v); v != "" {
-			return src, v
+		if v := sessionKeyFromBody(body, k.name); v != "" {
+			return k, v
 		}
 	}
 	return keySource{}, ""
+}
+
+// firstSessionHeader is the first header source in array order that yields a
+// value. Used when the walk stopped at a body source the request cannot
+// provide: every body source is then a miss, so the headers decide.
+//
+// Pure for the same reason as walkSessionHeaders.
+func firstSessionHeader(keys []keySource, lookup func(string) (string, bool)) (keySource, string) {
+	for _, k := range keys {
+		if !k.isHeader() {
+			continue
+		}
+		if v, ok := lookup(k.name); ok {
+			return k, v
+		}
+	}
+	return keySource{}, ""
+}
+
+// headerLookup is the header read the walks are given: the host call plus
+// the blank check. Absent and blank are the same thing to the chain -- a
+// header set to whitespace carries no session.
+func headerLookup(name string) (string, bool) {
+	v, err := proxywasm.GetHttpRequestHeader(name)
+	if err != nil {
+		return "", false
+	}
+	v = strings.TrimSpace(v)
+	return v, v != ""
 }
 
 // skip is the common "no opinion this time" tail.

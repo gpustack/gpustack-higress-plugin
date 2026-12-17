@@ -92,16 +92,35 @@ Order is precedence, the same convention as the array order of
 > community edition a large share of that benefit with zero tokenization and no
 > extra dependency.
 
-### Header sources take precedence over body sources as a group
+### Order is array order, with no exception
 
-Regardless of their relative position in `sessionKeys`. Reading a header is
-free, whereas every body source requires stopping iteration to buffer the body;
-strictly following array order, buffering the body first and only then
-discovering that a header was available all along, is a pure loss.
+`sessionKeys` is an ordered chain and the first link to yield a value wins,
+wherever it sits. A `bodyKey` placed before a `header` outranks that header.
 
-**Order among the headers, and among the body keys, still follows the array
-strictly.** With header sources only, iteration is never stopped and no body is
-ever buffered.
+The two phases of a request split the walk. In the header phase the chain is
+read up to the **first body source**: a header ahead of it that yields is
+answered at once, with no body ever buffered; the first body source stops the
+walk and the body is buffered, because every link after it -- a later body
+key, or a header that follows it -- can only be judged once the body is in
+hand. In the body phase the whole chain is walked in order with both sources
+available.
+
+A body source the request cannot provide -- a path outside
+`enableOnPathSuffix`, a non-JSON body, no body at all, or an empty one -- is
+a miss like an absent key, and the links after it still decide. `[{bodyKey},
+{header}]` on `/chat/completions` therefore keeps its header-based affinity;
+it does not silently lose stickiness for having put the body key first.
+
+So the cost of body sources is paid only when the chain actually asks for
+it: a header-only chain never buffers, and a chain whose yielding header is
+ahead of every body source does not either. Putting a `bodyKey` first is a
+statement that the body key outranks the headers, and it is honoured at the
+price of a buffer on the paths in `enableOnPathSuffix`.
+
+> Earlier builds consulted header sources as a group before body sources
+> regardless of position, to save that buffer. That made `[{bodyKey},
+> {header}]` behave as `[{header}, {bodyKey}]` -- the configured order was
+> silently ignored (gpustack/gpustack#7219).
 
 **There is no `hash` algorithm switch.** The design once specified
 `hash: rendezvous`, but that field has exactly one correct value -- `hash % N`
@@ -294,10 +313,14 @@ share), distribution evenness (the mixer's guard), the separator, the output
 being rank decay rather than the raw hash, the owner's advantage being
 independent of the candidate count, rank determinism, the raw hash's 53-bit
 precision, `weight`'s default and guards, the candidate chain's order
-preservation and validation, header name lowercasing (while the body path is
+preservation and validation, that the chain is walked in **array order with
+no exception** (a `bodyKey` before a `header` outranks it; a header ahead of
+every body source is answered without buffering), header name lowercasing
+(while the body path is
 **not** lowercased -- gjson paths are case-sensitive), and the type checking and
 nested paths of session key extraction.
 
-`parseSessionKeys` / `matchPathSuffix` are pure functions split out of the paths
-that need host calls -- host ABI calls panic outside a wasm host, so the
-decision logic could not be unit-tested while buried in there.
+`walkSessionHeaders` / `resolveSessionKey` / `parseSessionKeys` /
+`matchPathSuffix` are pure functions split out of the paths that need host
+calls -- host ABI calls panic outside a wasm host, so the decision logic
+could not be unit-tested while buried in there.
