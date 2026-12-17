@@ -76,9 +76,9 @@ type Config struct {
 	// source configurable, the other kind of client silently gets no
 	// stickiness.
 	//
-	// Order is priority, with one exception: header sources are consulted
-	// before body sources as a group, because reading a header is free (see
-	// onHttpRequestHeaders).
+	// Order is priority, with no exception. A bodyKey placed before a header
+	// outranks it, and that order is honoured at the cost of buffering the
+	// body; see walkSessionHeaders.
 	sessionKeys []keySource
 
 	// enableOnPathSuffix only matters for body sources -- header sources never
