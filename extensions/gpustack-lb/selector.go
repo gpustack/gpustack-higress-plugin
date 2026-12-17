@@ -124,8 +124,21 @@ func weightedSpillOrder(cands []Candidate, reqID string, first *Candidate) []Can
 		buckets[b] = append(buckets[b], c)
 	}
 	drawAll := func(pool []Candidate, bucket int) {
+		// The total is maintained across draws rather than rescanned: the
+		// walk is O(n^2) in the bucket's size in the worst case, and n is
+		// the number of targets on one route (single digits), so a sort-based
+		// permutation would cost more per element than it saves.
+		var total int64
+		for i := range pool {
+			if w := weightOf(&pool[i]); w > 0 {
+				total += w
+			}
+		}
 		for step := 0; len(pool) > 0; step++ {
-			idx := weightedDraw(pool, reqID, bucket, step)
+			idx := weightedDraw(pool, total, reqID, bucket, step)
+			if w := weightOf(&pool[idx]); w > 0 {
+				total -= w
+			}
 			out = append(out, pool[idx])
 			pool = append(pool[:idx], pool[idx+1:]...)
 		}
@@ -133,9 +146,11 @@ func weightedSpillOrder(cands []Candidate, reqID string, first *Candidate) []Can
 	for b := range buckets {
 		drawAll(buckets[b], b)
 	}
-	// Nothing carries a positive weight: the winner came from the uniform
-	// branch of selectWeighted, so the rest is uniform too.
-	if len(buckets[0])+len(buckets[1])+len(buckets[2])+len(buckets[3]) == 0 {
+	// Every weight is zero **including the winner's**: the winner came from
+	// the uniform branch of selectWeighted, so the tail is uniform too. A
+	// weighted winner with zero-weight peers is not that case -- the peers
+	// keep their published order.
+	if weightOf(first) <= 0 && len(buckets[0])+len(buckets[1])+len(buckets[2])+len(buckets[3]) == 0 {
 		drawAll(tail, 4)
 		return out
 	}
@@ -152,15 +167,10 @@ func snapshotAtCap(c Candidate) bool {
 
 // weightedDraw picks one candidate out of pool by a hash of the request id,
 // the bucket and the draw index -- deterministic for a retried request, like
-// selectWeighted's winner. Candidates without a positive weight are never
-// drawn (the caller keeps them out of the pool).
-func weightedDraw(pool []Candidate, reqID string, bucket, step int) int {
-	var total int64
-	for i := range pool {
-		if w := weightOf(&pool[i]); w > 0 {
-			total += w // parseLB rejects a set whose weights overflow int64
-		}
-	}
+// selectWeighted's winner. total is the pool's positive-weight sum, maintained
+// by the caller across draws (0 means the pool is uniform). Candidates
+// without a positive weight are never drawn unless the whole pool is.
+func weightedDraw(pool []Candidate, total int64, reqID string, bucket, step int) int {
 	if total <= 0 {
 		return int(drawHash(reqID, bucket, step) % uint64(len(pool))) // uniform
 	}

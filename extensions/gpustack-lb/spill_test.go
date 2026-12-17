@@ -202,6 +202,23 @@ func TestWeightedSpillDrawsAreUncorrelatedAcrossSteps(t *testing.T) {
 	}
 }
 
+// A weighted winner with only zero-weight peers: the peers are not an
+// "all-zero set" (the winner carries the weight), so they keep their
+// published order rather than being shuffled by the uniform branch.
+func TestWeightedSpillWeightedWinnerKeepsZeroTailInOrder(t *testing.T) {
+	set := CandidateSet{Candidates: []Candidate{
+		{Cluster: "a", Weight: weight(1)},
+		{Cluster: "z", Weight: weight(0)},
+		{Cluster: "z2", Weight: weight(0)},
+	}}
+	for i := 0; i < 500; i++ {
+		reqID := "req-" + strconv.Itoa(i)
+		if got := candidateNames(reserveOrder(set, &set.Candidates[0], nil, reqID)); !equal(got, []string{"a", "z", "z2"}) {
+			t.Fatalf("req %s: order = %v, want [a z z2] in published order", reqID, got)
+		}
+	}
+}
+
 // Deterministic for a retried request, deduplicated by Key, and it does not
 // mutate the published candidate set.
 func TestWeightedSpillDeterministicAndNonMutating(t *testing.T) {
