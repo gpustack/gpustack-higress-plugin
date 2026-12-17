@@ -456,6 +456,86 @@ func TestRejectedMarkerIsReported(t *testing.T) {
 	}
 }
 
+// On a fallback pass the marker is the only tier that can succeed, so a marker
+// of ours that has expired leaves the caller unnameable. That case is told
+// apart from every other rejected marker: the server's own marker also fails
+// verification here yet may still be accepted by the server, while an expired
+// one of ours can be honoured by nobody, and the request path refuses the pass
+// on that flag instead of sending the server a credential it will reject
+// (gpustack/gpustack#7177).
+func TestExpiredMarkerIsReportedApart(t *testing.T) {
+	config := markerTestConfig()
+	// The shape of a redirect pass: ai-proxy has replaced the client key.
+	headers := func(marker string) [][2]string {
+		return [][2]string{
+			{"x-gpustack-auth-cache", marker},
+			{"x-higress-llm-model", "my-org/qwen3-8b"},
+			{"authorization", "Bearer gpustack_sysaksysaksysak_" + vectorSecret},
+		}
+	}
+	atExpiry := time.Unix(vectorMarkerExp, 0)
+
+	t.Run("expired marker of ours on the fallback pass", func(t *testing.T) {
+		id := resolveIdentity(config, headers(vectorMarkerToken), vectorMarkerConn, atExpiry)
+		if !id.MarkerExpired {
+			t.Error("an expired marker with this plugin's signature was not reported as expired")
+		}
+		if !id.MarkerRejected {
+			t.Error("an expired marker must also count as rejected")
+		}
+		if id.State != identityUnresolved {
+			t.Errorf("state = %v, want unresolved: the replaced credential must not name anyone", id.State)
+		}
+	})
+
+	t.Run("one second earlier it resolves", func(t *testing.T) {
+		id := resolveIdentity(config, headers(vectorMarkerToken), vectorMarkerConn, atExpiry.Add(-time.Second))
+		if id.State != identityResolved || id.MarkerExpired {
+			t.Errorf("a marker one second before expiry did not resolve: %+v", id)
+		}
+	})
+
+	t.Run("the server's marker is not reported as expired", func(t *testing.T) {
+		wrongKey, err := signMarker([]byte(strings.Repeat("0", 64)), vectorMarkerClaims, markerNow().Add(-time.Hour))
+		if err != nil {
+			t.Fatalf("signMarker: %v", err)
+		}
+		id := resolveIdentity(config, headers(wrongKey), vectorMarkerConn, markerNow())
+		if id.MarkerExpired || !id.MarkerRejected {
+			t.Errorf("a marker this plugin cannot verify was reported as expired: %+v", id)
+		}
+	})
+
+	t.Run("a missing exp counts as expired", func(t *testing.T) {
+		noExp, err := signMarker([]byte(vectorMarkerKey), vectorMarkerClaims, time.Unix(0, 0))
+		if err != nil {
+			t.Fatalf("signMarker: %v", err)
+		}
+		if id := resolveIdentity(config, headers(noExp), vectorMarkerConn, markerNow()); !id.MarkerExpired {
+			t.Error("a marker without exp was not reported as expired")
+		}
+	})
+
+	t.Run("a live credential still names the caller", func(t *testing.T) {
+		// Not a fallback pass then: the client's key is still on the request.
+		// The lower tier wins and the flag is ignored by the request path.
+		h := headers(vectorMarkerToken)
+		h[2] = [2]string{"authorization", "Bearer gpustack_3192253c1f4a9b7e_" + vectorSecret}
+		id := resolveIdentity(config, h, vectorMarkerConn, atExpiry)
+		if id.State != identityResolved || id.Source != sourceKeys {
+			t.Errorf("a live key beside an expired marker did not name the caller: %+v", id)
+		}
+	})
+
+	t.Run("no signing key means nothing is ours", func(t *testing.T) {
+		config := markerTestConfig()
+		config.AuthCache.SigningKey = nil
+		if id := resolveIdentity(config, headers(vectorMarkerToken), vectorMarkerConn, atExpiry); id.MarkerExpired {
+			t.Error("a marker was called ours without a key to verify it against")
+		}
+	})
+}
+
 // Nothing strips a client-supplied copy of the marker header, and the marker
 // travels on the *upstream* request -- so whoever receives those requests (a
 // worker, an APM, a third-party provider) gets a fresh bearer for the caller

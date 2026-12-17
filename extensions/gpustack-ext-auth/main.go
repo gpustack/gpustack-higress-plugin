@@ -54,7 +54,15 @@ const (
 	detailUnauthorized = "gpustack-ext-auth.unauthorized"
 	detailBadSecret    = "gpustack-ext-auth.local_secret_mismatch"
 	detailNotReady     = "gpustack-ext-auth.authz_not_configured"
+	// detailFallbackMarkerExpired is the redirect pass refused because its
+	// marker had expired: distinct from unauthorized so that a valid API key
+	// is never read as the cause (gpustack/gpustack#7177).
+	detailFallbackMarkerExpired = "gpustack-ext-auth.fallback_marker_expired"
 )
+
+// expiredMarkerBody is the refusal body for detailFallbackMarkerExpired, in the
+// server's own error shape so a client parses it the same way.
+var expiredMarkerBody = []byte(`{"code":503,"reason":"Service Unavailable","message":"the fallback could not re-establish the caller: the request outlived its auth marker"}`)
 
 // nonEmptyRejectionBody is substituted when a rejection would otherwise carry
 // no body at all. Envoy's local-reply path treats headers-plus-end_stream with
@@ -160,6 +168,15 @@ type identity struct {
 	// between two gateway pods.
 	MarkerRejected bool
 
+	// MarkerExpired records that the marker on the request carries this
+	// plugin's own signature and is past its `exp`. Narrower than
+	// MarkerRejected on purpose: a marker that merely failed to verify may
+	// be the server's, which the server can still accept, while one this
+	// plugin signed and that has expired can be honoured by nobody. Read on
+	// the request path to refuse the pass explicitly instead of sending the
+	// server a credential it will reject (gpustack/gpustack#7177).
+	MarkerExpired bool
+
 	// DigestUnusable records that a key entry matched but carried a digest
 	// this build cannot check. Reported rather than logged in place so that
 	// resolveIdentity stays free of host calls: wasm-go's log package
@@ -258,6 +275,33 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	if id.MarkerRejected {
 		log.Debugf("%s: an auth marker was present but did not verify; falling back to the credential",
 			pluginName)
+	}
+	// A marker this plugin signed, now expired, with nothing left to name
+	// the caller from. Only a redirect pass can get here: the marker rides
+	// the upstream request and never reaches the client, so this is the
+	// request's second pass, by which time ai-proxy has replaced
+	// `Authorization` and no tier below the marker can succeed. Forwarding to
+	// the server would send it the provider credential and bring back a 401
+	// for a client whose API key is perfectly valid -- the wrong verdict, and
+	// a misleading one. Refuse here, with a status that says what failed.
+	//
+	// Not extended to a public route, where the caller need not be named:
+	// the server lets an unrecognised credential through, and this plugin
+	// must not be stricter than the route's own policy. And gated on the
+	// redirect marker, so a first-pass request that merely carries a stale
+	// marker -- a replayed one, beside a cookie or a key the tables have not
+	// seen -- still goes to the server as before. The marker is an ordinary
+	// request header; a client that sets it only earns this refusal for its
+	// own request.
+	//
+	// The refusal is the intended outcome rather than a gap. See markerTTL
+	// for why the marker is not made to live as long as a stalled request.
+	if id.MarkerExpired && id.State == identityUnresolved && config.AccessPolicy != accessPolicyPublic &&
+		extractHeader(requestHeaders, headerFallbackFrom) != "" {
+		log.Warnf("%s: %s: fallback pass presented an auth marker past its expiry; refusing the redirect",
+			pluginName, routeName)
+		_ = sendResponse(http.StatusServiceUnavailable, detailFallbackMarkerExpired, nil, expiredMarkerBody)
+		return types.ActionPause
 	}
 	if id.DigestUnusable {
 		log.Warnf("%s: unusable secret_key_digest for access key %s; deferring to the server",
@@ -585,9 +629,21 @@ func resolveIdentityTiers(config PluginConfig, requestHeaders [][2]string, conn 
 	if !config.LocalAuth.Enabled {
 		return identity{State: identityUnresolved}
 	}
-	if id, ok := resolveFromMarker(config, requestHeaders, conn, now); ok {
-		return id
+	marker, ok := resolveFromMarker(config, requestHeaders, conn, now)
+	if ok {
+		return marker
 	}
+	id := resolveBelowMarker(config, requestHeaders, now)
+	// Carried onto whatever the lower tiers decided. When one of them names
+	// the caller the flag is ignored; when none does it is what tells the
+	// request path that the pass could have been resolved had the marker
+	// still been live.
+	id.MarkerExpired = marker.MarkerExpired
+	return id
+}
+
+// resolveBelowMarker is every tier that reads a credential.
+func resolveBelowMarker(config PluginConfig, requestHeaders [][2]string, now time.Time) identity {
 	// Tiers 1 and 2 read the API key, and the server would not have. Its
 	// authenticate_request is an if/elif chain -- basic, then cookie, then
 	// bearer / x-api-key -- so whenever one of the first two is present the
@@ -710,10 +766,17 @@ func resolveFromMarker(config PluginConfig, requestHeaders [][2]string, conn str
 	if raw == "" {
 		return identity{}, false
 	}
-	claims, ok := verifyMarker(config.AuthCache.SigningKey, raw, now)
-	if !ok {
+	signed, ours := decodeSignedMarker(config.AuthCache.SigningKey, raw, now)
+	if !ours {
 		return identity{}, false
 	}
+	// An expired marker of ours is reported as such, so the request path
+	// can refuse the pass outright; anything else -- not ours, bad
+	// signature, malformed -- stays an unnamed miss like a missing one.
+	if signed.Expired {
+		return identity{MarkerExpired: true}, false
+	}
+	claims := signed.Data
 	if claims.Model == "" || claims.Model != extractHeader(requestHeaders, headerLLMModel) {
 		return identity{}, false
 	}
