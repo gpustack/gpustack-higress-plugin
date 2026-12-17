@@ -51,6 +51,7 @@ make -C extensions fetch-all-remote               # Fetch all remote plugins fro
 ```bash
 make test                                          # Run all Go plugin tests
 make -C extensions test PLUGIN_NAME=<name>         # Test single plugin (go test -v ./...)
+make -C extensions test-local PLUGIN_NAME=gpustack-ai-proxy  # Only the fork's GPUStack-local tests (~1 min vs ~5.5 min); full run before push, CI runs it
 make -C extensions test-all                        # Test all plugins (stops on first failure)
 ```
 

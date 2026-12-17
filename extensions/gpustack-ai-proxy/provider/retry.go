@@ -159,6 +159,10 @@ func (c *ProviderConfig) sendRetryRequest(
 	// body predates the sglang overwrite, so the caller's priority has to be
 	// put back after the transform (gpustack/gpustack#6739).
 	modifiedHeaders, modifiedBody = c.applyRequestPriorityRetry(ctx, modifiedHeaders, modifiedBody)
+	// GPUStack-local: for the same reason the saved body predates the engine
+	// payload dialect normalization (provider/payload_dialect.go); the
+	// conversion is idempotent by shape, so re-applying it is blind.
+	modifiedBody = c.reapplyEngineDialect(apiName, modifiedBody)
 
 	err = retryClient.Post(generateUrl(modifiedHeaders), util.HeaderToSlice(modifiedHeaders), modifiedBody,
 		func(statusCode int, responseHeaders http.Header, responseBody []byte) {

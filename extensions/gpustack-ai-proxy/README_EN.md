@@ -31,11 +31,12 @@ description: Reference for configuring the AI Proxy plugin
 >   configuration.
 > - Added the `toolCallValidation` structural tool/tool_calls pairing check on the Chat
 >   Completions request path, off by default (see gpustack/gpustack#6210).
-> - Added `requestPrioritySource` / `requestPriorityTarget`: translate the caller's
+> - Added `requestPrioritySource` / `engine` / `requestPriority`: translate the caller's
 >   inference request priority written by `gpustack-ext-auth` into the backend's scheduling
 >   input -- for vLLM header `x-vllm-priority = -p` plus the same body member (its pooling
->   endpoints read the body only), for SGLang body `priority = p`, nothing for any other
->   provider (see gpustack/gpustack#6739).
+>   endpoints read the body only); `auto` takes the direction from `engine`
+>   (SGLang: body `priority = p`), nothing for any other provider
+>   (see gpustack/gpustack#6739). `requestPriorityTarget` is no longer read.
 > - Added `cohere/v1/rerank` → `/compatible-api/v1/reranks` to the qwen provider's default
 >   capabilities in compatible mode (`qwenEnableCompatible: true`, GPUStack's default): an
 >   inbound Cohere-style `/v1/rerank` (the standard spelling used by the GPUStack UI,
@@ -102,8 +103,9 @@ Plugin execution priority: `100`
 |------------|--------|------|-----|------------------|
 | `provider` | object | Required   | -   | Configures information for the target AI service provider |
 | `toolCallValidation` | string | Optional | `off` | Structural `tool` / `tool_calls` pairing validation on the Chat Completions request path. `off` (the default) disables it entirely; `strict` rejects a malformed request with 400. See [Tool / tool_calls pairing validation](#tool--tool_calls-pairing-validation). |
-| `requestPrioritySource` | string | Optional | `x-gpustack-request-priority` | Request header carrying the caller's inference request priority (written by `gpustack-ext-auth`): a non-negative integer, larger = more urgent, absent = 0. Removed from the upstream request once read; whether and how it is translated is decided per provider by `requestPriorityTarget`. See [Request priority](#request-priority). |
-| `provider[].requestPriorityTarget` | string | Optional | - | Which backend the provider fronts, hence how the priority is delivered: `vllm` (header `x-vllm-priority = -p` and body `priority = -p`), `sglang` (body `priority = p`), unset (nothing). Rendered by GPUStack per model. See [Request priority](#request-priority). |
+| `requestPrioritySource` | string | Optional | `x-gpustack-request-priority` | Request header carrying the caller's inference request priority (written by `gpustack-ext-auth`): a non-negative integer, larger = more urgent, absent = 0. Removed from the upstream request once read; whether and how it is translated is decided per provider by `requestPriority` (default `auto`: the `engine`'s direction). See [Request priority](#request-priority). |
+| `provider[].engine` | string | Optional | unset | The self-hosted engine behind the provider: `vllm`, `sglang`. Rendered by GPUStack per model backend. Decides the direction when `requestPriority` is left on `auto`, and is the key for normalising the multimodal `/v1/embeddings`, `/v1/rerank` and `/v2/rerank` bodies to the engine's own dialect (vLLM and SGLang are incompatible); text-only bodies pass through. See [Request priority](#request-priority). |
+| `provider[].requestPriority` | string | Optional | `auto` | Which direction the engine schedules the caller's priority by: `auto` (the `engine`'s direction: small value first for `vllm`, large value first for `sglang`, nothing without an `engine`), `lvf` (body `priority = p`), `svf` (header `x-vllm-priority = -p` and body `priority = -p`), `off`. Rendered by GPUStack from the Model's setting. See [Request priority](#request-priority). |
 
 **Details for the `provider` configuration fields:**
 
@@ -499,32 +501,47 @@ more than running the check in its default mode.
 
 Translates the caller's inference request priority -- resolved per user / API
 key by `gpustack-ext-auth` and written as a request header -- into the
-scheduling input of the backend behind the active provider
-(gpustack/gpustack#6739). Two flat keys:
+scheduling input of the engine behind the active provider
+(gpustack/gpustack#6739). Three flat keys, one question each:
 
-| Key | Lives in | Meaning |
-| --- | --- | --- |
-| `requestPrioritySource` | top level of `defaultConfig`, inherited by matchRules that do not set it | Header carrying the priority, `x-gpustack-request-priority` by default. Non-negative integer, **larger = more urgent**; a request without it counts as `0`. The header is removed once read and never reaches an upstream |
-| `requestPriorityTarget` | each `provider` entry | Which backend the provider fronts: `vllm`, `sglang`, or unset (do nothing). Rendered by GPUStack per model |
-
-### The two backends
-
-| `requestPriorityTarget` | Written to | Value | Why |
+| Key | Lives in | Question it answers | Values |
 | --- | --- | --- | --- |
-| `vllm` | header `x-vllm-priority`, and top-level body `priority` | `-p` | vLLM schedules the **lower** value first. Its generation endpoints read the header (which overrides a body `priority`) but its pooling endpoints (`/v1/embeddings`) read the body only, so both are written on every request, `0` included, and a client-supplied body value is neutralised either way |
-| `sglang` | top-level body `priority` | `p` | SGLang schedules the **higher** value first and has no priority header |
-| unset / invalid | nothing | - | An invalid value logs one ERROR and behaves as unset -- not a config error, for the same reason as `toolCallValidation` |
+| `requestPrioritySource` | top level of `defaultConfig`, inherited by matchRules that do not set it | Which header carries the priority | Default `x-gpustack-request-priority`. A 32-bit integer, `0` the baseline, negative below it, **larger = more urgent**; a request without it counts as `0`. The header is removed once read and never reaches an upstream |
+| `engine` | each `provider` entry | Which engine is behind it | `vllm`, `sglang`, unset = not declared. Rendered by GPUStack per model backend. Anything that has to be decided by the engine rather than by the protocol keys off it |
+| `requestPriority` | each `provider` entry | Which direction the engine **schedules by** | `auto` (default): the engine's own direction -- small value first for `vllm`, large value first for `sglang`, nothing without an `engine`; `lvf` (LargeValueFirst); `svf` (SmallValueFirst); `off`. Rendered by GPUStack from the Model's setting, one to one with its `AUTO / INCREASE / DECREASE / OFF` |
 
-The same `p` yields the same ordering on both backends; only the sign differs.
-`0` lands on each backend's own baseline, level with traffic that never passed
-through the gateway. Do **not** run SGLang with
-`--schedule-low-priority-values-first`: it flips the direction and turns the
-most urgent caller into the least.
+### The two directions
+
+| Direction | Written to | Value | Why |
+| --- | --- | --- | --- |
+| `svf` (small value first) | header `x-vllm-priority`, and top-level body `priority` | `-p` | vLLM schedules the **lower** value first. Its generation endpoints read the header (which overrides a body `priority`) but its pooling endpoints (`/v1/embeddings`) read the body only, so both are written on every request, `0` included, and a client-supplied body value is neutralised either way |
+| `lvf` (large value first) | top-level body `priority` | `p` | SGLang schedules the **higher** value first and has no priority header |
+| none (`off`, or `auto` without an `engine`) | nothing | - | An invalid value logs one ERROR and behaves as `off` / unset -- not a config error, for the same reason as `toolCallValidation` |
+
+The same `p` yields the same ordering under both directions; only the sign
+differs. `0` lands on the engine's own baseline, level with traffic that never
+passed through the gateway.
+
+The direction and the engine are two different facts. An SGLang started with
+`--schedule-low-priority-values-first` schedules the small value first: it is
+still `engine: sglang`, with `requestPriority: svf` (the extra
+`x-vllm-priority` header is one it does not read). An explicit `lvf` / `svf`
+always wins over `engine`; left on `auto`, such a deployment turns its most
+urgent caller into its least.
+
+Example: an interactive application at `p = 20`, ordinary users without a
+priority, a background job at `p = 5`.
+
+| Caller | vLLM receives (svf) | SGLang receives (lvf) |
+| --- | --- | --- |
+| Interactive application | `x-vllm-priority: -20` | `"priority": 20` |
+| Background job | `x-vllm-priority: -5` | `"priority": 5` |
+| Ordinary user | `x-vllm-priority: 0` | `"priority": 0` (written explicitly: SGLang treats an absent value as the lowest, not the baseline) |
 
 ### Where it applies
 
-- The vLLM header is written in the request-headers phase and is protocol-independent.
-- The body member (both targets) is written into the **final** body, after any
+- The `svf` header is written in the request-headers phase and is protocol-independent.
+- The body member (both directions) is written into the **final** body, after any
   protocol conversion (Claude → OpenAI rebuilds the body), after `provider.context`
   inserts its system message (which rebuilds the body again), and again on
   `retryOnFailure` (which replays the pre-phase body and rebuilds the headers,
@@ -538,35 +555,51 @@ most urgent caller into the least.
   that decides that recognises `application/json` case-insensitively and
   `application/*+json`; otherwise `Content-Type: Application/JSON` would be a
   way around the overwrite.
-- vLLM's `/v1/score`, `/v1/rerank` and `/v1/classify` are not classified by
-  this plugin and are passed through; the priority does not apply to them.
-- **SGLang's native Anthropic endpoint (`/v1/messages`) has no `priority`
-  field**: with `native_anthropic_api` on the Model, a Claude request passes
-  through verbatim and the priority silently does not apply; turning the flag
-  off lets ai-proxy convert to OpenAI, where it does.
-- Whether the value takes part in scheduling at all depends on the backend's
+- `/v1/rerank` and `/v2/rerank` carry no priority member (the engine's rerank
+  request has none), and `/v1/score` and `/v1/classify` are not classified by
+  this plugin and pass through: the priority does not apply to any of them.
+- **A Claude request passed through natively (`/v1/messages`: the provider
+  entry's `upstreamProtocols` lists `anthropic` or is absent) has no `priority`
+  field**: the body member is not written and the priority silently does not
+  apply; the `svf` header is still written. Declaring
+  `upstreamProtocols: ["openai"]` on the entry converts to OpenAI, where it
+  does apply.
+- Whether the value takes part in scheduling at all depends on the engine's
   own flags: vLLM needs `--scheduling-policy priority`, SGLang
   `--enable-priority-scheduling`. Without them vLLM rejects a non-zero value
   and SGLang ignores it.
 - The source header is produced by `gpustack-ext-auth`, which also strips any
   client-supplied copy; this plugin trusts it, but bounds it to a non-negative
-  32-bit integer (what vLLM validates) — a malformed value, including one
+  32-bit integer (what vLLM validates) -- a malformed value, including one
   beyond that range, logs one WARN **per VM** (the value is client-influenced,
   so it is not part of the warn-once key) and is treated as `0` rather than
   failing the request.
 
+### Configuration example
+
 ```yaml
 requestPrioritySource: x-gpustack-request-priority   # the default when omitted
 providers:
-  - id: model-42            # vLLM-backed model
-    type: openai
-    requestPriorityTarget: vllm
+  - id: model-42            # vLLM-backed model: engine alone is enough
+    type: gpustack-model
+    engine: vllm
   - id: model-43            # SGLang-backed model
-    type: openai
-    requestPriorityTarget: sglang
+    type: gpustack-model
+    engine: sglang
+  - id: model-44            # SGLang started with --schedule-low-priority-values-first
+    type: gpustack-model
+    engine: sglang
+    requestPriority: svf
   - id: model-7             # external provider / other backend: unset = do nothing
     type: openai
 ```
+
+The old key `requestPriorityTarget` (`vllm` / `sglang`) is no longer read: its
+presence logs one ERROR and the priority stays off. Its value was an engine's
+name standing for a direction, which holds only while each engine has one
+default direction; mapping it to the new keys would mean guessing how the
+engine was started, and guessing wrong turns the most urgent caller into the
+least -- so it is not guessed. core and the plugin ship in the same release.
 
 ## Usage Examples
 

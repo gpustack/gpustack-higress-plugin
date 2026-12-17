@@ -67,41 +67,13 @@ func TestSystemoneProvider_TransformRequestHeadersDefaultHost(t *testing.T) {
 	assert.Empty(t, headers.Get("Authorization"))
 }
 
-func TestOpenAIProvider_GetApiNameClaimsSystemone(t *testing.T) {
-	provider, err := (&openaiProviderInitializer{}).CreateProvider(ProviderConfig{})
-	require.NoError(t, err)
-	openai := provider.(*openaiProvider)
-
-	assert.Equal(t, ApiNameSystemone, openai.GetApiName("/v1/systemone"))
-	// Standard OpenAI paths keep the shared classification instead of an
-	// empty claim, so original-protocol entries retain body processing.
-	assert.Equal(t, ApiNameChatCompletion, openai.GetApiName("/v1/chat/completions"))
-	assert.Equal(t, ApiNameModels, openai.GetApiName("/v1/models"))
-	// Non-OpenAI standard paths keep the shared classification too —
-	// identical to the pre-handler behavior where main.go's shared lookup
-	// decided for openai entries.
-	assert.Equal(t, ApiNameGeminiGenerateContent, openai.GetApiName("/v1beta/models/x:generateContent"))
-	// A genuinely unknown path stays unclaimed.
-	assert.Equal(t, ApiName(""), openai.GetApiName("/v1/unknown"))
-}
-
-func TestOpenAIProviderInitializer_DefaultCapabilities(t *testing.T) {
-	initializer := &openaiProviderInitializer{}
-
-	capabilities := initializer.DefaultCapabilities()
-
-	// The decision contract must be routable through openaiCustomUrl base
-	// urls as well as direct endpoint urls.
-	assert.Equal(t, PathSystemone, capabilities[string(ApiNameSystemone)])
-	assert.Equal(t, PathOpenAIChatCompletions, capabilities[string(ApiNameChatCompletion)])
-}
-
 func TestOpenAIDirectPath(t *testing.T) {
-	// A custom url pointing straight at the decision endpoint must be
-	// detected as direct, so its suffix is not appended again.
-	assert.True(t, isDirectPath("/v1/systemone"))
 	assert.True(t, isDirectPath("/v1/chat/completions"))
 	assert.False(t, isDirectPath("/proxy/v1"))
+	// The decision contract is no longer routable through an openai entry:
+	// it rides `gpustack-model` (gpustack_model.go), which takes no custom
+	// url, so there is no direct-path question for it.
+	assert.False(t, isDirectPath("/v1/systemone"))
 }
 
 func TestVllmProvider_GetApiNameClaimsSystemone(t *testing.T) {

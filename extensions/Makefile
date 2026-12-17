@@ -189,9 +189,23 @@ test-rust:
 			--build-arg PROXY=$(PROXY) \
 			--target test .
 
-# Test a wasm-go plugin with the local Go toolchain
+# Test a wasm-go plugin with the local Go toolchain.
+#
+# -timeout is go test's deadlock guard, not a budget: the default 10m is
+# measured on a fast local core, while a 2-vCPU CI runner spends several
+# seconds per in-process-host test in wasm mode (wazero compiles the module
+# per RunTest, and every host instantiates it). The ai-proxy suite crossed
+# the default on CI while taking ~5 min locally. 30m is still a guard.
 test-go:
-	@cd $(PLUGIN_NAME) && go test -v ./...
+	@cd $(PLUGIN_NAME) && go test -v -timeout 30m ./...
+
+# Fast iteration on the ai-proxy fork: only the GPUStack-local tests (every
+# test named after the local feature it pins) plus the paths the local blocks
+# of upstream files hook into. ~50s against ~5.5min for the full suite, whose
+# remaining time is upstream's own provider tests. Not a substitute for the
+# full run before a push: CI runs `make test` on every push.
+test-local:
+	@cd $(PLUGIN_NAME) && go test -timeout 30m -run 'Gpustack|RequestPriority|ToolCall|MaxTokens|Streaming|ParseConfig|Systemone|ContextInsertion' ./...
 
 # Build all local plugins
 #

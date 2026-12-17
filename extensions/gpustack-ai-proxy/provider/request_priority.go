@@ -4,27 +4,30 @@
 // gpustack-ext-auth resolves the caller and, when the caller's key carries a
 // priority, writes it as x-gpustack-request-priority: an integer, larger
 // meaning more urgent, 0 the baseline, absent meaning "none configured".
-// This file
-// turns that into the scheduling input of the backend behind the active
-// provider, which is decided per provider by `requestPriorityTarget`:
+// This file turns that into the scheduling input of the engine behind the
+// active provider, which is decided per provider by `requestPriority`:
 //
-//	vllm   header x-vllm-priority = -p, body priority = -p
-//	                                     (vLLM: lower value handled first. The
-//	                                     generation endpoints read the header,
-//	                                     the pooling ones the body only)
-//	sglang body   priority         =  p  (SGLang: higher value scheduled first;
-//	                                     body only -- it has no priority header)
-//	unset   nothing
+//	svf  small value first: header x-vllm-priority = -p, body priority = -p
+//	                       (vLLM: lower value handled first. The generation
+//	                       endpoints read the header, the pooling ones the
+//	                       body only)
+//	lvf  large value first: body priority = p
+//	                       (SGLang: higher value scheduled first; body only
+//	                       -- it has no priority header)
+//	auto the engine's own direction (engine.go): vllm is svf, sglang is lvf
+//	off  nothing
 //
-// Both backends see the same ordering for the same p; only the sign differs,
-// because each backend's own direction differs. The translation is a sign,
-// not a range mapping, so p = 0 lands on each backend's own baseline, a
+// Both directions see the same ordering for the same p; only the sign
+// differs, because each engine's own direction differs. The translation is a
+// sign, not a range mapping, so p = 0 lands on each engine's own baseline, a
 // negative p below it, and GPustack never has to tell the plugin a max.
 //
-// A target names the direction the engine reads, not the engine: an SGLang
-// started with --schedule-low-priority-values-first reads the lower value
-// first, and GPustack gives it the vllm target for that reason. The header
-// that target adds is one SGLang does not read.
+// The direction is a statement about how the engine schedules, not its name:
+// an SGLang started with --schedule-low-priority-values-first reads the lower
+// value first and takes svf, while staying engine `sglang` for everything
+// that follows from the engine itself. That is why the two are separate
+// settings, and why `auto` is only the common case. The header svf adds is
+// one SGLang does not read.
 //
 // Nothing here interprets the value: no clamping, no tiers, no defaults
 // beyond 0. The source is trusted because ext-auth removes any client copy
@@ -51,15 +54,34 @@ import (
 	"github.com/gpustack/gpustack-higress-plugins/extensions/gpustack-ai-proxy/util"
 )
 
-// RequestPriorityTarget names the backend family the active provider fronts,
-// which is all the translation needs. Empty means the provider does not take
-// a priority and the feature is off for it.
-type RequestPriorityTarget string
+// RequestPriority is the provider's `requestPriority` setting: how the
+// caller's priority is delivered to the engine. The absent value is Auto.
+type RequestPriority string
 
 const (
-	RequestPriorityTargetNone   RequestPriorityTarget = ""
-	RequestPriorityTargetVllm   RequestPriorityTarget = "vllm"
-	RequestPriorityTargetSglang RequestPriorityTarget = "sglang"
+	// RequestPriorityAuto derives the direction from the provider's engine
+	// (engine.go); a provider without one takes no priority.
+	RequestPriorityAuto RequestPriority = ""
+	RequestPriorityOff  RequestPriority = "off"
+	// RequestPriorityLVF: the engine schedules the large value first.
+	RequestPriorityLVF RequestPriority = "lvf"
+	// RequestPrioritySVF: the engine schedules the small value first.
+	RequestPrioritySVF RequestPriority = "svf"
+)
+
+// PriorityDirection is all the translation needs to know about the engine:
+// which value it schedules first. ProviderConfig.requestPriorityDirection
+// resolves it from `requestPriority` and `engine`.
+type PriorityDirection int
+
+const (
+	// PriorityNone: the provider takes no priority.
+	PriorityNone PriorityDirection = iota
+	// PriorityLargeValueFirst writes body `priority = p`.
+	PriorityLargeValueFirst
+	// PrioritySmallValueFirst writes header `x-vllm-priority = -p` and body
+	// `priority = -p`.
+	PrioritySmallValueFirst
 )
 
 // DefaultRequestPrioritySource is the header gpustack-ext-auth writes.
@@ -71,7 +93,7 @@ const DefaultRequestPrioritySource = "x-gpustack-request-priority"
 const HeaderVllmPriority = "x-vllm-priority"
 
 // CtxKeyRequestPriority carries the parsed source value from the headers
-// phase to the body phase (which writes the body member for either target)
+// phase to the body phase (which writes the body member for either direction)
 // and to the retry path (which has to re-establish both forms).
 const CtxKeyRequestPriority = "gpustack_request_priority"
 
@@ -142,17 +164,46 @@ func warnfOnce(key, format string, args ...interface{}) {
 	log.Warnf(format, args...)
 }
 
-// normalizeRequestPriorityTarget canonicalises the configured spelling. An
-// unknown value is not a config error -- see the package comment -- but is
-// reported so the caller can log it; it then behaves as unset.
-func normalizeRequestPriorityTarget(raw string) (RequestPriorityTarget, string) {
-	canonical := RequestPriorityTarget(strings.ToLower(strings.TrimSpace(raw)))
+// requestPriorityDirection resolves the direction this provider translates
+// by. An explicit lvf / svf wins over the engine -- it is the more specific
+// statement, and the only way to describe an engine started against its own
+// default direction. Auto without a known engine is none.
+func (c *ProviderConfig) requestPriorityDirection() PriorityDirection {
+	switch c.requestPriority {
+	case RequestPriorityOff:
+		return PriorityNone
+	case RequestPriorityLVF:
+		return PriorityLargeValueFirst
+	case RequestPrioritySVF:
+		return PrioritySmallValueFirst
+	}
+	switch c.engine {
+	case EngineVllm:
+		return PrioritySmallValueFirst
+	case EngineSglang:
+		return PriorityLargeValueFirst
+	}
+	return PriorityNone
+}
+
+// normalizeRequestPriority canonicalises the configured spelling. An unknown
+// value is not a config error -- see the package comment -- but is reported
+// so the caller can log it; it then behaves as off rather than auto: a
+// direction that was meant and mistyped must not fall back to the engine's
+// default, which on an engine started the other way round would turn the
+// most urgent caller into the least.
+func normalizeRequestPriority(raw string) (RequestPriority, string) {
+	canonical := RequestPriority(strings.ToLower(strings.TrimSpace(raw)))
 	switch canonical {
-	case RequestPriorityTargetNone, RequestPriorityTargetVllm, RequestPriorityTargetSglang:
+	// Spelt out and absent mean the same thing; core renders whichever reads
+	// better next to an explicit override.
+	case "auto":
+		return RequestPriorityAuto, ""
+	case RequestPriorityAuto, RequestPriorityOff, RequestPriorityLVF, RequestPrioritySVF:
 		return canonical, ""
 	}
-	return RequestPriorityTargetNone, fmt.Sprintf(
-		"invalid requestPriorityTarget %q, expected one of: vllm, sglang; request priority is disabled for this provider", raw)
+	return RequestPriorityOff, fmt.Sprintf(
+		"invalid requestPriority %q, expected one of: off, auto, lvf, svf; request priority is disabled for this provider", raw)
 }
 
 // requestPriorityMax bounds the value to what the backends accept as a 32-bit
@@ -186,10 +237,10 @@ func parseRequestPriority(raw string) int64 {
 	return p
 }
 
-// backendPriority is the value the target backend expects for GPustack
-// priority p. vLLM schedules the lower value first, SGLang the higher one.
-func backendPriority(target RequestPriorityTarget, p int64) int64 {
-	if target == RequestPriorityTargetVllm {
+// backendPriority is the value the engine expects for GPustack priority p:
+// negated where it schedules the small value first, as is for the large.
+func backendPriority(direction PriorityDirection, p int64) int64 {
+	if direction == PrioritySmallValueFirst {
 		return -p
 	}
 	return p
@@ -200,24 +251,25 @@ func backendPriority(target RequestPriorityTarget, p int64) int64 {
 //
 // The source header is always removed: it is this gateway's internal
 // protocol and must not reach a model worker or a third-party provider,
-// whether or not the target consumes it. For vllm the header is written
-// unconditionally -- on 0 as well -- because a written header is what makes
-// vLLM's generation endpoints ignore a client-supplied body `priority`; the
-// body phase additionally overwrites that body member for both targets.
+// whether or not the direction consumes it. For the small-value-first
+// direction the header is written unconditionally -- on 0 as well -- because
+// a written header is what makes vLLM's generation endpoints ignore a
+// client-supplied body `priority`; the body phase additionally overwrites
+// that body member for both directions.
 //
-// The parsed value goes into the ctx for every target that consumes it, so
-// that the retry path (provider/retry.go), which rebuilds headers from
+// The parsed value goes into the ctx for every direction that consumes it,
+// so that the retry path (provider/retry.go), which rebuilds headers from
 // scratch and replays the client's original body, can re-establish the
 // translation without re-reading a header it already removed.
-func ApplyRequestPriorityHeaders(ctx wrapper.HttpContext, source string, target RequestPriorityTarget) {
+func ApplyRequestPriorityHeaders(ctx wrapper.HttpContext, source string, direction PriorityDirection) {
 	raw, _ := proxywasm.GetHttpRequestHeader(source)
 	_ = proxywasm.RemoveHttpRequestHeader(source)
 	p := parseRequestPriority(raw)
-	switch target {
-	case RequestPriorityTargetVllm:
-		_ = proxywasm.ReplaceHttpRequestHeader(HeaderVllmPriority, strconv.FormatInt(backendPriority(target, p), 10))
+	switch direction {
+	case PrioritySmallValueFirst:
+		_ = proxywasm.ReplaceHttpRequestHeader(HeaderVllmPriority, strconv.FormatInt(backendPriority(direction, p), 10))
 		ctx.SetContext(CtxKeyRequestPriority, p)
-	case RequestPriorityTargetSglang:
+	case PriorityLargeValueFirst:
 		ctx.SetContext(CtxKeyRequestPriority, p)
 	}
 }
@@ -237,16 +289,23 @@ func (c *ProviderConfig) applyRequestPriorityRetry(ctx wrapper.HttpContext, head
 
 // requestPriorityRetry is the pure half of applyRequestPriorityRetry.
 // The retry is a JSON chat completion by construction (see retry.go), so
-// only the target gate applies here.
+// only the direction gate applies here.
 func (c *ProviderConfig) requestPriorityRetry(p int64, headers http.Header, body []byte) (http.Header, []byte) {
-	switch c.requestPriorityTarget {
-	case RequestPriorityTargetVllm:
-		headers.Set(HeaderVllmPriority, strconv.FormatInt(backendPriority(RequestPriorityTargetVllm, p), 10))
-		body = priorityBody(c.requestPriorityTarget, body, p)
-	case RequestPriorityTargetSglang:
-		body = priorityBody(c.requestPriorityTarget, body, p)
+	direction := c.requestPriorityDirection()
+	if direction == PriorityNone {
+		return headers, body
 	}
-	return headers, body
+	if direction == PrioritySmallValueFirst {
+		headers.Set(HeaderVllmPriority, strconv.FormatInt(backendPriority(direction, p), 10))
+	}
+	// The same exclusion as the body phase: the retry is a chat completion
+	// by construction, and on an entry translating chat to Claude the
+	// transform above has already made the body a Claude request, which has
+	// no `priority` and whose schema rejects one. The header half stays.
+	if c.translatesAPI(ApiNameChatCompletion) {
+		return headers, body
+	}
+	return headers, priorityBody(direction, body, p)
 }
 
 // requestPriorityBodyContentType reports whether a request body of this
@@ -259,15 +318,16 @@ func requestPriorityBodyContentType(contentType string) bool {
 	return contentType == "" || strings.Contains(contentType, "json")
 }
 
-// priorityBody writes the backend's `priority` body member with the value
-// backendPriority gives for target, overwriting any client-supplied one.
+// priorityBody writes the engine's `priority` body member with the value
+// backendPriority gives for direction, overwriting any client-supplied one.
 // Pure: the caller owns the host calls.
 //
-// Both targets write it. SGLang has no priority header. vLLM reads the
+// Both directions write it. SGLang has no priority header. vLLM reads the
 // header on its generation endpoints but only the body on its pooling ones
-// (`/v1/embeddings` etc.), so for vLLM the body member is what carries the
-// priority there, and what neutralises a client-supplied value everywhere
-// else; the two never disagree because both derive from the same p.
+// (`/v1/embeddings` etc.), so for the small-value-first direction the body
+// member is what carries the priority there, and what neutralises a
+// client-supplied value everywhere else; the two never disagree because both
+// derive from the same p.
 //
 // Every existing `priority` member is removed first, not just rewritten:
 // sjson touches one occurrence, so a body carrying `{"priority":0,
@@ -281,7 +341,7 @@ func requestPriorityBodyContentType(contentType string) bool {
 // non-JSON input, it silently *builds* `{"priority":N}` around the value and
 // discards the original bytes -- so without this gate a non-JSON body that
 // slipped past the content-type check would be replaced wholesale.
-func priorityBody(target RequestPriorityTarget, body []byte, p int64) []byte {
+func priorityBody(direction PriorityDirection, body []byte, p int64) []byte {
 	if !gjson.ParseBytes(body).IsObject() {
 		return body
 	}
@@ -290,7 +350,7 @@ func priorityBody(target RequestPriorityTarget, body []byte, p int64) []byte {
 			body = stripped
 		}
 	}
-	injected, err := sjson.SetBytes(body, "priority", backendPriority(target, p))
+	injected, err := sjson.SetBytes(body, "priority", backendPriority(direction, p))
 	if err != nil {
 		// Defensive only: an object that parsed above always takes the member.
 		return body
@@ -298,7 +358,7 @@ func priorityBody(target RequestPriorityTarget, body []byte, p int64) []byte {
 	return injected
 }
 
-// requestPriorityBody is the body-phase half for either target: every gate
+// requestPriorityBody is the body-phase half for either direction: every gate
 // that says "this body carries no priority" returns the input unchanged, so
 // the caller can compare slices to decide whether anything was done.
 //
@@ -306,7 +366,18 @@ func priorityBody(target RequestPriorityTarget, body []byte, p int64) []byte {
 // never reached ApplyRequestPriorityHeaders (no active provider then, or a
 // different one) is left alone rather than given a default.
 func (c *ProviderConfig) requestPriorityBody(ctx wrapper.HttpContext, apiName ApiName, body []byte) []byte {
-	if c.requestPriorityTarget == RequestPriorityTargetNone || !requestPriorityBodyTarget(apiName) {
+	direction := c.requestPriorityDirection()
+	if direction == PriorityNone || !requestPriorityBodyTarget(apiName) {
+		return body
+	}
+	// An entry that translates this request to Claude hands the body phase
+	// a Claude request by the time this runs: the Anthropic request has no
+	// `priority` member and the engine's extra=forbid schema rejects one.
+	// The header half (x-vllm-priority) is unaffected; only the body member
+	// is skipped -- and only for the translated API: a natively passed
+	// embeddings body still takes it, like the Anthropic endpoint's own
+	// exclusion in requestPriorityBodyTarget.
+	if c.translatesAPI(apiName) {
 		return body
 	}
 	contentType, _ := proxywasm.GetHttpRequestHeader(util.HeaderContentType)
@@ -317,7 +388,7 @@ func (c *ProviderConfig) requestPriorityBody(ctx wrapper.HttpContext, apiName Ap
 	if !ok {
 		return body
 	}
-	return priorityBody(c.requestPriorityTarget, body, p)
+	return priorityBody(direction, body, p)
 }
 
 // requestPriorityFromContext reads what the headers phase stored. Absent
