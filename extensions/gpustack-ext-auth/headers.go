@@ -27,6 +27,11 @@ const (
 	// this plugin; the marker is bound to its value.
 	headerLLMModel = "x-higress-llm-model"
 
+	// headerFallbackFrom marks a request Envoy re-ran through the chain after
+	// an internal redirect: the fallback plugin sets it on the redirected
+	// request, so its presence is what tells a redirect pass from a first one.
+	headerFallbackFrom = "x-higress-fallback-from"
+
 	// headerConsumer is the caller identity the authorization service returns
 	// and ai-statistics writes into the access log.
 	headerConsumer = "x-mse-consumer"

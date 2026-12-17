@@ -265,6 +265,32 @@ marker — which carries no such claim of its own — would be replayable from a
 connection, the exact gap this plugin's own binding closes for the markers it
 signs.
 
+### A fallback pass that outlives its marker is refused, with 503
+
+The marker lives five minutes, and that is deliberate. A redirect that
+arrives later was triggered by Envoy's own timeout (`stream_idle_timeout`,
+`request_timeout`), which means the primary has already held the request
+for at least that long and Envoy has reset the upstream stream as it
+redirected: the work is spent, the fallback would spend it again, and the
+client has usually timed out as well. Serving that pass is not worth a
+longer-lived bearer, so the marker is not made to last.
+
+On such a pass the marker is expired and nothing else can name the caller
+(`Authorization` was replaced), so the plugin answers directly with
+**503** and a body saying the fallback could not re-establish the caller
+(access-log detail `gpustack-ext-auth.fallback_marker_expired`), rather
+than sending the server a credential it would reject and relaying a 401
+for an API key that is valid. Public routes are exempt — there the caller
+need not be named and the server lets an unrecognised credential through — and
+so is any request without the redirect marker (`x-higress-fallback-from`): a
+first-pass request carrying a stale marker, replayed or beside a cookie,
+still goes to the server as before.
+
+Narrow on purpose: only a marker carrying **this plugin's signature** past
+its `exp` is refused this way. The server's own marker fails verification
+here too, but the server may still accept it, so it is forwarded as before
+(gpustack/gpustack#7177).
+
 ### A cookie or basic credential suspends tiers 1 and 2
 
 The server's `authenticate_request` is an if/elif chain — basic, then cookie,

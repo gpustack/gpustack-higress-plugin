@@ -47,6 +47,16 @@ const jwtHeaderB64 = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"
 // markerTTL matches the server's hard-coded five minutes. Not configurable, on
 // purpose: the only thing raising it buys is a longer replay window on a bearer
 // credential, and a redirect follows its original request within milliseconds.
+//
+// A redirect that arrives later than this is refused rather than served, and
+// that is the intent, not an oversight (gpustack/gpustack#7177). A fallback
+// triggered by Envoy's own timeout -- stream idle, request timeout -- lands
+// here only after the upstream has held the request for at least that long;
+// Envoy resets the upstream stream as it redirects, so the work is already
+// spent, and re-running the same inference on the fallback would spend it a
+// second time for a client that has usually timed out as well. The marker's
+// expiry is what stops that, so it is kept short and the refusal is made
+// explicit upstream -- see onHttpRequestHeaders.
 const markerTTL = 5 * time.Minute
 
 // Normalized identity prefixes, as used by the marker's `id` claim and by the
@@ -106,36 +116,60 @@ func signMarker(key []byte, claims markerClaims, expiresAt time.Time) (string, e
 // The signature is also checked before the payload is parsed, so malformed
 // claims cannot be reached without the key.
 func verifyMarker(key []byte, token string, now time.Time) (markerClaims, bool) {
+	payload, ok := decodeSignedMarker(key, token, now)
+	if !ok {
+		return markerClaims{}, false
+	}
+	if payload.Expired {
+		return markerClaims{}, false
+	}
+	return payload.Data, true
+}
+
+// signedMarker is a marker whose signature this plugin verified: whatever it
+// says, this plugin said it. Expired reports that it is past its `exp`.
+type signedMarker struct {
+	Data    markerClaims
+	Expired bool
+}
+
+// decodeSignedMarker verifies the signature and parses the payload, stopping
+// short of the expiry check so the caller can tell an expired marker of ours
+// apart from a token that is not ours at all.
+//
+// That distinction is load-bearing on a redirect pass. A marker this plugin
+// signed and that has expired can never be honoured by anyone: the server
+// signs with a different key and never sees this token as valid. The server's
+// own marker, which this plugin cannot verify, fails the signature here and
+// must still be forwarded -- the server may well accept it.
+func decodeSignedMarker(key []byte, token string, now time.Time) (signedMarker, bool) {
 	lastDot := strings.LastIndexByte(token, '.')
 	if lastDot < 0 {
-		return markerClaims{}, false
+		return signedMarker{}, false
 	}
 	signingInput, signatureB64 := token[:lastDot], token[lastDot+1:]
 	if !strings.HasPrefix(signingInput, jwtHeaderB64+".") {
-		return markerClaims{}, false
+		return signedMarker{}, false
 	}
 	signature, err := base64.RawURLEncoding.DecodeString(signatureB64)
 	if err != nil {
-		return markerClaims{}, false
+		return signedMarker{}, false
 	}
 	if !hmac.Equal(signature, markerSignature(key, signingInput)) {
-		return markerClaims{}, false
+		return signedMarker{}, false
 	}
 
 	payloadJSON, err := base64.RawURLEncoding.DecodeString(signingInput[len(jwtHeaderB64)+1:])
 	if err != nil {
-		return markerClaims{}, false
+		return signedMarker{}, false
 	}
 	var payload markerPayload
 	if err := json.Unmarshal(payloadJSON, &payload); err != nil {
-		return markerClaims{}, false
+		return signedMarker{}, false
 	}
 	// A missing exp is treated as expired rather than as "never expires": an
 	// unbounded marker is an unbounded bearer credential.
-	if payload.Exp == 0 || now.Unix() >= payload.Exp {
-		return markerClaims{}, false
-	}
-	return payload.Data, true
+	return signedMarker{Data: payload.Data, Expired: payload.Exp == 0 || now.Unix() >= payload.Exp}, true
 }
 
 func markerSignature(key []byte, signingInput string) []byte {
