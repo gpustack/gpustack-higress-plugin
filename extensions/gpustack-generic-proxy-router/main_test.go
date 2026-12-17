@@ -451,6 +451,36 @@ func TestParseConfig_AliasNameMappingOptional(t *testing.T) {
 	}
 }
 
+// The default body-driven gate has to cover the custom inference endpoints a
+// Generic Proxy route serves with the model in the body only; left out, the
+// body is never read and the request stays on the default route (404,
+// gpustack/gpustack#7200).
+func TestDefaultEnableOnPathSuffixCoversGenericProxyEndpoints(t *testing.T) {
+	defaults := defaultEnableOnPathSuffix()
+	inside := []string{
+		"/v1/chat/completions",
+		"/v1/responses",
+		"/v1/messages",
+		"/v1/embeddings",
+		"/v1/tokenize",
+		"/tokenize",
+		"/v1/detokenize",
+		"/detokenize",
+		"/v1/chat/completions/batch",
+	}
+	for _, p := range inside {
+		if !matchPathSuffix(p, defaults) {
+			t.Errorf("default enableOnPathSuffix does not admit %q", p)
+		}
+	}
+	outside := []string{"/healthz", "/v1/models", "/model/proxy/", "/v1/chat/completions/stream"}
+	for _, p := range outside {
+		if matchPathSuffix(p, defaults) {
+			t.Errorf("default enableOnPathSuffix admits %q", p)
+		}
+	}
+}
+
 func TestParseConfig_AutoRouting(t *testing.T) {
 	cfgJSON := `{
 		"autoRouting": {
