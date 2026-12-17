@@ -175,6 +175,8 @@ const (
 	providerTypeSystemone  = "systemone"
 	providerTypeGeneric    = "generic"
 	providerTypeKling      = "kling"
+	// GPUStack-local (gpustack_model.go): no upstream counterpart.
+	providerTypeGpustackModel = "gpustack-model"
 
 	protocolOpenAI   = "openai"
 	protocolOriginal = "original"
@@ -284,6 +286,9 @@ var (
 		providerTypeSystemone:  &systemoneProviderInitializer{},
 		providerTypeGeneric:    &genericProviderInitializer{},
 		providerTypeKling:      &klingProviderInitializer{},
+
+		// GPUStack-local (gpustack_model.go): no upstream counterpart.
+		providerTypeGpustackModel: &gpustackModelProviderInitializer{},
 	}
 )
 
@@ -361,14 +366,28 @@ type ProviderConfig struct {
 	// @Title zh-CN 失败请求重试
 	// @Description zh-CN 对失败的请求立即进行重试
 	retryOnFailure *retryOnFailure `required:"false" yaml:"retryOnFailure" json:"retryOnFailure"`
-	// @Title zh-CN 请求优先级目标
-	// @Description zh-CN 该 provider 背后的后端如何接收调用方的推理请求优先级（由 requestPrioritySource 指定的请求头携带）：vllm（写请求头 x-vllm-priority = -p）、sglang（写请求体 priority = p）、不设（不处理）。由 GPustack 按模型的后端类型渲染。
-	requestPriorityTarget RequestPriorityTarget `required:"false" yaml:"requestPriorityTarget" json:"requestPriorityTarget"`
-	// requestPriorityTargetWarning records that requestPriorityTarget fell back
-	// to unset because the configured value was unrecognised; logged by the
-	// caller of FromJson, since this package's logger is nil under plain
-	// `go test` until the host installs it.
-	requestPriorityTargetWarning string `yaml:"-" json:"-"`
+	// @Title zh-CN 推理引擎
+	// @Description zh-CN 该 provider 背后的自托管推理引擎：vllm、sglang，不设表示未声明。决定 requestPriority 为 auto（缺省）时的优先级方向（vllm 越小越优先，sglang 越大越优先）。由 GPustack 按模型的后端类型渲染。
+	engine Engine `required:"false" yaml:"engine" json:"engine"`
+	// engineWarning records an engine value that was not recognised and was
+	// treated as unset; logged by the caller of FromJson for the same reason
+	// as requestPriorityWarning.
+	engineWarning string `yaml:"-" json:"-"`
+	// @Title zh-CN 请求优先级
+	// @Description zh-CN 如何把调用方的推理请求优先级（由 requestPrioritySource 指定的请求头携带）写给引擎：auto（缺省，按 engine 的方向：vllm 越小越优先，sglang 越大越优先；未声明 engine 则不处理）、lvf（越大越优先：写请求体 priority = p）、svf（越小越优先：写请求头 x-vllm-priority = -p 及请求体 priority = -p）、off（不处理）。由 GPustack 按模型设置渲染。
+	requestPriority RequestPriority `required:"false" yaml:"requestPriority" json:"requestPriority"`
+	// requestPriorityWarning records that requestPriority fell back to off
+	// because the configured value was unrecognised, and that a removed key
+	// was present; logged by the caller of FromJson, since this package's
+	// logger is nil under plain `go test` until the host installs it.
+	requestPriorityWarning string `yaml:"-" json:"-"`
+	// @Title zh-CN 上游原生协议
+	// @Description zh-CN 该 provider 背后的引擎原生实现哪些协议族：openai、anthropic，或两者。缺省（null / 空列表）视为两者都有。不在列表里的入站协议会被翻译而不是透传：仅 openai 时 Claude 请求翻译成 chat completions；仅 anthropic 时 OpenAI chat 请求翻译成 /v1/messages，其余 OpenAI 端点返回 400。只决定装载哪些协议族的默认 capability，不会删除 capabilities 里显式声明的条目。由 GPustack 按模型设置渲染。
+	upstreamProtocols UpstreamProtocols `required:"false" yaml:"-" json:"-"`
+	// upstreamProtocolsWarning records the entries that were dropped as
+	// unrecognised; logged by the caller of FromJson for the same reason as
+	// requestPriorityWarning.
+	upstreamProtocolsWarning string `yaml:"-" json:"-"`
 	// @Title zh-CN 禁用流式使用统计
 	// @Description zh-CN 禁用后流式请求不会注入 stream_options.include_usage 字段。启用此选项后，流式请求的 token 使用统计将不可用，影响 ai-statistics/access-log 的 usage 字段。适用于不支持 stream_options 的旧版推理引擎（如 vLLM 0.4.3）。
 	disableStreamUsageStats bool `required:"false" yaml:"disableStreamUsageStats" json:"disableStreamUsageStats"`
@@ -718,6 +737,17 @@ func (c *ProviderConfig) FromJson(json gjson.Result) {
 		if c.protocol == protocolOriginal {
 			// use provider name to represent original protocol name
 			protocol = c.typ
+			// GPUStack-local: a self-hosted engine under protocol original
+			// speaks a protocol family, not a type of its own -- there is
+			// no mapping for the type name, so its customSettings would be
+			// dropped silently. Resolve the family (parsed here because
+			// upstreamProtocols is read further down).
+			if c.typ == providerTypeGpustackModel {
+				protocol = protocolOpenAI
+				if protocols, _ := parseUpstreamProtocols(json.Get("upstreamProtocols")); protocols.AnthropicOnly() {
+					protocol = providerTypeClaude
+				}
+			}
 		}
 		for _, settingJson := range customSettingsJson.Array() {
 			setting := CustomSetting{}
@@ -758,7 +788,21 @@ func (c *ProviderConfig) FromJson(json gjson.Result) {
 	if retryOnFailureJson.Exists() {
 		c.retryOnFailure.FromJson(retryOnFailureJson)
 	}
-	c.requestPriorityTarget, c.requestPriorityTargetWarning = normalizeRequestPriorityTarget(json.Get("requestPriorityTarget").String())
+	c.engine, c.engineWarning = normalizeEngine(json.Get("engine").String())
+	c.requestPriority, c.requestPriorityWarning = normalizeRequestPriority(json.Get("requestPriority").String())
+	// requestPriorityTarget (vllm / sglang) named the engine. The engine is
+	// `engine` now and the value here is a direction, so the old key cannot
+	// be mapped: say so instead of leaving a priority that never takes effect
+	// with nothing in the log.
+	if legacy := json.Get("requestPriorityTarget"); legacy.Exists() {
+		if c.requestPriorityWarning != "" {
+			c.requestPriorityWarning += "; "
+		}
+		c.requestPriorityWarning += fmt.Sprintf(
+			"requestPriorityTarget %q is not read: it named the engine while requestPriority is a direction (off, auto, lvf, svf); render engine and requestPriority instead",
+			legacy.String())
+	}
+	c.upstreamProtocols, c.upstreamProtocolsWarning = parseUpstreamProtocols(json.Get("upstreamProtocols"))
 	c.disableStreamUsageStats = json.Get("disableStreamUsageStats").Bool()
 	c.difyApiUrl = json.Get("difyApiUrl").String()
 	c.botType = json.Get("botType").String()
@@ -784,6 +828,10 @@ func (c *ProviderConfig) FromJson(json gjson.Result) {
 			string(ApiNameRealtime),
 			string(ApiNameResponses),
 			string(ApiNameCohereV1Rerank),
+			// GPUStack-local: the second rerank spelling, so an explicit
+			// mapping for it reaches the header rewrite like any other
+			// (provider/payload_dialect.go).
+			string(ApiNameCohereV2Rerank),
 			string(ApiNameVideos),
 			string(ApiNameRetrieveVideo),
 			string(ApiNameKlingImageToVideo),
@@ -976,16 +1024,24 @@ func (c *ProviderConfig) GetPromoteThinkingOnEmpty() bool {
 	return c.promoteThinkingOnEmpty
 }
 
-// GetRequestPriorityTarget reports which backend family this provider fronts
-// for request-priority translation, unset when the provider takes none.
-func (c *ProviderConfig) GetRequestPriorityTarget() RequestPriorityTarget {
-	return c.requestPriorityTarget
+// GetRequestPriorityDirection reports how the engine behind this provider
+// schedules, resolved from requestPriority and engine; PriorityNone when the
+// provider takes no priority.
+func (c *ProviderConfig) GetRequestPriorityDirection() PriorityDirection {
+	return c.requestPriorityDirection()
 }
 
-// GetRequestPriorityTargetWarning is non-empty when the configured target was
-// unrecognised and fell back to unset.
-func (c *ProviderConfig) GetRequestPriorityTargetWarning() string {
-	return c.requestPriorityTargetWarning
+// GetRequestPriorityWarning is non-empty when the configured requestPriority
+// was unrecognised and fell back to off, or when the removed
+// requestPriorityTarget key is present.
+func (c *ProviderConfig) GetRequestPriorityWarning() string {
+	return c.requestPriorityWarning
+}
+
+// GetEngineWarning is non-empty when the configured engine was unrecognised
+// and was treated as unset.
+func (c *ProviderConfig) GetEngineWarning() string {
+	return c.engineWarning
 }
 
 func (c *ProviderConfig) GetLogUpstreamErrorResponseBody() bool {

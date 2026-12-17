@@ -268,10 +268,18 @@ func logToolCallValidationWarning(pluginConfig *config.PluginConfig) {
 	if warning := pluginConfig.ToolCallValidationWarning(); warning != "" {
 		log.Errorf("[%s] %s", pluginName, warning)
 	}
-	// Same shape for the request-priority target: a typo disables the feature
+	// Same shape for requestPriority and engine: a typo disables the feature
 	// for that provider and must say so, since the symptom is otherwise a
 	// priority that silently never takes effect.
-	if warning := pluginConfig.GetRequestPriorityTargetWarning(); warning != "" {
+	if warning := pluginConfig.GetRequestPriorityWarning(); warning != "" {
+		log.Errorf("[%s] %s", pluginName, warning)
+	}
+	if warning := pluginConfig.GetEngineWarning(); warning != "" {
+		log.Errorf("[%s] %s", pluginName, warning)
+	}
+	// And for upstreamProtocols: a misspelt family silently changes which
+	// requests get translated instead of passed through.
+	if warning := pluginConfig.GetUpstreamProtocolsWarning(); warning != "" {
 		log.Errorf("[%s] %s", pluginName, warning)
 	}
 }

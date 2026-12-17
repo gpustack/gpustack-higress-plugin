@@ -209,13 +209,18 @@ func onHttpRequestHeader(ctx wrapper.HttpContext, pluginConfig config.PluginConf
 		// the shared map does not know (the Jev decision contract). Without
 		// this fallback an unrecognized path skips body processing entirely,
 		// which would disable the provider's own normalization. Only the
-		// Systemone claim is accepted here: every provider's GetApiName
-		// returns non-Systemone names for some paths the shared map leaves
-		// unclassified (e.g. Gemini /v1beta/...:batchEmbedContents ->
-		// ApiNameEmbeddings), and honoring those would reclassify native
-		// passthrough payloads into the OpenAI conversion pipeline.
+		// Systemone claim is accepted here, plus the one other name a
+		// provider may claim on a path this map leaves unclassified for
+		// every provider alike (/v2/rerank, the second spelling of a path
+		// core routes like a model path -- provider/payload_dialect.go).
+		// Every provider's GetApiName returns non-Systemone names for some
+		// paths the shared map leaves unclassified (e.g. Gemini
+		// /v1beta/...:batchEmbedContents -> ApiNameEmbeddings), and honoring
+		// those would reclassify native passthrough payloads into the OpenAI
+		// conversion pipeline; the rerank spelling has no such second
+		// meaning, so it is named here rather than honored wholesale.
 		if handler, ok := activeProvider.(provider.ApiNameHandler); ok {
-			if claimed := handler.GetApiName(path.Path); claimed == provider.ApiNameSystemone {
+			if claimed := handler.GetApiName(path.Path); claimed == provider.ApiNameSystemone || claimed == provider.ApiNameCohereV2Rerank {
 				apiName = claimed
 			}
 		}
@@ -261,8 +266,8 @@ func onHttpRequestHeader(ctx wrapper.HttpContext, pluginConfig config.PluginConf
 	// own header rewrite rather than behind it, so it also runs for a provider
 	// without a RequestHeadersHandler; the shared rewrite (handleRequestHeaders)
 	// writes the full header set back and so preserves it. The source header
-	// is consumed here whatever the target, so it never reaches an upstream.
-	provider.ApplyRequestPriorityHeaders(ctx, pluginConfig.GetRequestPrioritySource(), providerConfig.GetRequestPriorityTarget())
+	// is consumed here whatever the direction, so it never reaches an upstream.
+	provider.ApplyRequestPriorityHeaders(ctx, pluginConfig.GetRequestPrioritySource(), providerConfig.GetRequestPriorityDirection())
 
 	_, hasRequestBodyHandler := activeProvider.(provider.RequestBodyHandler)
 	hasRequestBody := ctx.HasRequestBody()

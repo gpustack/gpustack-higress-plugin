@@ -41,7 +41,7 @@ type PluginConfig struct {
 	toolCallValidationWarning string `yaml:"-"`
 
 	// @Title zh-CN 请求优先级来源
-	// @Description zh-CN 携带调用方推理请求优先级的请求头（gpustack-ext-auth 写入）：非负整数，越大越紧急，缺失按 0 处理。读取后即从上游请求中移除；是否翻译、如何翻译由各 provider 的 requestPriorityTarget 决定。
+	// @Description zh-CN 携带调用方推理请求优先级的请求头（gpustack-ext-auth 写入）：非负整数，越大越紧急，缺失按 0 处理。读取后即从上游请求中移除；是否翻译、如何翻译由各 provider 的 requestPriority（及其 auto 所依据的 engine）决定。
 	// Parsed like toolCallValidation: only assigned when the key is present, so
 	// a matchRule override inherits the global value; empty means the default.
 	requestPrioritySource string `yaml:"requestPrioritySource"`
@@ -150,15 +150,36 @@ func (c *PluginConfig) GetRequestPrioritySource() string {
 	return c.requestPrioritySource
 }
 
-// GetRequestPriorityTargetWarning reports an unrecognised requestPriorityTarget
-// on the active provider, empty when there is nothing to report. Only the
-// active provider is consulted: a matchRule selects one, and the others never
-// run, so a typo in an unselected entry is not worth a log line per parse.
-func (c *PluginConfig) GetRequestPriorityTargetWarning() string {
+// GetRequestPriorityWarning reports an unrecognised requestPriority (or the
+// removed requestPriorityTarget key) on the active provider, empty when
+// there is nothing to report. Only the active provider is consulted: a
+// matchRule selects one, and the others never run, so a typo in an
+// unselected entry is not worth a log line per parse.
+func (c *PluginConfig) GetRequestPriorityWarning() string {
 	if c.activeProviderConfig == nil {
 		return ""
 	}
-	return c.activeProviderConfig.GetRequestPriorityTargetWarning()
+	return c.activeProviderConfig.GetRequestPriorityWarning()
+}
+
+// GetEngineWarning reports an unrecognised engine on the active provider,
+// empty when there is nothing to report. Same scope as
+// GetRequestPriorityWarning, for the same reason.
+func (c *PluginConfig) GetEngineWarning() string {
+	if c.activeProviderConfig == nil {
+		return ""
+	}
+	return c.activeProviderConfig.GetEngineWarning()
+}
+
+// GetUpstreamProtocolsWarning reports unrecognised upstreamProtocols entries
+// on the active provider, empty when there is nothing to report. Same scope
+// as GetRequestPriorityWarning, for the same reason.
+func (c *PluginConfig) GetUpstreamProtocolsWarning() string {
+	if c.activeProviderConfig == nil {
+		return ""
+	}
+	return c.activeProviderConfig.GetUpstreamProtocolsWarning()
 }
 
 func (c *PluginConfig) GetProviderConfig() *provider.ProviderConfig {

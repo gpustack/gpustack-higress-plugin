@@ -15,30 +15,67 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestNormalizeRequestPriorityTarget(t *testing.T) {
+func TestNormalizeRequestPriority(t *testing.T) {
 	cases := []struct {
 		raw     string
-		want    RequestPriorityTarget
+		want    RequestPriority
 		warning bool
 	}{
-		{"", RequestPriorityTargetNone, false},
-		{"vllm", RequestPriorityTargetVllm, false},
-		{" SGLang ", RequestPriorityTargetSglang, false},
-		{"VLLM", RequestPriorityTargetVllm, false},
-		{"torch", RequestPriorityTargetNone, true},
+		// Absent is auto, not off: the common deployment writes nothing beyond
+		// engine.
+		{"", RequestPriorityAuto, false},
+		{"auto", RequestPriorityAuto, false},
+		{"off", RequestPriorityOff, false},
+		{" LVF ", RequestPriorityLVF, false},
+		{"svf", RequestPrioritySVF, false},
+		// The removed values named an engine. They are not silently mapped:
+		// "sglang" meant lvf only for a default-started SGLang, and guessing
+		// it wrong turns the most urgent caller into the least.
+		{"vllm", RequestPriorityOff, true},
+		{"sglang", RequestPriorityOff, true},
+		{"increase", RequestPriorityOff, true},
 	}
 	for _, c := range cases {
-		got, warning := normalizeRequestPriorityTarget(c.raw)
+		got, warning := normalizeRequestPriority(c.raw)
 		if got != c.want || (warning != "") != c.warning {
 			t.Errorf("%q: normalize = (%q, %q), want (%q, warning=%v)", c.raw, got, warning, c.want, c.warning)
 		}
 	}
 }
 
-// The two backends order by opposite directions, so the same p must come out
+// The direction is what the translation reads. Auto takes it from the engine;
+// lvf / svf override it, which is the one way to describe an engine started
+// against its own default; nothing applies without an engine under auto, or
+// with off, whichever engine.
+func TestRequestPriorityDirection(t *testing.T) {
+	cases := []struct {
+		engine   Engine
+		priority RequestPriority
+		want     PriorityDirection
+	}{
+		{EngineNone, RequestPriorityAuto, PriorityNone},
+		{EngineVllm, RequestPriorityAuto, PrioritySmallValueFirst},
+		{EngineSglang, RequestPriorityAuto, PriorityLargeValueFirst},
+		{EngineVllm, RequestPriorityLVF, PriorityLargeValueFirst},
+		{EngineSglang, RequestPrioritySVF, PrioritySmallValueFirst},
+		{EngineNone, RequestPriorityLVF, PriorityLargeValueFirst},
+		{EngineNone, RequestPrioritySVF, PrioritySmallValueFirst},
+		{EngineVllm, RequestPriorityOff, PriorityNone},
+		{EngineSglang, RequestPriorityOff, PriorityNone},
+		{EngineNone, RequestPriorityOff, PriorityNone},
+	}
+	for _, c := range cases {
+		pc := &ProviderConfig{engine: c.engine, requestPriority: c.priority}
+		if got := pc.GetRequestPriorityDirection(); got != c.want {
+			t.Errorf("engine %q + requestPriority %q: direction = %d, want %d", c.engine, c.priority, got, c.want)
+		}
+	}
+}
+
+// The two directions order by opposite signs, so the same p must come out
 // with opposite signs -- and 0 must stay 0 on both.
 func TestBackendPriority(t *testing.T) {
-	cases := []struct{ p, vllm, sglang int64 }{
+	cases := []struct{ p, svf, lvf int64 }{
 		{0, 0, 0},
 		{20, -20, 20},
 		{5, -5, 5},
@@ -47,17 +84,17 @@ func TestBackendPriority(t *testing.T) {
 		{-2147483647, 2147483647, -2147483647},
 	}
 	for _, c := range cases {
-		if got := backendPriority(RequestPriorityTargetVllm, c.p); got != c.vllm {
-			t.Errorf("vllm(%d) = %d, want %d", c.p, got, c.vllm)
+		if got := backendPriority(PrioritySmallValueFirst, c.p); got != c.svf {
+			t.Errorf("svf(%d) = %d, want %d", c.p, got, c.svf)
 		}
-		if got := backendPriority(RequestPriorityTargetSglang, c.p); got != c.sglang {
-			t.Errorf("sglang(%d) = %d, want %d", c.p, got, c.sglang)
+		if got := backendPriority(PriorityLargeValueFirst, c.p); got != c.lvf {
+			t.Errorf("lvf(%d) = %d, want %d", c.p, got, c.lvf)
 		}
 	}
 }
 
 func TestPriorityBody(t *testing.T) {
-	sglang := RequestPriorityTargetSglang
+	sglang := PriorityLargeValueFirst
 	// Absent member is added.
 	got := priorityBody(sglang, []byte(`{"model":"m","messages":[]}`), 20)
 	if v := gjson.GetBytes(got, "priority").Int(); v != 20 {
@@ -76,13 +113,13 @@ func TestPriorityBody(t *testing.T) {
 	}
 	// vLLM reads the body member on its pooling endpoints and in the same
 	// direction as its header: negated, 0 stays 0, a client value is replaced.
-	got = priorityBody(RequestPriorityTargetVllm, []byte(`{"model":"m","input":"x","priority":5}`), 20)
+	got = priorityBody(PrioritySmallValueFirst, []byte(`{"model":"m","input":"x","priority":5}`), 20)
 	if v := gjson.GetBytes(got, "priority").Int(); v != -20 {
-		t.Errorf("vllm body priority = %d, want -20: %s", v, got)
+		t.Errorf("svf body priority = %d, want -20: %s", v, got)
 	}
-	got = priorityBody(RequestPriorityTargetVllm, []byte(`{"model":"m","priority":-999}`), 0)
+	got = priorityBody(PrioritySmallValueFirst, []byte(`{"model":"m","priority":-999}`), 0)
 	if v := gjson.GetBytes(got, "priority").Int(); v != 0 {
-		t.Errorf("vllm body priority 0 = %d, want 0: %s", v, got)
+		t.Errorf("svf body priority 0 = %d, want 0: %s", v, got)
 	}
 	// Non-JSON is returned untouched -- sjson would otherwise build a fresh
 	// `{"priority":N}` object around the value and drop the original bytes.
@@ -161,7 +198,8 @@ func TestRequestPriorityRetry(t *testing.T) {
 	chat := []byte(`{"model":"m","messages":[],"priority":999}`)
 	headers := func() http.Header { return http.Header{":Path": []string{"/v1/chat/completions"}} }
 
-	gotHeaders, gotBody := (&ProviderConfig{requestPriorityTarget: RequestPriorityTargetVllm}).requestPriorityRetry(20, headers(), chat)
+	// vLLM under auto: small value first, both forms.
+	gotHeaders, gotBody := (&ProviderConfig{engine: EngineVllm}).requestPriorityRetry(20, headers(), chat)
 	if v := gotHeaders.Get(HeaderVllmPriority); v != "-20" {
 		t.Errorf("vllm retry header = %q, want -20", v)
 	}
@@ -169,7 +207,8 @@ func TestRequestPriorityRetry(t *testing.T) {
 		t.Errorf("vllm retry body priority = %d, want -20: %s", v, gotBody)
 	}
 
-	gotHeaders, gotBody = (&ProviderConfig{requestPriorityTarget: RequestPriorityTargetSglang}).requestPriorityRetry(20, headers(), chat)
+	// SGLang under auto: large value first, body only.
+	gotHeaders, gotBody = (&ProviderConfig{engine: EngineSglang}).requestPriorityRetry(20, headers(), chat)
 	if v := gjson.GetBytes(gotBody, "priority").Int(); v != 20 {
 		t.Errorf("sglang retry body priority = %d, want 20: %s", v, gotBody)
 	}
@@ -177,11 +216,36 @@ func TestRequestPriorityRetry(t *testing.T) {
 		t.Errorf("sglang retry must not write the vllm header, got %q", v)
 	}
 
-	// A provider without a target gets neither, which is also what the
-	// retry looked like before the feature existed.
-	gotHeaders, gotBody = (&ProviderConfig{}).requestPriorityRetry(20, headers(), chat)
-	if len(gotHeaders) != 1 || string(gotBody) != string(chat) {
-		t.Errorf("no-target retry was modified: %v %s", gotHeaders, gotBody)
+	// An SGLang started the other way round: svf overrides the engine.
+	gotHeaders, gotBody = (&ProviderConfig{engine: EngineSglang, requestPriority: RequestPrioritySVF}).requestPriorityRetry(20, headers(), chat)
+	if v := gotHeaders.Get(HeaderVllmPriority); v != "-20" {
+		t.Errorf("low-first sglang retry header = %q, want -20", v)
+	}
+	if v := gjson.GetBytes(gotBody, "priority").Int(); v != -20 {
+		t.Errorf("low-first sglang retry body priority = %d, want -20: %s", v, gotBody)
+	}
+
+	// An entry translating chat to Claude: the retry's transform has made
+	// the body a Claude request, which has no `priority`; the header half
+	// is kept -- the same exclusion as the body phase.
+	claude := []byte(`{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`)
+	translating := &ProviderConfig{engine: EngineSglang, requestPriority: RequestPrioritySVF, upstreamProtocols: UpstreamProtocols{anthropic: true}}
+	gotHeaders, gotBody = translating.requestPriorityRetry(20, headers(), claude)
+	if v := gotHeaders.Get(HeaderVllmPriority); v != "-20" {
+		t.Errorf("translating retry header = %q, want -20", v)
+	}
+	if string(gotBody) != string(claude) {
+		t.Errorf("translating retry wrote a body member into a Claude request: %s", gotBody)
+	}
+
+	// A provider without an engine and without an explicit direction gets
+	// neither, which is also what the retry looked like before the feature
+	// existed; off is the same whatever else is set.
+	for _, pc := range []*ProviderConfig{{}, {engine: EngineVllm, requestPriority: RequestPriorityOff}} {
+		gotHeaders, gotBody = pc.requestPriorityRetry(20, headers(), chat)
+		if len(gotHeaders) != 1 || string(gotBody) != string(chat) {
+			t.Errorf("no-direction retry was modified: %v %s", gotHeaders, gotBody)
+		}
 	}
 }
 
@@ -214,7 +278,7 @@ func TestContextInsertionKeepsSglangPriority(t *testing.T) {
 	host.CallOnHttpRequestHeaders([][2]string{{":path", "/v1/chat/completions"}, {"content-type", "application/json"}})
 
 	wasmhost.RunGoTest(t, func(t *testing.T) {
-		pc := &ProviderConfig{typ: providerTypeOpenAI, requestPriorityTarget: RequestPriorityTargetSglang}
+		pc := &ProviderConfig{typ: providerTypeOpenAI, engine: EngineSglang}
 		cache := &contextCache{loaded: true, content: "file context", config: pc}
 		ctx := createHttpContext()
 		ctx.SetContext(CtxKeyRequestPriority, int64(20))

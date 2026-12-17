@@ -19,17 +19,17 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// requestPriorityConfig builds a single openai provider; "\x00" omits the
-// target key entirely.
-func requestPriorityConfig(target string) json.RawMessage {
-	provider := map[string]interface{}{
+// requestPriorityConfig builds a single openai provider around the given
+// engine / requestPriority fields; an empty map is the untouched entry.
+func requestPriorityConfig(fields map[string]interface{}) json.RawMessage {
+	p := map[string]interface{}{
 		"type":      "openai",
 		"apiTokens": []string{"sk-request-priority"},
 	}
-	if target != "\x00" {
-		provider["requestPriorityTarget"] = target
+	for k, v := range fields {
+		p[k] = v
 	}
-	data, _ := json.Marshal(map[string]interface{}{"provider": provider})
+	data, _ := json.Marshal(map[string]interface{}{"provider": p})
 	return data
 }
 
@@ -52,9 +52,9 @@ func headerValue(headers [][2]string, name string) string {
 	return ""
 }
 
-func TestRequestPriorityVllmTarget(t *testing.T) {
+func TestRequestPriorityVllmEngine(t *testing.T) {
 	wasmhost.RunTest(t, func(t *testing.T) {
-		config := requestPriorityConfig("vllm")
+		config := requestPriorityConfig(map[string]interface{}{"engine": "vllm"})
 
 		t.Run("translates the ext-auth header and drops it", func(t *testing.T) {
 			host, status := wasmhost.NewTestHost(config)
@@ -122,7 +122,7 @@ func TestRequestPriorityVllmTarget(t *testing.T) {
 		})
 
 		// vLLM's pooling endpoints read the body member only, so the body is
-		// written in the header's direction (-p) for either target.
+		// written in the header's direction (-p) for either direction.
 		t.Run("writes the body member with the header's sign", func(t *testing.T) {
 			host, status := wasmhost.NewTestHost(config)
 			defer host.Reset()
@@ -139,9 +139,9 @@ func TestRequestPriorityVllmTarget(t *testing.T) {
 	})
 }
 
-func TestRequestPrioritySglangTarget(t *testing.T) {
+func TestRequestPrioritySglangEngine(t *testing.T) {
 	wasmhost.RunTest(t, func(t *testing.T) {
-		config := requestPriorityConfig("sglang")
+		config := requestPriorityConfig(map[string]interface{}{"engine": "sglang"})
 		chat := `{"model":"m","messages":[{"role":"user","content":"hi"}]}`
 
 		t.Run("writes the body member and writes no header", func(t *testing.T) {
@@ -210,13 +210,17 @@ func TestRequestPrioritySglangTarget(t *testing.T) {
 	})
 }
 
-// A provider without a target, or with a typo in it, is untouched except that
-// the internal source header never travels upstream.
-func TestRequestPriorityNoTarget(t *testing.T) {
+// A provider without an engine, with off, or with a typo, is untouched except
+// that the internal source header never travels upstream. So is the removed
+// requestPriorityTarget key: nothing maps it, a priority that silently never
+// takes effect is what the load-time ERROR is for.
+func TestRequestPriorityNoDirection(t *testing.T) {
 	wasmhost.RunTest(t, func(t *testing.T) {
 		for name, config := range map[string]json.RawMessage{
-			"unset": requestPriorityConfig("\x00"),
-			"typo":  requestPriorityConfig("torch"),
+			"unset":  requestPriorityConfig(nil),
+			"off":    requestPriorityConfig(map[string]interface{}{"engine": "sglang", "requestPriority": "off"}),
+			"typo":   requestPriorityConfig(map[string]interface{}{"engine": "sglang", "requestPriority": "torch"}),
+			"legacy": requestPriorityConfig(map[string]interface{}{"requestPriorityTarget": "sglang"}),
 		} {
 			t.Run(name, func(t *testing.T) {
 				host, status := wasmhost.NewTestHost(config)
@@ -236,11 +240,57 @@ func TestRequestPriorityNoTarget(t *testing.T) {
 	})
 }
 
+// An explicit direction wins over the engine: the SGLang started with
+// --schedule-low-priority-values-first, and the mirror case.
+func TestRequestPriorityDirectionOverride(t *testing.T) {
+	wasmhost.RunTest(t, func(t *testing.T) {
+		t.Run("engine sglang, requestPriority svf: the vLLM form", func(t *testing.T) {
+			host, status := wasmhost.NewTestHost(requestPriorityConfig(map[string]interface{}{"engine": "sglang", "requestPriority": "svf"}))
+			defer host.Reset()
+			require.Equal(t, types.OnPluginStartStatusOK, status)
+
+			host.CallOnHttpRequestHeaders(requestPriorityHeaders("/v1/chat/completions",
+				[2]string{"x-gpustack-request-priority", "20"}))
+			require.Equal(t, "-20", headerValue(host.GetRequestHeaders(), "x-vllm-priority"))
+			require.Empty(t, headerValue(host.GetRequestHeaders(), "x-gpustack-request-priority"))
+
+			require.Equal(t, types.ActionContinue, host.CallOnHttpRequestBody([]byte(`{"model":"m","messages":[],"priority":999}`)))
+			require.Equal(t, int64(-20), gjson.GetBytes(host.GetRequestBody(), "priority").Int(), host.GetRequestBody())
+		})
+
+		t.Run("engine vllm, requestPriority lvf: body only, positive", func(t *testing.T) {
+			host, status := wasmhost.NewTestHost(requestPriorityConfig(map[string]interface{}{"engine": "vllm", "requestPriority": "lvf"}))
+			defer host.Reset()
+			require.Equal(t, types.OnPluginStartStatusOK, status)
+
+			host.CallOnHttpRequestHeaders(requestPriorityHeaders("/v1/chat/completions",
+				[2]string{"x-gpustack-request-priority", "20"}))
+			require.Empty(t, headerValue(host.GetRequestHeaders(), "x-vllm-priority"))
+
+			require.Equal(t, types.ActionContinue, host.CallOnHttpRequestBody([]byte(`{"model":"m","messages":[],"priority":999}`)))
+			require.Equal(t, int64(20), gjson.GetBytes(host.GetRequestBody(), "priority").Int(), host.GetRequestBody())
+		})
+
+		// Without an engine an explicit direction still applies: the pair is
+		// what the field says, not something an engine has to confirm.
+		t.Run("no engine, requestPriority lvf", func(t *testing.T) {
+			host, status := wasmhost.NewTestHost(requestPriorityConfig(map[string]interface{}{"requestPriority": "lvf"}))
+			defer host.Reset()
+			require.Equal(t, types.OnPluginStartStatusOK, status)
+
+			host.CallOnHttpRequestHeaders(requestPriorityHeaders("/v1/chat/completions",
+				[2]string{"x-gpustack-request-priority", "7"}))
+			require.Equal(t, types.ActionContinue, host.CallOnHttpRequestBody([]byte(`{"model":"m","messages":[]}`)))
+			require.Equal(t, int64(7), gjson.GetBytes(host.GetRequestBody(), "priority").Int(), host.GetRequestBody())
+		})
+	})
+}
+
 // The generic provider forwards the body without handleRequestBody, so its
 // own OnRequestBody has to write the member.
 func TestRequestPriorityGenericProvider(t *testing.T) {
 	wasmhost.RunTest(t, func(t *testing.T) {
-		config := json.RawMessage(`{"provider":{"type":"generic","genericHost":"http://127.0.0.1:9","apiTokens":["t"],"requestPriorityTarget":"sglang"}}`)
+		config := json.RawMessage(`{"provider":{"type":"generic","genericHost":"http://127.0.0.1:9","apiTokens":["t"],"engine":"sglang"}}`)
 		host, status := wasmhost.NewTestHost(config)
 		defer host.Reset()
 		require.Equal(t, types.OnPluginStartStatusOK, status)
@@ -258,7 +308,7 @@ func TestRequestPriorityGenericProvider(t *testing.T) {
 // case variants and application/*+json are JSON.
 func TestRequestPriorityJsonContentTypeVariants(t *testing.T) {
 	wasmhost.RunTest(t, func(t *testing.T) {
-		config := requestPriorityConfig("sglang")
+		config := requestPriorityConfig(map[string]interface{}{"engine": "sglang"})
 		for _, ct := range []string{"Application/JSON; Charset=UTF-8", "application/vnd.api+json", "APPLICATION/JSON"} {
 			t.Run(ct, func(t *testing.T) {
 				host, status := wasmhost.NewTestHost(config)
