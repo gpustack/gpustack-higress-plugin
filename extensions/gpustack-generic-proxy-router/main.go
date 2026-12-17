@@ -185,22 +185,7 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 			}
 		}
 	} else {
-		config.enableOnPathSuffix = []string{
-			"/completions",
-			"/embeddings",
-			"/images/generations",
-			"/images/edits",
-			"/audio/speech",
-			"/audio/transcriptions",
-			"/audio/translations",
-			"/fine_tuning/jobs",
-			"/moderations",
-			"/image-synthesis",
-			"/video-synthesis",
-			"/rerank",
-			"/messages",
-			"/responses",
-		}
+		config.enableOnPathSuffix = defaultEnableOnPathSuffix()
 	}
 
 	config.aliasNameMapping = make(map[string]string)
@@ -242,6 +227,41 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 		return err
 	}
 	return parseTargetConfig(json, config)
+}
+
+// defaultEnableOnPathSuffix is the body-driven gate when the CR renders no
+// `enableOnPathSuffix`: the standard OpenAI AI endpoints, plus the custom
+// inference endpoints a Generic Proxy route exposes with the model named in
+// the JSON body only. A path outside this list is never read for its
+// `model`, so the request keeps whatever route Envoy matched first -- on a
+// Generic Proxy route that is the default service, which answers 404
+// (gpustack/gpustack#7200: /tokenize, /detokenize and
+// /v1/chat/completions/batch worked with the X-GPUStack-Model header or the
+// route id in the URL, and only failed with the model in the body).
+//
+// `/chat/completions/batch` is listed separately because the suffix is
+// `/batch`, not `/completions`. A fresh slice per call, so no config can
+// grow the default for another.
+func defaultEnableOnPathSuffix() []string {
+	return []string{
+		"/completions",
+		"/embeddings",
+		"/images/generations",
+		"/images/edits",
+		"/audio/speech",
+		"/audio/transcriptions",
+		"/audio/translations",
+		"/fine_tuning/jobs",
+		"/moderations",
+		"/image-synthesis",
+		"/video-synthesis",
+		"/rerank",
+		"/messages",
+		"/responses",
+		"/tokenize",
+		"/detokenize",
+		"/chat/completions/batch",
+	}
 }
 
 // parseTargetConfig reads aliasRegex and targetPatterns.

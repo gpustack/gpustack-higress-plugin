@@ -118,7 +118,16 @@ Default `enableOnPathSuffix`:
 /completions /embeddings /images/generations /audio/speech
 /audio/transcriptions /audio/translations /fine_tuning/jobs /moderations
 /image-synthesis /video-synthesis /rerank /messages /responses
+/tokenize /detokenize /chat/completions/batch
 ```
+
+The last three are the custom inference endpoints a Generic Proxy route
+serves with the model named in the JSON body only; they are matched by
+suffix, so `/v1/chat/completions/batch` is listed separately from
+`/completions`. A path outside the list is never read for its `model` and
+keeps the route Envoy matched first — on a Generic Proxy route that is the
+default service, which answers 404 (gpustack/gpustack#7200). ai-proxy will
+gain forwarding for these endpoints separately.
 
 `autoRouting` shape:
 
