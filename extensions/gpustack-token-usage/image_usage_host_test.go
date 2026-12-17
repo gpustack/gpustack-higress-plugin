@@ -37,6 +37,15 @@ type imageExchange struct {
 
 func runImageExchange(t *testing.T, x imageExchange) gjson.Result {
 	t.Helper()
+	report, _ := runImageExchangeWithBody(t, x)
+	return report
+}
+
+// runImageExchangeWithBody is runImageExchange that also returns the body the
+// plugin sent downstream — for a stream, the chunks as the client received
+// them, after the plugin's rewrites.
+func runImageExchangeWithBody(t *testing.T, x imageExchange) (gjson.Result, []byte) {
+	t.Helper()
 	host, status := wasmtest.NewTestHost(imageHostConfig)
 	if status != types.OnPluginStartStatusOK {
 		t.Fatalf("plugin start: %v", status)
@@ -64,9 +73,16 @@ func runImageExchange(t *testing.T, x imageExchange) gjson.Result {
 
 	respHeaders := append([][2]string{{":status", x.status}}, x.respHeaders...)
 	host.CallOnHttpResponseHeaders(respHeaders, wasmtest.WithEndOfStream(x.chunks == nil))
+	// The emulator keeps only the body most recently set by the plugin, so a
+	// stream is collected chunk by chunk.
+	var body []byte
 	for i, chunk := range x.chunks {
 		last := i == len(x.chunks)-1 && !x.abandon
 		host.CallOnHttpStreamingResponseBody(chunk, last)
+		body = append(body, host.GetResponseBody()...)
+	}
+	if x.chunks == nil {
+		body = host.GetResponseBody()
 	}
 	host.CompleteHttp()
 
@@ -74,7 +90,7 @@ func runImageExchange(t *testing.T, x imageExchange) gjson.Result {
 	if len(callouts) != 1 {
 		t.Fatalf("got %d usage reports; want 1", len(callouts))
 	}
-	return gjson.ParseBytes(callouts[0].Body)
+	return gjson.ParseBytes(callouts[0].Body), body
 }
 
 func jsonType() [][2]string { return [][2]string{{"content-type", "application/json"}} }
