@@ -330,9 +330,10 @@ func TestForcePathArmsTheRebuildWithAReportInFlight(t *testing.T) {
 	}
 }
 
-// A backlog must not turn one tick into thousands of synchronous dispatches
-// on the worker thread; the rest waits for the next tick.
-func TestDrainIsCappedPerTick(t *testing.T) {
+// A backlog must not become unbounded concurrency: reports wait on the
+// queue until this VM has a free callout slot, and a tick dispatches no more
+// than the slots it has.
+func TestDispatchIsBoundedByReportsInFlight(t *testing.T) {
 	host := newDispatchHost(t)
 	config := PluginConfig{Endpoint: &EndpointConfig{
 		ServiceName: "gpustack.static",
@@ -341,24 +342,90 @@ func TestDrainIsCappedPerTick(t *testing.T) {
 		TimeoutMs:   5000,
 	}}
 	const extra = 2
-	for i := 0; i < maxDispatchesPerTick+extra; i++ {
+	for i := 0; i < maxReportsInFlight+extra; i++ {
 		enqueueReport(config, config.Endpoint.Path, nil, []byte(`{"total_token":1}`), "route")
 	}
-	if got := host.GetQueueSize(pendingReportsQueueID); got != maxDispatchesPerTick+extra {
-		t.Fatalf("parked reports = %d; want %d", got, maxDispatchesPerTick+extra)
+	if got := host.GetQueueSize(pendingReportsQueueID); got != maxReportsInFlight+extra {
+		t.Fatalf("parked reports = %d; want %d", got, maxReportsInFlight+extra)
 	}
 
 	host.Tick()
-	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != maxDispatchesPerTick {
-		t.Fatalf("dispatched in one tick = %d; want %d", got, maxDispatchesPerTick)
+	callouts := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
+	if len(callouts) != maxReportsInFlight {
+		t.Fatalf("dispatched in one tick = %d; want %d", len(callouts), maxReportsInFlight)
 	}
 	if got := host.GetQueueSize(pendingReportsQueueID); got != extra {
-		t.Fatalf("parked reports after the capped tick = %d; want %d", got, extra)
+		t.Fatalf("parked reports after the bounded tick = %d; want %d", got, extra)
+	}
+	// The emulator shifts the slice it hands out as callouts are answered,
+	// so the ids are taken now rather than read back later.
+	ids := make([]uint32, 0, len(callouts))
+	for _, callout := range callouts {
+		ids = append(ids, callout.CalloutID)
 	}
 
+	// A second tick with every slot still taken dispatches nothing: the
+	// queue is the buffer, not the callout count.
 	tickPastGate(t, host)
-	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != maxDispatchesPerTick+extra {
-		t.Fatalf("dispatched after the second tick = %d; want %d", got, maxDispatchesPerTick+extra)
+	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != maxReportsInFlight {
+		t.Fatalf("dispatched with no free slot = %d; want %d", got, maxReportsInFlight)
+	}
+
+	// Answering the callouts frees the slots, and the rest goes out.
+	for _, id := range ids {
+		host.CallOnHttpCallResponse(id, [][2]string{{":status", "200"}}, nil, nil)
+	}
+	if reportsInFlight != 0 {
+		t.Fatalf("reportsInFlight after the responses = %d; want 0", reportsInFlight)
+	}
+	tickPastGate(t, host)
+	// Answered callouts leave the emulator's list, so what is left is what
+	// this tick dispatched.
+	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != extra {
+		t.Fatalf("dispatched after the slots freed = %d; want %d", got, extra)
+	}
+	if reportsInFlight != extra {
+		t.Fatalf("reportsInFlight after the slots freed = %d; want %d", reportsInFlight, extra)
+	}
+	if got := host.GetQueueSize(pendingReportsQueueID); got != 0 {
+		t.Fatalf("parked reports after the slots freed = %d; want 0", got)
+	}
+}
+
+// The Go SDK has no proxy_on_http_call_failure, so a callout the host fails
+// rather than answers never runs its callback. Its slot is given up once the
+// callout is past its own timeout, or enough of them would stop reporting
+// altogether -- and a late answer must not take a second slot with it.
+func TestExpiredCalloutsReleaseTheirSlot(t *testing.T) {
+	host := newDispatchHost(t)
+	config := PluginConfig{Endpoint: &EndpointConfig{
+		ServiceName: "gpustack.static",
+		ServicePort: 80,
+		Path:        "/v2/usage/gateway-metrics",
+		TimeoutMs:   1,
+	}}
+	enqueueReport(config, config.Endpoint.Path, nil, []byte(`{"total_token":1}`), "route")
+	host.Tick()
+	if reportsInFlight != 1 {
+		t.Fatalf("reportsInFlight = %d; want 1", reportsInFlight)
+	}
+
+	time.Sleep(time.Duration(config.Endpoint.TimeoutMs)*time.Millisecond + inFlightGrace + 100*time.Millisecond)
+	enqueueReport(config, config.Endpoint.Path, nil, []byte(`{"total_token":2}`), "route")
+	tickPastGate(t, host)
+	if reportsInFlight != 1 {
+		t.Fatalf("reportsInFlight after the reaper = %d; want 1", reportsInFlight)
+	}
+	callouts := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
+	if len(callouts) != 2 {
+		t.Fatalf("dispatched reports = %d; want 2 (the reaped slot was reused)", len(callouts))
+	}
+
+	// The reaped callout is answered late; it must not release the slot the
+	// second report is using.
+	host.CallOnHttpCallResponse(callouts[0].CalloutID, [][2]string{{":status", "200"}}, nil, nil)
+	if reportsInFlight != 1 {
+		t.Fatalf("reportsInFlight after the late answer = %d; want 1", reportsInFlight)
 	}
 }
 

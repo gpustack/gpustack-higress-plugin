@@ -57,13 +57,24 @@ const (
 	// accounting is unaffected.
 	reportTickPeriodMs = 100
 
-	// maxDispatchesPerTick bounds one tick's work. Without it a backlog --
-	// a burst, or the seconds a rebuild hold parks reports for -- would be
-	// dispatched as thousands of synchronous calls inside a single tick, on
-	// the worker thread that also serves requests. 256 per 100 ms is well
-	// above any plausible arrival rate while keeping a tick short; a backlog
-	// simply takes more ticks, and reports are only delayed, never dropped.
-	maxDispatchesPerTick = 256
+	// maxReportsInFlight bounds the callouts this VM has outstanding. A
+	// backlog -- a burst, or the seconds a rebuild hold parks reports for --
+	// would otherwise be dispatched as fast as the tick fires: with a 5 s
+	// callout timeout and a slow usage endpoint that is thousands of
+	// concurrent requests, which exhausts the host and the usage service
+	// and then loses the reports whose `Post` fails. The queue is the buffer
+	// instead: reports stay parked until a slot frees, so a slow endpoint
+	// costs latency, not concurrency. Because callouts are only answered
+	// between ticks, this also bounds what a single tick dispatches.
+	maxReportsInFlight = 64
+
+	// inFlightGrace is how long past a callout's own timeout its slot is
+	// kept. The Go SDK has no proxy_on_http_call_failure, so a callout the
+	// host fails rather than answers never runs its callback and would hold
+	// a slot for ever -- which, with the bound above, would stop reporting
+	// altogether. Past the deadline the slot is released and logged; a late
+	// answer then finds nothing to release.
+	inFlightGrace = time.Second
 
 	// rebuildAfterRequests and rebuildMaxMemBytes are the thresholds this
 	// plugin used to give the host through WithRebuildAfterRequests /
@@ -148,6 +159,13 @@ var (
 	// answered. A report is at risk exactly while it is counted here.
 	reportsInFlight int
 
+	// inFlightCallouts maps each outstanding callout to the moment its slot
+	// is given up if the host never answers it, and nextCalloutID names
+	// them. A report counts once: it is released by its own callback, by its
+	// dispatch error, or by the reaper -- whichever comes first.
+	inFlightCallouts = map[uint64]time.Time{}
+	nextCalloutID    uint64
+
 	// requestsSinceStart drives the request-count rebuild trigger.
 	requestsSinceStart uint64
 
@@ -199,6 +217,8 @@ func onPluginStartOrReload(wrapper.PluginContext) error {
 	pendingReportsRegistered = false
 	clusterClients = map[string]*wrapper.ClusterClient[wrapper.FQDNCluster]{}
 	reportsInFlight = 0
+	inFlightCallouts = map[uint64]time.Time{}
+	nextCalloutID = 0
 	requestsSinceStart = 0
 	rebuildWanted = false
 	rebuildWantedSince = time.Time{}
@@ -320,12 +340,13 @@ func dispatchPendingReports() {
 	}
 }
 
-// drainQueuedReports dispatches what is parked, at most maxDispatchesPerTick
-// reports, and says whether the queue is empty now. An empty queue is the
-// common case and is not an error; anything else is logged, because a queue
-// the host no longer knows would otherwise stop dispatching silently.
+// drainQueuedReports dispatches what is parked while this VM has a free
+// callout slot, and says whether the queue is empty now. An empty queue is
+// the common case and is not an error; anything else is logged, because a
+// queue the host no longer knows would otherwise stop dispatching silently.
 func drainQueuedReports() bool {
-	for dispatched := 0; dispatched < maxDispatchesPerTick; dispatched++ {
+	reapExpiredCallouts()
+	for reportsInFlight < maxReportsInFlight {
 		data, err := proxywasm.DequeueSharedQueue(pendingReportsQueueID)
 		if err != nil {
 			if errors.Is(err, types.ErrorStatusEmpty) {
@@ -345,26 +366,53 @@ func drainQueuedReports() bool {
 		}
 		dispatchReport(report)
 	}
-	proxywasm.LogDebugf("dispatchPendingReports: dispatched %d reports, more are queued", maxDispatchesPerTick)
+	proxywasm.LogDebugf("dispatchPendingReports: %d reports in flight, leaving the rest queued", reportsInFlight)
 	return false
+}
+
+// reapExpiredCallouts gives up the slots of callouts the host never answered.
+// Without it one such callout would hold a slot for the life of the VM, and
+// enough of them would stop reporting altogether.
+func reapExpiredCallouts() {
+	now := time.Now()
+	for id, deadline := range inFlightCallouts {
+		if now.Before(deadline) {
+			continue
+		}
+		delete(inFlightCallouts, id)
+		reportsInFlight--
+		proxywasm.LogWarnf("dispatchPendingReports: a usage report was never answered; releasing its slot")
+	}
+}
+
+// releaseInFlight gives a callout's slot back, once. A callout that was
+// already reaped, or that belongs to a plugin context that is gone, finds
+// nothing to release.
+func releaseInFlight(id uint64, generation uint64) {
+	if generation != dispatchGeneration {
+		return
+	}
+	if _, ok := inFlightCallouts[id]; !ok {
+		return
+	}
+	delete(inFlightCallouts, id)
+	reportsInFlight--
 }
 
 // dispatchReport sends one report and accounts for it until it is answered.
 func dispatchReport(report pendingReport) {
 	route := report.Route
 	generation := dispatchGeneration
+	id := nextCalloutID
+	nextCalloutID++
+	inFlightCallouts[id] = time.Now().Add(time.Duration(report.TimeoutMs)*time.Millisecond + inFlightGrace)
 	reportsInFlight++
 	err := clusterClient(report.ServiceName, report.ServicePort).Post(
 		report.Path,
 		report.Headers,
 		report.Body,
 		func(statusCode int, _ http.Header, _ []byte) {
-			// A callout the host answered after a later plugin start belongs
-			// to a plugin context that is gone; counting it here would take
-			// this context's own reports off the books.
-			if generation == dispatchGeneration {
-				reportsInFlight--
-			}
+			releaseInFlight(id, generation)
 			if statusCode/100 != 2 {
 				proxywasm.LogWarnf("reportMetrics: unexpected status %d for route %s", statusCode, route)
 			} else {
@@ -374,7 +422,7 @@ func dispatchReport(report pendingReport) {
 		report.TimeoutMs,
 	)
 	if err != nil {
-		reportsInFlight--
+		releaseInFlight(id, generation)
 		proxywasm.LogErrorf("reportMetrics: dispatch failed for route %s: %v", route, err)
 	}
 }
