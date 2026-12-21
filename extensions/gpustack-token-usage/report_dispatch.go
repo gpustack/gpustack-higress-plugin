@@ -72,14 +72,26 @@ const (
 	rebuildAfterRequests = 1000
 	rebuildMaxMemBytes   = 200 * 1024 * 1024
 
-	// rebuildHoldMax bounds how long the plugin keeps reports parked while it
-	// waits for a stream to ask the host for a rebuild, and then for the host
-	// to act on it. The host may defer a rebuild (it enforces a minimum
-	// interval and skips while the previous handle is still referenced), and
-	// a hold that never ends would stop reporting altogether -- a worse
-	// failure than the one being fixed. On expiry the plugin resumes
-	// dispatching and asks again once a stream arrives.
-	rebuildHoldMax = 5 * time.Second
+	// rebuildArmedMax bounds how long the plugin waits for a stream to turn a
+	// safe point into an actual request. Nothing has been asked of the host
+	// yet, so giving up is free: the plugin resumes dispatching and asks
+	// again when a stream arrives.
+	rebuildArmedMax = 5 * time.Second
+
+	// rebuildHoldMax bounds how long the plugin keeps reports parked after a
+	// stream has asked the host for a rebuild. The flag cannot be withdrawn
+	// and the host rebuilds at the next stream it creates, so for as long as
+	// this VM lives the only way to lose nothing is to dispatch nothing --
+	// which is what a hold does. The bound exists only for a host that never
+	// rebuilds: past it the plugin resumes dispatching, logs an error and
+	// stops asking (the flag is already set), accepting that a rebuild
+	// landing after that can cancel what is then in flight. Five minutes is
+	// far longer than any rebuild takes and still bounds the queue.
+	rebuildHoldMax = 5 * time.Minute
+
+	// rebuildHoldWarnAfter is when a pending rebuild is worth a warning: by
+	// then the host has had thousands of streams to act on it.
+	rebuildHoldWarnAfter = 30 * time.Second
 
 	// rebuildForceAfter bounds how long a due rebuild waits for a safe point.
 	// The Go SDK has no proxy_on_http_call_failure, so a report the host
@@ -147,14 +159,21 @@ var (
 
 	// rebuildArmed is set at a safe point: this VM has stopped dispatching
 	// and the next stream must ask the host for the rebuild.
-	rebuildArmed bool
+	rebuildArmed      bool
+	rebuildArmedSince time.Time
+
+	// rebuildAsked records that a stream wrote the host's rebuild flag. It
+	// stays set for the life of this VM: the flag cannot be withdrawn, and
+	// asking again would change nothing.
+	rebuildAsked bool
 
 	// rebuildHold is set once a stream has asked: the host takes the VM at
 	// the next stream it creates, and until it has, this VM must not put a
-	// report in flight. rebuildHoldSince is when dispatch stopped, and it is
-	// restarted when the ask lands so the host gets its own window.
-	rebuildHold      bool
-	rebuildHoldSince time.Time
+	// report in flight. rebuildHoldSince is when the ask landed, and
+	// rebuildHoldWarned keeps the standing warning to one line.
+	rebuildHold       bool
+	rebuildHoldSince  time.Time
+	rebuildHoldWarned bool
 
 	// rebuildDeferred is set when a hold expired without the host
 	// rebuilding. Dispatch resumes, and the ask is retried only once a
@@ -184,8 +203,11 @@ func onPluginStartOrReload(wrapper.PluginContext) error {
 	rebuildWanted = false
 	rebuildWantedSince = time.Time{}
 	rebuildArmed = false
+	rebuildArmedSince = time.Time{}
+	rebuildAsked = false
 	rebuildHold = false
 	rebuildHoldSince = time.Time{}
+	rebuildHoldWarned = false
 	rebuildDeferred = false
 	queueErrorLogged = false
 	return nil
@@ -253,17 +275,31 @@ func dispatchPendingReports() {
 	if !pendingReportsRegistered {
 		return
 	}
-	if rebuildArmed || rebuildHold {
-		if time.Since(rebuildHoldSince) < rebuildHoldMax {
-			// Waiting for a stream to ask, then for the host to take this
-			// VM. Reports keep piling up on the shared queue, where the
-			// next VM will find them.
+	if rebuildArmed {
+		if time.Since(rebuildArmedSince) < rebuildArmedMax {
+			// Waiting for a stream to ask. Nothing has been asked of the
+			// host, so reports are safe either way; they keep piling up on
+			// the shared queue, where the next VM will find them.
 			return
 		}
-		proxywasm.LogWarnf("dispatchPendingReports: no rebuild within %s, resuming dispatch", rebuildHoldMax)
+		proxywasm.LogWarnf("dispatchPendingReports: no stream within %s, resuming dispatch", rebuildArmedMax)
 		rebuildArmed = false
-		rebuildHold = false
 		rebuildDeferred = true
+	}
+	if rebuildHold {
+		if time.Since(rebuildHoldSince) < rebuildHoldMax {
+			if !rebuildHoldWarned && time.Since(rebuildHoldSince) >= rebuildHoldWarnAfter {
+				rebuildHoldWarned = true
+				proxywasm.LogWarnf("dispatchPendingReports: rebuild requested %s ago and the host has not acted; reports stay parked",
+					rebuildHoldWarnAfter)
+			}
+			// The host rebuilds at the next stream it creates; until it
+			// has, anything this VM dispatched could be cancelled with it.
+			return
+		}
+		proxywasm.LogErrorf("dispatchPendingReports: no rebuild %s after the request, resuming dispatch; a rebuild landing now can cancel what is in flight",
+			rebuildHoldMax)
+		rebuildHold = false
 	}
 
 	drained := drainQueuedReports()
@@ -272,7 +308,7 @@ func dispatchPendingReports() {
 	// lose a report, because from this point this VM dispatches nothing more
 	// and anything a still-running stream produces stays on the shared
 	// queue.
-	if rebuildWanted {
+	if rebuildWanted && !rebuildAsked {
 		switch {
 		case drained && reportsInFlight == 0:
 			armRebuildForStream()
@@ -360,7 +396,7 @@ func clusterClient(serviceName string, servicePort int64) *wrapper.ClusterClient
 func armRebuildForStream() {
 	rebuildWanted = false
 	rebuildArmed = true
-	rebuildHoldSince = time.Now()
+	rebuildArmedSince = time.Now()
 	proxywasm.LogInfof("dispatchPendingReports: rebuild is safe, waiting for a stream to request it")
 }
 
@@ -395,7 +431,7 @@ func noteRequestForRebuild() {
 		rebuildDeferred = false
 		armRebuild()
 	}
-	if rebuildArmed {
+	if rebuildArmed && !rebuildAsked {
 		requestRebuild()
 	}
 }
@@ -413,7 +449,9 @@ func requestRebuild() {
 		armRebuild()
 		return
 	}
+	rebuildAsked = true
 	rebuildHold = true
 	rebuildHoldSince = time.Now()
-	proxywasm.LogInfof("noteRequestForRebuild: requested a VM rebuild, holding dispatch for up to %s", rebuildHoldMax)
+	rebuildHoldWarned = false
+	proxywasm.LogInfof("noteRequestForRebuild: requested a VM rebuild, holding dispatch until the host rebuilds (at most %s)", rebuildHoldMax)
 }

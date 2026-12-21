@@ -207,15 +207,51 @@ func TestReportsAreHeldWhileARebuildIsPending(t *testing.T) {
 		t.Fatalf("dispatched %d reports during the hold; want 0", got)
 	}
 
-	// The host may defer a rebuild; a hold that never ends would stop
-	// reporting altogether, so it expires.
+	// The host may never rebuild. The hold is bounded so that reporting
+	// cannot stop for good, and past the bound this VM does not ask again:
+	// the flag is already set and asking changes nothing.
 	rebuildHoldSince = time.Now().Add(-rebuildHoldMax - time.Second)
 	tickPastGate(t, host)
 	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != 1 {
 		t.Fatalf("dispatched %d reports after the hold expired; want 1", got)
 	}
+	if !rebuildAsked || rebuildArmed {
+		t.Fatalf("after the hold expired: asked=%v armed=%v; want asked and not armed", rebuildAsked, rebuildArmed)
+	}
+}
+
+// A safe point that no stream turns into a request is free to give up:
+// nothing has been asked of the host, so dispatch simply resumes and the
+// ask waits for a stream.
+func TestArmedRebuildIsGivenUpWhenNoStreamArrives(t *testing.T) {
+	host := newDispatchHost(t)
+	armRebuild()
+	host.Tick()
+	if !rebuildArmed {
+		t.Fatal("not armed at a safe point")
+	}
+
+	rebuildArmedSince = time.Now().Add(-rebuildArmedMax - time.Second)
+	tickPastGate(t, host)
+	if rebuildArmed {
+		t.Fatal("still armed after the armed window expired")
+	}
 	if !rebuildDeferred {
-		t.Fatal("the ask was not deferred to the next stream after the hold expired")
+		t.Fatal("the ask was not deferred to the next stream")
+	}
+	if rebuildRequested(host) {
+		t.Fatal("the host was asked for a rebuild without a stream")
+	}
+
+	// The deferred ask is retried when a stream arrives -- as a want, not as
+	// a request: the stream that re-arms it has a report of its own in
+	// flight, so the next safe point is what turns it into an ask.
+	runDispatchExchange(t, host)
+	if !rebuildWanted {
+		t.Fatal("the deferred ask was not re-armed by the stream")
+	}
+	if rebuildRequested(host) {
+		t.Fatal("the host was asked for a rebuild outside a safe point")
 	}
 }
 
@@ -373,9 +409,9 @@ func TestPluginStartResetsDispatchState(t *testing.T) {
 	if err := onPluginStartOrReload(nil); err != nil {
 		t.Fatalf("plugin start: %v", err)
 	}
-	if reportsInFlight != 0 || rebuildWanted || rebuildArmed || rebuildHold || pendingReportsRegistered {
-		t.Fatalf("state carried into the next plugin start: inFlight=%d wanted=%v armed=%v hold=%v registered=%v",
-			reportsInFlight, rebuildWanted, rebuildArmed, rebuildHold, pendingReportsRegistered)
+	if reportsInFlight != 0 || rebuildWanted || rebuildArmed || rebuildHold || rebuildAsked || pendingReportsRegistered {
+		t.Fatalf("state carried into the next plugin start: inFlight=%d wanted=%v armed=%v hold=%v asked=%v registered=%v",
+			reportsInFlight, rebuildWanted, rebuildArmed, rebuildHold, rebuildAsked, pendingReportsRegistered)
 	}
 
 	// The previous context's report is answered late; it belongs to a plugin
