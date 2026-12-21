@@ -539,11 +539,6 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 			Port: config.Endpoint.ServicePort,
 		})
 	}
-	// The report queue and the tick that drains it are plugin-wide, not
-	// per-rule, so this registers them at most once per plugin start and a
-	// rule that reports nothing leaves them alone.
-	initReportDispatch(*config)
-
 	config.HeaderAdd = make(map[string]string)
 	for k, v := range json.Get("header_add").Map() {
 		config.HeaderAdd[k] = v.String()
@@ -622,6 +617,14 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 		}
 		config.ClusterNameMatchers = append(config.ClusterNameMatchers, re)
 	}
+
+	// Last, so that a configuration this function rejects -- a bad
+	// tokenEstimation block, an attributionHeaders entry, a cluster_name
+	// regexp -- does not leave a queue and a drain registered for a config
+	// no request will ever use. The queue and the tick are plugin-wide, not
+	// per-rule: this registers them at most once per plugin start, and a
+	// rule that reports nothing leaves them alone.
+	initReportDispatch(*config)
 
 	return nil
 }

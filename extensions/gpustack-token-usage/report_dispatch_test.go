@@ -422,3 +422,22 @@ func TestPluginStartResetsDispatchState(t *testing.T) {
 		t.Fatalf("reportsInFlight after a stale response = %d; want 0", reportsInFlight)
 	}
 }
+
+// A configuration parseConfig rejects must not leave a queue and a drain
+// registered: no request will ever use that configuration.
+func TestRejectedConfigDoesNotRegisterTheQueue(t *testing.T) {
+	cfg := json.RawMessage(`{
+		"endpoint": {"service_name": "gpustack.static", "service_port": 80, "path": "/v2/usage/gateway-metrics"},
+		"additionalClusterNameRegexps": ["("]
+	}`)
+	host, status := wasmtest.NewTestHost(cfg)
+	// The emulator hands out a process-wide mock-host lock that only Reset
+	// releases, so a rejected start has to be reset like any other.
+	t.Cleanup(host.Reset)
+	if status == types.OnPluginStartStatusOK {
+		t.Fatal("plugin start succeeded with an invalid cluster_name regexp")
+	}
+	if pendingReportsRegistered || tickRegistered {
+		t.Fatalf("registered for a rejected config: registered=%v tick=%v", pendingReportsRegistered, tickRegistered)
+	}
+}

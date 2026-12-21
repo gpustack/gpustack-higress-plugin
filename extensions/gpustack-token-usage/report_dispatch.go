@@ -310,7 +310,7 @@ func dispatchPendingReports() {
 	// queue.
 	if rebuildWanted && !rebuildAsked {
 		switch {
-		case drained && reportsInFlight == 0:
+		case drained && reportsInFlight <= 0:
 			armRebuildForStream()
 		case time.Since(rebuildWantedSince) >= rebuildForceAfter:
 			proxywasm.LogWarnf("dispatchPendingReports: %d reports still in flight after %s, asking for the rebuild anyway",
