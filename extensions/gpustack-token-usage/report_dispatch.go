@@ -38,11 +38,13 @@ import (
 // JSON array. A batch that fails -- a non-2xx answer, a dispatch the host
 // refuses, a callout the host never answers at all -- is put back on the queue
 // with its attempt count raised, up to `maxReportAttempts`. That makes
-// delivery **at-least-once**, which is only safe because every report carries
-// a `report_id` derived from its own content (see reportMetrics): the server
-// deduplicates on it, so a retried report cannot be counted twice. The plugin
-// itself never invents a report and never changes a body, so a retry is
-// byte-identical to the first attempt.
+// delivery **at-least-once**. The plugin itself never invents a report and
+// never changes a body, so a retry is byte-identical to the first attempt.
+// Making that safe is the server's half: it deduplicates on `request_id`
+// inside its ingest buffer window (about 10 s), so a retry that lands inside
+// the window cannot count a request twice. A fallback pass reports twice under
+// the same `request_id`; if both reports land inside the window the second is
+// dropped, which is an accepted trade for idempotent retries.
 //
 // The plugin also owns the rebuild decision rather than handing it to the host
 // on a request count. It asks for a rebuild only at a point where losing the
@@ -91,8 +93,9 @@ const (
 
 	// maxReportAttempts is how many times one report is dispatched before
 	// it is given up on. Retries are cheap here -- the report is already on
-	// the queue, and the server deduplicates on report_id -- but an
-	// endpoint that is down would otherwise be retried for ever.
+	// the queue, and the server deduplicates on request_id inside its ingest
+	// window -- but an endpoint that is down would otherwise be retried for
+	// ever.
 	maxReportAttempts = 3
 
 	// inFlightGrace is how long past a callout's own timeout its slot is
@@ -145,8 +148,8 @@ const (
 //
 // Body is a json.RawMessage: the report body is already JSON (`reportMetrics`
 // marshals it), so embedding it as-is avoids the base64 round trip a []byte
-// field would cost on both sides. It is never rewritten, so the `report_id`
-// inside it is the same on every attempt.
+// field would cost on both sides. It is never rewritten, so a retry is
+// byte-identical to the first attempt.
 type pendingReport struct {
 	ServiceName string          `json:"service_name"`
 	ServicePort int64           `json:"service_port"`
@@ -323,8 +326,8 @@ func enqueueReport(config PluginConfig, path string, headers [][2]string, body [
 }
 
 // parkPendingReport puts a report on the shared queue, body untouched. A
-// requeue and a first park are the same operation: the body is what carries
-// the report_id the server deduplicates on, and it is never rewritten.
+// requeue and a first park are the same operation: the body is what the
+// server sees, and it is never rewritten.
 func parkPendingReport(report pendingReport) {
 	data, err := json.Marshal(report)
 	if err != nil {
@@ -475,8 +478,8 @@ func drainQueuedReports() bool {
 
 // dispatchBatch sends one batch: the report bodies as a JSON array, in one
 // callout. A batch that fails goes back on the queue with its attempt counts
-// raised; the bodies are never touched, so the server sees the same
-// report_id on every attempt.
+// raised; the bodies are never touched, so a retry is byte-identical to the
+// first attempt.
 func dispatchBatch(reports []pendingReport) {
 	bodies := make([]json.RawMessage, 0, len(reports))
 	timeoutMs := uint32(0)

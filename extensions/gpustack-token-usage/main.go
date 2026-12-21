@@ -3,8 +3,6 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -455,17 +453,6 @@ type ModelUsageMetrics struct {
 	// their configured attribute name. Absent headers contribute nothing;
 	// the map is omitted entirely when no dimension yielded a value.
 	Attributes map[string]string `json:"attributes,omitempty"`
-	// ReportID identifies this report by its content: the SHA-256, hex, of
-	// the report marshalled without the field itself (see reportMetrics).
-	// It is what makes the plugin's at-least-once delivery safe -- a batch
-	// that failed and is retried carries the same id, and the server
-	// deduplicates on it, so a retry cannot count a request twice. Derived,
-	// never random: crypto/rand under GOOS=wasip1 needs WASI random_get,
-	// which the host is not obliged to provide, and a content hash is
-	// reproducible besides. It is not a request key -- a fallback pass of
-	// one downstream request is two reports with two ids, exactly as it is
-	// two rows.
-	ReportID string `json:"report_id,omitempty"`
 }
 
 func matchPathSuffix(targetURI string, suffixes []string) bool {
@@ -2323,18 +2310,6 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 		count, pixels := reportedImageUsage(ctx, completed)
 		metrics.ImageCount, metrics.ImagePixelCount = &count, &pixels
 	}
-
-	// The id is the hash of the report as it stands without one, so it is
-	// stable across retries and across a VM rebuild: nothing downstream
-	// ever rewrites the body, and the same request produces the same
-	// canonical JSON.
-	canonical, err := json.Marshal(metrics)
-	if err != nil {
-		proxywasm.LogErrorf("reportMetrics: failed to marshal metrics: %v", err)
-		return
-	}
-	sum := sha256.Sum256(canonical)
-	metrics.ReportID = hex.EncodeToString(sum[:])
 
 	body, err := json.Marshal(metrics)
 	if err != nil {

@@ -1,9 +1,7 @@
 package main
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"testing"
 	"time"
@@ -12,7 +10,6 @@ import (
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
 	wasmtest "github.com/higress-group/wasm-go/pkg/test"
 	"github.com/tidwall/gjson"
-	"github.com/tidwall/sjson"
 )
 
 // These cover the report path itself: where a report is parked, how it is
@@ -254,7 +251,7 @@ func TestDispatchIsBoundedByCalloutsInFlight(t *testing.T) {
 }
 
 // A batch the endpoint refuses goes back on the queue, attempts raised, and
-// the retry carries the same report_id.
+// the retry carries the same body.
 func TestNon2xxRetriesTheBatch(t *testing.T) {
 	host := newDispatchHost(t)
 	runDispatchExchange(t, host)
@@ -263,7 +260,7 @@ func TestNon2xxRetriesTheBatch(t *testing.T) {
 	if len(callouts) != 1 {
 		t.Fatalf("dispatched batches = %d; want 1", len(callouts))
 	}
-	firstID := gjson.ParseBytes(callouts[0].Body).Get("0.report_id").String()
+	first := string(callouts[0].Body)
 	answerBatch(host, callouts[0].CalloutID, "500")
 
 	// A failed batch is back on the queue at once, not held in the VM: the
@@ -276,8 +273,8 @@ func TestNon2xxRetriesTheBatch(t *testing.T) {
 	if len(retried) != 1 {
 		t.Fatalf("batches after the retry = %d; want 1", len(retried))
 	}
-	if got := batchReports(t, retried[0])[0].Get("report_id").String(); got != firstID {
-		t.Fatalf("report_id changed across the retry: %s", retried[0].Body)
+	if got := string(retried[0].Body); got != first {
+		t.Fatalf("the retry changed the batch body: %s", got)
 	}
 }
 
@@ -368,28 +365,6 @@ func TestAttemptsAreCapped(t *testing.T) {
 	}
 	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != 0 {
 		t.Fatalf("batches after the report was dropped = %d; want 0", got)
-	}
-}
-
-// The id is the hash of the report without it, so it is reproducible: a
-// consumer can recompute it, and a retry carries the same one.
-func TestReportIDIsTheHashOfTheReport(t *testing.T) {
-	host := newDispatchHost(t)
-	runDispatchExchange(t, host)
-	callouts := drainPendingReports(t, host)
-	report := batchReports(t, callouts[0])[0]
-
-	id := report.Get("report_id").String()
-	if len(id) != 64 {
-		t.Fatalf("report_id = %q; want 64 hex characters", id)
-	}
-	canonical, err := sjson.DeleteBytes([]byte(report.Raw), "report_id")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(canonical)
-	if got := hex.EncodeToString(sum[:]); got != id {
-		t.Fatalf("report_id = %s; want the hash of the report without it (%s)", id, got)
 	}
 }
 
