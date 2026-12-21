@@ -340,7 +340,9 @@ func parkPendingReport(report pendingReport) {
 }
 
 // endpointKey groups reports that can travel in one callout: same cluster,
-// same path, same headers.
+// same path, same headers. The headers are sorted when they are built
+// (buildReportHeaders), so map iteration order cannot split one endpoint into
+// several batches.
 func endpointKey(report pendingReport) string {
 	headers, err := json.Marshal(report.Headers)
 	if err != nil {

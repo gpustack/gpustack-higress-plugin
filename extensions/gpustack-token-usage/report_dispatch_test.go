@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -200,6 +201,53 @@ func TestReportsAreGroupedAndBatched(t *testing.T) {
 	}
 	if len(byEndpoint) != 3 {
 		t.Fatalf("reports went to %d endpoints; want 3 (%v)", len(byEndpoint), byEndpoint)
+	}
+}
+
+// header_add is a map, so its iteration order is random. The grouping key
+// marshals the header slice as-is, so reports for one endpoint must build the
+// same slice regardless of iteration order or they land in separate batches.
+func TestReportHeadersAreStableAcrossMapIterationOrder(t *testing.T) {
+	host := newDispatchHost(t)
+	config := dispatchConfig("gpustack.static", "/v2/usage/gateway-metrics")
+	first := buildReportHeaders(map[string]string{
+		"x-api-key": "secret",
+		"x-org":     "org",
+		"x-tenant":  "tenant",
+		"x-user":    "user",
+		"x-version": "1",
+	})
+	second := buildReportHeaders(map[string]string{
+		"x-version": "1",
+		"x-user":    "user",
+		"x-tenant":  "tenant",
+		"x-org":     "org",
+		"x-api-key": "secret",
+	})
+	want := [][2]string{
+		{"content-type", "application/json"},
+		{"x-api-key", "secret"},
+		{"x-org", "org"},
+		{"x-tenant", "tenant"},
+		{"x-user", "user"},
+		{"x-version", "1"},
+	}
+	if !reflect.DeepEqual(first, want) {
+		t.Fatalf("headers are not sorted by key then value: %v", first)
+	}
+	if !reflect.DeepEqual(first, second) {
+		t.Fatalf("header order follows map iteration: %v vs %v", first, second)
+	}
+
+	for _, headers := range [][][2]string{first, second} {
+		enqueueReport(config, config.Endpoint.Path, headers, []byte(`{"total_token":1}`), "route")
+	}
+	callouts := drainPendingReports(t, host)
+	if len(callouts) != 1 {
+		t.Fatalf("reports with the same header set were split into %d batches; want 1", len(callouts))
+	}
+	if got := len(batchReports(t, callouts[0])); got != 2 {
+		t.Fatalf("the batch carries %d reports; want 2", got)
 	}
 }
 

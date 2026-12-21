@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -2317,10 +2318,7 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 		return
 	}
 
-	reportHeaders := [][2]string{{"content-type", "application/json"}}
-	for k, v := range config.HeaderAdd {
-		reportHeaders = append(reportHeaders, [2]string{k, v})
-	}
+	reportHeaders := buildReportHeaders(config.HeaderAdd)
 
 	path := config.Endpoint.Path
 	if path == "" {
@@ -2331,6 +2329,26 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 	// parked on the plugin context's queue is one a VM rebuild cannot cancel
 	// — see report_dispatch.go.
 	enqueueReport(config, path, reportHeaders, body, clusterName)
+}
+
+// buildReportHeaders returns the headers a report callout carries, sorted by
+// key and then value. header_add is a map, so ranging over it would give every
+// report a different order; endpointKey marshals the slice as-is, and an
+// endpoint whose headers came out in a different order would be split into
+// separate batches instead of one.
+func buildReportHeaders(headerAdd map[string]string) [][2]string {
+	headers := make([][2]string, 0, len(headerAdd)+1)
+	headers = append(headers, [2]string{"content-type", "application/json"})
+	for k, v := range headerAdd {
+		headers = append(headers, [2]string{k, v})
+	}
+	sort.Slice(headers, func(i, j int) bool {
+		if headers[i][0] != headers[j][0] {
+			return headers[i][0] < headers[j][0]
+		}
+		return headers[i][1] < headers[j][1]
+	})
+	return headers
 }
 
 // reportedEstimates is the host-side half of the estimate: it reads the
