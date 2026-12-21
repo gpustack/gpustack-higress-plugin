@@ -165,3 +165,63 @@ func TestRequestCountArmsTheRebuild(t *testing.T) {
 		t.Fatalf("rebuild not armed after %d requests", rebuildAfterRequests)
 	}
 }
+
+// The queue and its drain are plugin-wide. parseConfig runs once per rule, so
+// a rule that reports nothing is parsed after the ones that do -- and must not
+// take the queue away from them.
+func TestRuleWithoutAnEndpointDoesNotDisableReporting(t *testing.T) {
+	cfg := json.RawMessage(`{
+		"endpoint": {"service_name": "gpustack.static", "service_port": 80, "path": "/v2/usage/gateway-metrics"},
+		"_rules_": [
+			{"_match_domain_": ["never.invalid"]}
+		]
+	}`)
+	host, status := wasmtest.NewTestHost(cfg)
+	if status != types.OnPluginStartStatusOK {
+		t.Fatalf("plugin start: %v", status)
+	}
+	t.Cleanup(host.Reset)
+	if !pendingReportsRegistered {
+		t.Fatal("the endpoint-less rule unregistered the report queue")
+	}
+
+	runDispatchExchange(t, host)
+	if got := len(drainPendingReports(t, host)); got != 1 {
+		t.Fatalf("dispatched reports = %d; want 1", got)
+	}
+}
+
+// A plugin start is a new plugin context: what the previous one was counting
+// is the host's to cancel, and the wrapper drops the tick functions it
+// collected, so the drain has to be registered again.
+func TestPluginStartResetsDispatchState(t *testing.T) {
+	host := newDispatchHost(t)
+	runDispatchExchange(t, host)
+	armRebuild()
+	drainPendingReports(t, host)
+	if reportsInFlight != 1 {
+		t.Fatalf("reportsInFlight = %d; want 1", reportsInFlight)
+	}
+	if _, err := host.GetProperty([]string{"wasm_need_rebuild"}); err == nil {
+		t.Fatal("rebuild requested while a report was still in flight")
+	}
+
+	// The harness can hold only one host at a time, so the next plugin start
+	// is driven directly. That it runs on every real start is what makes
+	// each host in this package begin from clean state.
+	if err := onPluginStartOrReload(nil); err != nil {
+		t.Fatalf("plugin start: %v", err)
+	}
+	if reportsInFlight != 0 || rebuildWanted || rebuildHold || pendingReportsRegistered {
+		t.Fatalf("state carried into the next plugin start: inFlight=%d wanted=%v hold=%v registered=%v",
+			reportsInFlight, rebuildWanted, rebuildHold, pendingReportsRegistered)
+	}
+
+	// The previous context's report is answered late; it belongs to a plugin
+	// context that is gone and must not take this one's count negative.
+	callouts := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
+	host.CallOnHttpCallResponse(callouts[0].CalloutID, [][2]string{{":status", "200"}}, nil, nil)
+	if reportsInFlight != 0 {
+		t.Fatalf("reportsInFlight after a stale response = %d; want 0", reportsInFlight)
+	}
+}

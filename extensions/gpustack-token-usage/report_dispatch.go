@@ -91,6 +91,17 @@ var (
 	pendingReportsQueueID    uint32
 	pendingReportsRegistered bool
 
+	// tickRegistered says the drain has been registered for this plugin
+	// start. parseConfig runs once for the global config and once per rule,
+	// and the wrapper keeps every tick function it is handed until the next
+	// start, so registering per parse would drain the queue once per rule.
+	tickRegistered bool
+
+	// dispatchGeneration identifies the plugin start that dispatched a
+	// report. A callout answered after a later start belongs to a plugin
+	// context that is gone, and must not touch this one's counters.
+	dispatchGeneration uint64
+
 	// reportsInFlight counts callouts this VM has dispatched and not yet had
 	// answered. A report is at risk exactly while it is counted here.
 	reportsInFlight int
@@ -111,15 +122,15 @@ var (
 	rebuildHoldSince time.Time
 )
 
-// initReportDispatch is called from parseConfig, so it runs on the plugin
-// context and on every plugin start. It resets the dispatch state because
-// package state survives a reconfigure within one VM, and registers the shared
-// queue and the tick that drains it.
-//
-// parseConfig runs once per rule when the configuration carries `_rules_`, so
-// this may register the tick more than once. That is harmless: an extra drain
-// finds the queue empty, and the rebuild check is idempotent.
-func initReportDispatch(config PluginConfig) {
+// onPluginStartOrReload runs once per plugin start, before the wrapper reads
+// the configuration and drops the tick functions it collected from the
+// previous one. It is where a new plugin context begins: package state
+// survives a reconfigure within one VM, and the callouts of the context that
+// just went away are the host's to cancel, so nothing it was counting may be
+// carried into this one.
+func onPluginStartOrReload(wrapper.PluginContext) error {
+	dispatchGeneration++
+	tickRegistered = false
 	pendingReportsQueueID = 0
 	pendingReportsRegistered = false
 	reportsInFlight = 0
@@ -127,8 +138,22 @@ func initReportDispatch(config PluginConfig) {
 	rebuildWanted = false
 	rebuildWantedSince = time.Time{}
 	rebuildHold = false
+	return nil
+}
 
+// initReportDispatch is called from parseConfig, so it runs on the plugin
+// context, once for the global config and once per rule when the config
+// carries `_rules_`. It registers the shared queue and the tick that drains
+// it, at most once per plugin start.
+//
+// A rule without an endpoint returns early without touching the plugin-wide
+// state: the queue is shared by every rule, and a rule that reports nothing
+// must not take it away from the rules that do.
+func initReportDispatch(config PluginConfig) {
 	if config.ReportClient == nil || config.Endpoint == nil {
+		return
+	}
+	if tickRegistered {
 		return
 	}
 	id, err := proxywasm.RegisterSharedQueue(pendingReportsQueueName)
@@ -138,6 +163,7 @@ func initReportDispatch(config PluginConfig) {
 	}
 	pendingReportsQueueID = id
 	pendingReportsRegistered = true
+	tickRegistered = true
 	wrapper.RegisterTickFunc(reportTickPeriodMs, dispatchPendingReports)
 }
 
@@ -224,13 +250,19 @@ func dispatchReport(report pendingReport) {
 		Port: report.ServicePort,
 	})
 	route := report.Route
+	generation := dispatchGeneration
 	reportsInFlight++
 	err := client.Post(
 		report.Path,
 		report.Headers,
 		report.Body,
 		func(statusCode int, _ http.Header, _ []byte) {
-			reportsInFlight--
+			// A callout the host answered after a later plugin start belongs
+			// to a plugin context that is gone; counting it here would take
+			// this context's own reports off the books.
+			if generation == dispatchGeneration {
+				reportsInFlight--
+			}
 			if statusCode/100 != 2 {
 				proxywasm.LogWarnf("reportMetrics: unexpected status %d for route %s", statusCode, route)
 			} else {

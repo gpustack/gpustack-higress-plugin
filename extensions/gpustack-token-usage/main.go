@@ -263,6 +263,10 @@ func init() {
 		// the usage report is one. This plugin rebuilds on the same two
 		// thresholds, at a point where no report is at risk; see
 		// report_dispatch.go.
+		// The queue and its drain are plugin-wide and must be registered
+		// once per plugin start, not once per parsed rule; the start hook is
+		// where that per-start state begins (see report_dispatch.go).
+		wrapper.PrePluginStartOrReload[PluginConfig](onPluginStartOrReload),
 	)
 }
 
@@ -535,7 +539,8 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 		})
 	}
 	// The report queue and the tick that drains it are plugin-wide, not
-	// per-rule; initReportDispatch is idempotent across the per-rule parse.
+	// per-rule, so this registers them at most once per plugin start and a
+	// rule that reports nothing leaves them alone.
 	initReportDispatch(*config)
 
 	config.HeaderAdd = make(map[string]string)
