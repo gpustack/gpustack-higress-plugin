@@ -10,7 +10,6 @@ import (
 	"math"
 	"mime"
 	"net"
-	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -258,13 +257,12 @@ func init() {
 		wrapper.ProcessResponseHeaders(onHttpResponseHeaders),
 		wrapper.ProcessStreamingResponseBody(onStreamingResponseBody),
 		wrapper.ProcessStreamDone(onHttpStreamDone),
-		// Periodically rebuild the VM to bound long-running memory-leak
-		// accumulation — aligned with gpustack-rate-limit and Higress AI
-		// plugin conventions. Per-request transient memory on the
-		// non-streaming sniff path peaks near 2×maxResponseBodyBytes
-		// (raw buffer + decoded body), so 200 MiB leaves ample headroom.
-		wrapper.WithRebuildAfterRequests[PluginConfig](1000),
-		wrapper.WithRebuildMaxMemBytes[PluginConfig](200*1024*1024),
+		// WithRebuildAfterRequests / WithRebuildMaxMemBytes are deliberately
+		// not set. Both hand the host the moment the VM is rebuilt, and a
+		// rebuild cancels every HTTP callout the plugin context still owns —
+		// the usage report is one. This plugin rebuilds on the same two
+		// thresholds, at a point where no report is at risk; see
+		// report_dispatch.go.
 	)
 }
 
@@ -536,6 +534,9 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 			Port: config.Endpoint.ServicePort,
 		})
 	}
+	// The report queue and the tick that drains it are plugin-wide, not
+	// per-rule; initReportDispatch is idempotent across the per-rule parse.
+	initReportDispatch(*config)
 
 	config.HeaderAdd = make(map[string]string)
 	for k, v := range json.Get("header_add").Map() {
@@ -795,6 +796,10 @@ func prepareStream(ctx wrapper.HttpContext, config PluginConfig) bool {
 }
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Action {
+	// The rebuild thresholds are counted here, on the plugin context's
+	// behalf; the rebuild itself happens at a safe point (report_dispatch.go).
+	noteRequestForRebuild()
+
 	// 0. Inject trust headers (real-IP + header_add) into the upstream
 	//    request, gated by cluster_name match. Runs unconditionally — does
 	//    not depend on path-suffix / metrics-tracking decisions below.
@@ -2312,21 +2317,10 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 		path = "/"
 	}
 
-	if err = config.ReportClient.Post(
-		path,
-		reportHeaders,
-		body,
-		func(statusCode int, _ http.Header, _ []byte) {
-			if statusCode/100 != 2 {
-				proxywasm.LogWarnf("reportMetrics: unexpected status %d for route %s", statusCode, clusterName)
-			} else {
-				proxywasm.LogDebugf("reportMetrics: reported for route %s, status=%d", clusterName, statusCode)
-			}
-		},
-		config.Endpoint.TimeoutMs,
-	); err != nil {
-		proxywasm.LogErrorf("reportMetrics: dispatch failed for route %s: %v", clusterName, err)
-	}
+	// Not dispatched here. This runs on the stream context, and a report
+	// parked on the plugin context's queue is one a VM rebuild cannot cancel
+	// — see report_dispatch.go.
+	enqueueReport(config, path, reportHeaders, body, clusterName)
 }
 
 // reportedEstimates is the host-side half of the estimate: it reads the

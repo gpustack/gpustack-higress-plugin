@@ -44,7 +44,7 @@ func streamUpload(t *testing.T, path, ct string, body []byte, chunk int, resp []
 	host.CallOnHttpResponseHeaders([][2]string{{":status", "200"}, {"content-type", "application/json"}})
 	host.CallOnHttpStreamingResponseBody(resp, true)
 	host.CompleteHttp()
-	callouts := host.GetHttpCalloutAttributes()
+	callouts := drainPendingReports(t, host)
 	if len(callouts) != 1 {
 		t.Fatalf("got %d usage reports; want 1", len(callouts))
 	}
@@ -130,7 +130,7 @@ func TestMultipartModelSurvivesEarlyResponse(t *testing.T) {
 		host.CallOnHttpStreamingResponseBody([]byte(`{"error":"too large"}`), true)
 		host.CompleteHttp()
 
-		callouts := host.GetHttpCalloutAttributes()
+		callouts := drainPendingReports(t, host)
 		if len(callouts) != 1 {
 			t.Fatalf("got %d usage reports; want 1", len(callouts))
 		}
