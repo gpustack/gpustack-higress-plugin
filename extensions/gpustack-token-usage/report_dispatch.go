@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -32,6 +33,17 @@ import (
 // process-wide and outlives a VM rebuild, which is what makes the rebuild
 // below safe: whatever the old VM was still holding is drained by the new one.
 //
+// From the queue the plugin context sends **batches**: reports are grouped by
+// endpoint and up to `maxReportsPerBatch` of them travel in one callout as a
+// JSON array. A batch that fails -- a non-2xx answer, a dispatch the host
+// refuses, a callout the host never answers at all -- is put back on the queue
+// with its attempt count raised, up to `maxReportAttempts`. That makes
+// delivery **at-least-once**, which is only safe because every report carries
+// a `report_id` derived from its own content (see reportMetrics): the server
+// deduplicates on it, so a retried report cannot be counted twice. The plugin
+// itself never invents a report and never changes a body, so a retry is
+// byte-identical to the first attempt.
+//
 // The plugin also owns the rebuild decision rather than handing it to the host
 // on a request count. It asks for a rebuild only at a point where losing the
 // VM cannot lose a report -- queue drained, nothing in flight -- and then
@@ -57,23 +69,38 @@ const (
 	// accounting is unaffected.
 	reportTickPeriodMs = 100
 
-	// maxReportsInFlight bounds the callouts this VM has outstanding. A
-	// backlog -- a burst, or the seconds a rebuild hold parks reports for --
-	// would otherwise be dispatched as fast as the tick fires: with a 5 s
-	// callout timeout and a slow usage endpoint that is thousands of
-	// concurrent requests, which exhausts the host and the usage service
-	// and then loses the reports whose `Post` fails. The queue is the buffer
-	// instead: reports stay parked until a slot frees, so a slow endpoint
-	// costs latency, not concurrency. Because callouts are only answered
-	// between ticks, this also bounds what a single tick dispatches.
-	maxReportsInFlight = 64
+	// maxReportsPerTick bounds how many reports one tick takes off the
+	// queue. A backlog -- a burst, or the seconds a rebuild hold parks
+	// reports for -- is worked off over several ticks rather than in one.
+	maxReportsPerTick = 256
+
+	// maxReportsPerBatch is how many reports travel in one callout. The
+	// request body is a JSON array of the report bodies; the endpoint sees
+	// one request per hundred reports instead of one per report.
+	maxReportsPerBatch = 100
+
+	// maxCalloutsInFlight bounds the **batches** this VM has outstanding.
+	// A backlog would otherwise be dispatched as fast as the tick fires:
+	// with a 5 s callout timeout and a slow usage endpoint that is
+	// thousands of concurrent requests, which exhausts the host and the
+	// usage service and then loses the batches whose `Post` fails. The
+	// queue is the buffer instead, so a slow endpoint costs latency, not
+	// concurrency. Because callouts are only answered between ticks, this
+	// also bounds what a single tick dispatches.
+	maxCalloutsInFlight = 64
+
+	// maxReportAttempts is how many times one report is dispatched before
+	// it is given up on. Retries are cheap here -- the report is already on
+	// the queue, and the server deduplicates on report_id -- but an
+	// endpoint that is down would otherwise be retried for ever.
+	maxReportAttempts = 3
 
 	// inFlightGrace is how long past a callout's own timeout its slot is
 	// kept. The Go SDK has no proxy_on_http_call_failure, so a callout the
 	// host fails rather than answers never runs its callback and would hold
 	// a slot for ever -- which, with the bound above, would stop reporting
-	// altogether. Past the deadline the slot is released and logged; a late
-	// answer then finds nothing to release.
+	// altogether. Past the deadline the slot is released, its reports go
+	// back on the queue, and a late answer finds nothing to release.
 	inFlightGrace = time.Second
 
 	// rebuildAfterRequests and rebuildMaxMemBytes are the thresholds this
@@ -105,11 +132,9 @@ const (
 	rebuildHoldWarnAfter = 30 * time.Second
 
 	// rebuildForceAfter bounds how long a due rebuild waits for a safe point.
-	// The Go SDK has no proxy_on_http_call_failure, so a report the host
-	// fails rather than answers never runs its callback and never leaves
-	// reportsInFlight -- without a bound, one such report would stop this
-	// plugin rebuilding ever again, which is worse than the loss being fixed.
-	// Forcing is logged, and costs at most the reports in flight.
+	// A batch that never comes back would otherwise stop this plugin
+	// rebuilding ever again, which is worse than the loss being fixed.
+	// Forcing is logged, and costs at most the batches then in flight.
 	rebuildForceAfter = 30 * time.Second
 )
 
@@ -120,7 +145,8 @@ const (
 //
 // Body is a json.RawMessage: the report body is already JSON (`reportMetrics`
 // marshals it), so embedding it as-is avoids the base64 round trip a []byte
-// field would cost on both sides.
+// field would cost on both sides. It is never rewritten, so the `report_id`
+// inside it is the same on every attempt.
 type pendingReport struct {
 	ServiceName string          `json:"service_name"`
 	ServicePort int64           `json:"service_port"`
@@ -129,6 +155,17 @@ type pendingReport struct {
 	Headers     [][2]string     `json:"headers"`
 	Body        json.RawMessage `json:"body"`
 	Route       string          `json:"route"`
+	// Attempts is how many times this report has been dispatched. It rides
+	// with the report so the limit survives a requeue, and even a VM
+	// rebuild, when the next VM picks the report up off the queue.
+	Attempts int `json:"attempts"`
+}
+
+// inFlightCallout is one outstanding batch: the reports it carries, and the
+// moment its slot is given up if the host never answers it.
+type inFlightCallout struct {
+	reports  []pendingReport
+	deadline time.Time
 }
 
 var (
@@ -155,16 +192,23 @@ var (
 	// map is bounded by the number of rules.
 	clusterClients = map[string]*wrapper.ClusterClient[wrapper.FQDNCluster]{}
 
-	// reportsInFlight counts callouts this VM has dispatched and not yet had
-	// answered. A report is at risk exactly while it is counted here.
-	reportsInFlight int
-
-	// inFlightCallouts maps each outstanding callout to the moment its slot
-	// is given up if the host never answers it, and nextCalloutID names
-	// them. A report counts once: it is released by its own callback, by its
-	// dispatch error, or by the reaper -- whichever comes first.
-	inFlightCallouts = map[uint64]time.Time{}
+	// inFlightCallouts maps each outstanding batch to what it carries and
+	// when its slot is given up, and nextCalloutID names them. A batch
+	// counts once: it is released by its own callback, by its dispatch
+	// error, or by the reaper -- whichever comes first.
+	inFlightCallouts = map[uint64]inFlightCallout{}
 	nextCalloutID    uint64
+
+	// requeuedThisTick counts the reports a tick put back on the queue --
+	// a batch that failed, or a bucket it had no slot for. A tick that
+	// requeued anything has not drained the queue, whatever it saw.
+	requeuedThisTick int
+
+	// droppedReports counts the reports given up on since the last log, and
+	// lastDropReason says why: one line per tick at most, however many
+	// reports an endpoint that is down burns through.
+	droppedReports int
+	lastDropReason string
 
 	// requestsSinceStart drives the request-count rebuild trigger.
 	requestsSinceStart uint64
@@ -216,9 +260,11 @@ func onPluginStartOrReload(wrapper.PluginContext) error {
 	pendingReportsQueueID = 0
 	pendingReportsRegistered = false
 	clusterClients = map[string]*wrapper.ClusterClient[wrapper.FQDNCluster]{}
-	reportsInFlight = 0
-	inFlightCallouts = map[uint64]time.Time{}
+	inFlightCallouts = map[uint64]inFlightCallout{}
 	nextCalloutID = 0
+	requeuedThisTick = 0
+	droppedReports = 0
+	lastDropReason = ""
 	requestsSinceStart = 0
 	rebuildWanted = false
 	rebuildWantedSince = time.Time{}
@@ -260,17 +306,12 @@ func initReportDispatch(config PluginConfig) {
 }
 
 // enqueueReport parks one report for the plugin context to dispatch.
-//
-// Never retried, deliberately: the report endpoint has no dedup key, so a
-// retry that lands after a report that did get through would count the same
-// request twice. A report is dispatched once; a dispatch the host refuses is
-// logged and dropped, as it always was.
 func enqueueReport(config PluginConfig, path string, headers [][2]string, body []byte, route string) {
 	if !pendingReportsRegistered {
 		proxywasm.LogErrorf("reportMetrics: no pending-report queue, dropping report for route %s", route)
 		return
 	}
-	data, err := json.Marshal(pendingReport{
+	parkPendingReport(pendingReport{
 		ServiceName: config.Endpoint.ServiceName,
 		ServicePort: config.Endpoint.ServicePort,
 		TimeoutMs:   config.Endpoint.TimeoutMs,
@@ -279,18 +320,38 @@ func enqueueReport(config PluginConfig, path string, headers [][2]string, body [
 		Body:        json.RawMessage(body),
 		Route:       route,
 	})
+}
+
+// parkPendingReport puts a report on the shared queue, body untouched. A
+// requeue and a first park are the same operation: the body is what carries
+// the report_id the server deduplicates on, and it is never rewritten.
+func parkPendingReport(report pendingReport) {
+	data, err := json.Marshal(report)
 	if err != nil {
-		proxywasm.LogErrorf("reportMetrics: failed to encode report for route %s: %v", route, err)
+		proxywasm.LogErrorf("reportMetrics: failed to encode report for route %s: %v", report.Route, err)
 		return
 	}
 	if err := proxywasm.EnqueueSharedQueue(pendingReportsQueueID, data); err != nil {
-		proxywasm.LogErrorf("reportMetrics: enqueue failed for route %s: %v", route, err)
+		proxywasm.LogErrorf("reportMetrics: enqueue failed for route %s: %v", report.Route, err)
 	}
 }
 
+// endpointKey groups reports that can travel in one callout: same cluster,
+// same path, same headers.
+func endpointKey(report pendingReport) string {
+	headers, err := json.Marshal(report.Headers)
+	if err != nil {
+		// [][2]string always marshals; fall back to a key of its own so a
+		// surprise cannot merge two endpoints.
+		return report.ServiceName + ":" + strconv.FormatInt(report.ServicePort, 10) + ":" + report.Path + ":unencodable"
+	}
+	return report.ServiceName + ":" + strconv.FormatInt(report.ServicePort, 10) + ":" + report.Path + ":" + string(headers)
+}
+
 // dispatchPendingReports runs on the plugin context, from the tick. It drains
-// the shared queue and dispatches what it took, then decides whether asking
-// for a rebuild is safe. It never asks the host itself: see the file comment.
+// the shared queue into batches and dispatches them, then decides whether
+// asking for a rebuild is safe. It never asks the host itself: see the file
+// comment.
 func dispatchPendingReports() {
 	if !pendingReportsRegistered {
 		return
@@ -300,6 +361,7 @@ func dispatchPendingReports() {
 			// Waiting for a stream to ask. Nothing has been asked of the
 			// host, so reports are safe either way; they keep piling up on
 			// the shared queue, where the next VM will find them.
+			logDroppedReports()
 			return
 		}
 		proxywasm.LogWarnf("dispatchPendingReports: no stream within %s, resuming dispatch", rebuildArmedMax)
@@ -315,6 +377,7 @@ func dispatchPendingReports() {
 			}
 			// The host rebuilds at the next stream it creates; until it
 			// has, anything this VM dispatched could be cancelled with it.
+			logDroppedReports()
 			return
 		}
 		proxywasm.LogErrorf("dispatchPendingReports: no rebuild %s after the request, resuming dispatch; a rebuild landing now can cancel what is in flight",
@@ -330,101 +393,196 @@ func dispatchPendingReports() {
 	// queue.
 	if rebuildWanted && !rebuildAsked {
 		switch {
-		case drained && reportsInFlight <= 0:
+		case drained && len(inFlightCallouts) == 0:
 			armRebuildForStream()
 		case time.Since(rebuildWantedSince) >= rebuildForceAfter:
-			proxywasm.LogWarnf("dispatchPendingReports: %d reports still in flight after %s, asking for the rebuild anyway",
-				reportsInFlight, rebuildForceAfter)
+			proxywasm.LogWarnf("dispatchPendingReports: %d batches still in flight after %s, asking for the rebuild anyway",
+				len(inFlightCallouts), rebuildForceAfter)
 			armRebuildForStream()
 		}
 	}
+
+	logDroppedReports()
 }
 
-// drainQueuedReports dispatches what is parked while this VM has a free
-// callout slot, and says whether the queue is empty now. An empty queue is
-// the common case and is not an error; anything else is logged, because a
-// queue the host no longer knows would otherwise stop dispatching silently.
+// drainQueuedReports takes up to maxReportsPerTick reports off the queue,
+// groups them by endpoint, and dispatches each group in batches of at most
+// maxReportsPerBatch while this VM has a free callout slot. It says whether
+// the queue is empty and nothing is owed back to it. An empty queue is the
+// common case and is not an error; anything else is logged, because a queue
+// the host no longer knows would otherwise stop dispatching silently.
 func drainQueuedReports() bool {
+	requeuedThisTick = 0
 	reapExpiredCallouts()
-	for reportsInFlight < maxReportsInFlight {
+
+	buckets := map[string][]pendingReport{}
+	var order []string
+	queueEmpty := false
+
+	for dequeued := 0; dequeued < maxReportsPerTick && len(inFlightCallouts) < maxCalloutsInFlight; dequeued++ {
 		data, err := proxywasm.DequeueSharedQueue(pendingReportsQueueID)
 		if err != nil {
 			if errors.Is(err, types.ErrorStatusEmpty) {
+				queueEmpty = true
 				queueErrorLogged = false
-				return true
-			}
-			if !queueErrorLogged {
+			} else if !queueErrorLogged {
 				proxywasm.LogErrorf("dispatchPendingReports: dequeue failed, reports will not be dispatched: %v", err)
 				queueErrorLogged = true
 			}
-			return false
+			break
 		}
 		var report pendingReport
 		if err := json.Unmarshal(data, &report); err != nil {
 			proxywasm.LogErrorf("dispatchPendingReports: dropping undecodable report: %v", err)
 			continue
 		}
-		dispatchReport(report)
+		key := endpointKey(report)
+		if _, seen := buckets[key]; !seen {
+			order = append(order, key)
+		}
+		buckets[key] = append(buckets[key], report)
+		if len(buckets[key]) >= maxReportsPerBatch {
+			dispatchBatch(buckets[key])
+			buckets[key] = nil
+		}
 	}
-	proxywasm.LogDebugf("dispatchPendingReports: %d reports in flight, leaving the rest queued", reportsInFlight)
-	return false
-}
 
-// reapExpiredCallouts gives up the slots of callouts the host never answered.
-// Without it one such callout would hold a slot for the life of the VM, and
-// enough of them would stop reporting altogether.
-func reapExpiredCallouts() {
-	now := time.Now()
-	for id, deadline := range inFlightCallouts {
-		if now.Before(deadline) {
+	// The partial buckets left by the loop, in the order their endpoints
+	// first showed up. A bucket that finds no free slot goes back on the
+	// queue untouched: it has not been dispatched, so it is not an attempt.
+	left := 0
+	for _, key := range order {
+		batch := buckets[key]
+		if len(batch) == 0 {
 			continue
 		}
-		delete(inFlightCallouts, id)
-		reportsInFlight--
-		proxywasm.LogWarnf("dispatchPendingReports: a usage report was never answered; releasing its slot")
+		if len(inFlightCallouts) < maxCalloutsInFlight {
+			dispatchBatch(batch)
+			continue
+		}
+		for _, report := range batch {
+			parkPendingReport(report)
+			requeuedThisTick++
+			left++
+		}
 	}
+	if left > 0 {
+		proxywasm.LogDebugf("dispatchPendingReports: %d reports left queued, %d batches in flight", left, len(inFlightCallouts))
+	}
+
+	return queueEmpty && requeuedThisTick == 0
 }
 
-// releaseInFlight gives a callout's slot back, once. A callout that was
-// already reaped, or that belongs to a plugin context that is gone, finds
-// nothing to release.
-func releaseInFlight(id uint64, generation uint64) {
-	if generation != dispatchGeneration {
+// dispatchBatch sends one batch: the report bodies as a JSON array, in one
+// callout. A batch that fails goes back on the queue with its attempt counts
+// raised; the bodies are never touched, so the server sees the same
+// report_id on every attempt.
+func dispatchBatch(reports []pendingReport) {
+	bodies := make([]json.RawMessage, 0, len(reports))
+	timeoutMs := uint32(0)
+	for _, report := range reports {
+		bodies = append(bodies, report.Body)
+		if report.TimeoutMs > timeoutMs {
+			timeoutMs = report.TimeoutMs
+		}
+	}
+	payload, err := json.Marshal(bodies)
+	if err != nil {
+		requeueReports(reports, fmt.Sprintf("encoding the batch failed: %v", err))
 		return
 	}
-	if _, ok := inFlightCallouts[id]; !ok {
-		return
-	}
-	delete(inFlightCallouts, id)
-	reportsInFlight--
-}
 
-// dispatchReport sends one report and accounts for it until it is answered.
-func dispatchReport(report pendingReport) {
-	route := report.Route
+	first := reports[0]
 	generation := dispatchGeneration
 	id := nextCalloutID
 	nextCalloutID++
-	inFlightCallouts[id] = time.Now().Add(time.Duration(report.TimeoutMs)*time.Millisecond + inFlightGrace)
-	reportsInFlight++
-	err := clusterClient(report.ServiceName, report.ServicePort).Post(
-		report.Path,
-		report.Headers,
-		report.Body,
+	inFlightCallouts[id] = inFlightCallout{
+		reports:  reports,
+		deadline: time.Now().Add(time.Duration(timeoutMs)*time.Millisecond + inFlightGrace),
+	}
+	err = clusterClient(first.ServiceName, first.ServicePort).Post(
+		first.Path,
+		first.Headers,
+		payload,
 		func(statusCode int, _ http.Header, _ []byte) {
-			releaseInFlight(id, generation)
+			released := releaseInFlight(id, generation)
 			if statusCode/100 != 2 {
-				proxywasm.LogWarnf("reportMetrics: unexpected status %d for route %s", statusCode, route)
-			} else {
-				proxywasm.LogDebugf("reportMetrics: reported for route %s, status=%d", route, statusCode)
+				proxywasm.LogWarnf("reportMetrics: unexpected status %d for route %s", statusCode, first.Route)
+				// Only a batch this plugin start still owns is retried; one
+				// the reaper already gave up on has been requeued.
+				if released {
+					requeueReports(reports, fmt.Sprintf("status %d", statusCode))
+				}
+				return
 			}
+			proxywasm.LogDebugf("reportMetrics: reported %d report(s) for route %s, status=%d", len(reports), first.Route, statusCode)
 		},
-		report.TimeoutMs,
+		timeoutMs,
 	)
 	if err != nil {
-		releaseInFlight(id, generation)
-		proxywasm.LogErrorf("reportMetrics: dispatch failed for route %s: %v", route, err)
+		proxywasm.LogErrorf("reportMetrics: dispatch failed for route %s: %v", first.Route, err)
+		if releaseInFlight(id, generation) {
+			requeueReports(reports, fmt.Sprintf("dispatch failed: %v", err))
+		}
 	}
+}
+
+// reapExpiredCallouts gives up the slots of batches the host never answered
+// and puts their reports back on the queue. Without it one such callout would
+// hold a slot for the life of the VM, and enough of them would stop reporting
+// altogether.
+func reapExpiredCallouts() {
+	now := time.Now()
+	for id, callout := range inFlightCallouts {
+		if now.Before(callout.deadline) {
+			continue
+		}
+		delete(inFlightCallouts, id)
+		proxywasm.LogWarnf("reportMetrics: a batch of %d report(s) was never answered; requeueing", len(callout.reports))
+		requeueReports(callout.reports, "the host never answered")
+	}
+}
+
+// releaseInFlight gives a batch's slot back, once, and says whether it did.
+// A batch that was already reaped, or that belongs to a plugin context that is
+// gone, finds nothing to release -- and must not be requeued a second time.
+func releaseInFlight(id uint64, generation uint64) bool {
+	if generation != dispatchGeneration {
+		return false
+	}
+	if _, ok := inFlightCallouts[id]; !ok {
+		return false
+	}
+	delete(inFlightCallouts, id)
+	return true
+}
+
+// requeueReports puts a failed batch back on the queue, or gives up on the
+// reports that have used up their attempts. Parking happens here, not at the
+// end of the tick: a report a callback requeues must be back on the host
+// queue before this VM can be torn down, and the next tick is what sends it.
+func requeueReports(reports []pendingReport, reason string) {
+	for i := range reports {
+		reports[i].Attempts++
+		if reports[i].Attempts >= maxReportAttempts {
+			droppedReports++
+			lastDropReason = reason
+			continue
+		}
+		parkPendingReport(reports[i])
+		requeuedThisTick++
+	}
+}
+
+// logDroppedReports reports what was given up on -- once per tick however
+// many reports an endpoint that is down burns through.
+func logDroppedReports() {
+	if droppedReports == 0 {
+		return
+	}
+	proxywasm.LogErrorf("reportMetrics: dropped %d report(s) after %d attempts (%s)", droppedReports, maxReportAttempts, lastDropReason)
+	droppedReports = 0
+	lastDropReason = ""
 }
 
 // clusterClient returns the client for an endpoint, building it on first use.

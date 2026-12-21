@@ -5,6 +5,7 @@ import (
 
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/proxytest"
 	wasmtest "github.com/higress-group/wasm-go/pkg/test"
+	"github.com/tidwall/gjson"
 )
 
 // drainPendingReports drives the plugin context's tick and returns the usage
@@ -20,4 +21,20 @@ func drainPendingReports(t *testing.T, host wasmtest.TestHost) []proxytest.HttpC
 	t.Helper()
 	host.Tick()
 	return host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
+}
+
+// firstReport returns the single report in a dispatched batch. Reports travel
+// as a JSON array -- one callout per batch (see report_dispatch.go) -- so a
+// host test asserting on a report reads the batch's only element.
+func firstReport(t *testing.T, body []byte) gjson.Result {
+	t.Helper()
+	parsed := gjson.ParseBytes(body)
+	if !parsed.IsArray() {
+		t.Fatalf("batch body is not a JSON array: %s", body)
+	}
+	reports := parsed.Array()
+	if len(reports) != 1 {
+		t.Fatalf("batch carries %d reports; want 1 (%s)", len(reports), body)
+	}
+	return reports[0]
 }

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 	"time"
@@ -10,10 +12,12 @@ import (
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
 	wasmtest "github.com/higress-group/wasm-go/pkg/test"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
-// These cover the report path itself: where a report is parked, who sends it,
-// and when the plugin is willing to have its VM rebuilt.
+// These cover the report path itself: where a report is parked, how it is
+// batched, who sends it, what happens when a batch fails, and when the plugin
+// is willing to have its VM rebuilt.
 
 var dispatchHostConfig = json.RawMessage(`{
 	"endpoint": {"service_name": "gpustack.static", "service_port": 80, "path": "/v2/usage/gateway-metrics"}
@@ -77,9 +81,46 @@ func newDispatchHost(t *testing.T) wasmtest.TestHost {
 	return host
 }
 
+// dispatchConfig is an endpoint for reports a test parks directly.
+func dispatchConfig(serviceName, path string) PluginConfig {
+	return PluginConfig{Endpoint: &EndpointConfig{
+		ServiceName: serviceName,
+		ServicePort: 80,
+		Path:        path,
+		TimeoutMs:   5000,
+	}}
+}
+
+// parkReports puts n reports on the queue for one endpoint, each with a body
+// only a test would send.
+func parkReports(t *testing.T, config PluginConfig, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		enqueueReport(config, config.Endpoint.Path, nil, []byte(`{"total_token":1}`), "route")
+	}
+}
+
+// batchReports parses a callout body, which is a JSON array of report bodies.
+func batchReports(t *testing.T, callout proxytest.HttpCalloutAttribute) []gjson.Result {
+	t.Helper()
+	if !gjson.ValidBytes(callout.Body) {
+		t.Fatalf("batch body is not JSON: %q", callout.Body)
+	}
+	parsed := gjson.ParseBytes(callout.Body)
+	if !parsed.IsArray() {
+		t.Fatalf("batch body is not a JSON array: %s", callout.Body)
+	}
+	return parsed.Array()
+}
+
+// answerBatch answers one callout with a status.
+func answerBatch(host wasmtest.TestHost, id uint32, status string) {
+	host.CallOnHttpCallResponse(id, [][2]string{{":status", status}}, nil, nil)
+}
+
 // The bug this fixes is a report cancelled by a teardown. A report that has
 // not been dispatched when its stream context is destroyed must still be
-// delivered, and must be delivered exactly once however often the tick runs.
+// delivered -- in a batch -- and only once the server has taken it.
 func TestReportIsDeliveredAfterTheStreamContextIsGone(t *testing.T) {
 	host := newDispatchHost(t)
 	runDispatchExchange(t, host)
@@ -88,68 +129,293 @@ func TestReportIsDeliveredAfterTheStreamContextIsGone(t *testing.T) {
 		t.Fatalf("parked reports after stream done = %d; want 1", got)
 	}
 	if got := len(drainPendingReports(t, host)); got != 1 {
-		t.Fatalf("dispatched reports = %d; want 1", got)
+		t.Fatalf("dispatched batches = %d; want 1", got)
 	}
 	if got := host.GetQueueSize(pendingReportsQueueID); got != 0 {
 		t.Fatalf("parked reports after the tick = %d; want 0", got)
 	}
 
 	callouts := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
-	if len(callouts) != 1 {
-		t.Fatalf("got %d usage reports; want 1", len(callouts))
+	reports := batchReports(t, callouts[0])
+	if len(reports) != 1 {
+		t.Fatalf("batch carries %d reports; want 1", len(reports))
 	}
-	if got := gjson.GetBytes(callouts[0].Body, "total_token").Int(); got != 3 {
+	if got := reports[0].Get("total_token").Int(); got != 3 {
 		t.Errorf("total_token = %d; want 3 (%s)", got, callouts[0].Body)
 	}
 
-	// A second tick must not send it again: the report endpoint has no dedup
-	// key, so a duplicate would count the request twice.
+	// A second tick must not send it again while the batch is unanswered.
 	tickPastGate(t, host)
 	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != 1 {
-		t.Fatalf("got %d usage reports after a second tick; want 1", got)
+		t.Fatalf("got %d batches after a second tick; want 1", got)
 	}
 }
 
 // The body is parked as JSON, not as base64: the report the plugin context
-// sends must be byte-identical to the one the stream built.
+// sends must be the one the stream built, inside a JSON array.
 func TestParkedReportKeepsItsBody(t *testing.T) {
 	host := newDispatchHost(t)
 	runDispatchExchange(t, host)
 	callouts := drainPendingReports(t, host)
 	if len(callouts) != 1 {
-		t.Fatalf("dispatched reports = %d; want 1", len(callouts))
+		t.Fatalf("dispatched batches = %d; want 1", len(callouts))
 	}
-	if !json.Valid(callouts[0].Body) {
-		t.Fatalf("dispatched body is not JSON: %q", callouts[0].Body)
-	}
-	if got := gjson.GetBytes(callouts[0].Body, "model").String(); got != "m" {
+	reports := batchReports(t, callouts[0])
+	if got := reports[0].Get("model").String(); got != "m" {
 		t.Errorf("model = %q; want m (%s)", got, callouts[0].Body)
 	}
 }
 
+// Reports are grouped by endpoint and cut into batches of at most
+// maxReportsPerBatch, each batch one callout whose body is a JSON array.
+func TestReportsAreGroupedAndBatched(t *testing.T) {
+	host := newDispatchHost(t)
+	parkReports(t, dispatchConfig("gpustack.static", "/v2/usage/gateway-metrics"), 250)
+	parkReports(t, dispatchConfig("other.static", "/v2/usage/gateway-metrics"), 3)
+	parkReports(t, dispatchConfig("gpustack.static", "/other"), 1)
+
+	callouts := drainPendingReports(t, host)
+	byEndpoint := map[string]int{}
+	for _, callout := range callouts {
+		reports := batchReports(t, callout)
+		if len(reports) == 0 || len(reports) > maxReportsPerBatch {
+			t.Fatalf("batch carries %d reports; want 1..%d", len(reports), maxReportsPerBatch)
+		}
+		path := ""
+		for _, header := range callout.Headers {
+			if header[0] == ":path" {
+				path = header[1]
+			}
+		}
+		byEndpoint[callout.Upstream+" "+path] += len(reports)
+	}
+	total := 0
+	for _, n := range byEndpoint {
+		total += n
+	}
+	if total != 254 {
+		t.Fatalf("dispatched %d reports; want 254", total)
+	}
+	// Three endpoints, so at least three batches, and the big one needs
+	// three on its own: 250 reports at 100 per batch.
+	if len(callouts) < 5 {
+		t.Fatalf("got %d batches; want at least 5", len(callouts))
+	}
+	if len(byEndpoint) != 3 {
+		t.Fatalf("reports went to %d endpoints; want 3 (%v)", len(byEndpoint), byEndpoint)
+	}
+}
+
+// One tick takes at most maxReportsPerTick reports off the queue; the rest
+// waits for the next tick.
+func TestDrainIsCappedPerTick(t *testing.T) {
+	host := newDispatchHost(t)
+	config := dispatchConfig("gpustack.static", "/v2/usage/gateway-metrics")
+	const total = maxReportsPerTick + 44
+	parkReports(t, config, total)
+
+	host.Tick()
+	if got := host.GetQueueSize(pendingReportsQueueID); got != total-maxReportsPerTick {
+		t.Fatalf("parked reports after one tick = %d; want %d", got, total-maxReportsPerTick)
+	}
+	dispatched := 0
+	for _, callout := range host.GetCalloutAttributesFromContext(proxytest.PluginContextID) {
+		dispatched += len(batchReports(t, callout))
+	}
+	if dispatched != maxReportsPerTick {
+		t.Fatalf("dispatched in one tick = %d; want %d", dispatched, maxReportsPerTick)
+	}
+}
+
+// The bound is on batches, not reports: a VM with every callout slot taken
+// leaves what it cannot send on the queue.
+func TestDispatchIsBoundedByCalloutsInFlight(t *testing.T) {
+	host := newDispatchHost(t)
+	config := dispatchConfig("gpustack.static", "/v2/usage/gateway-metrics")
+	parkReports(t, config, 10)
+
+	// Every slot taken by batches that are still outstanding.
+	for i := 0; i < maxCalloutsInFlight; i++ {
+		id := nextCalloutID
+		nextCalloutID++
+		inFlightCallouts[id] = inFlightCallout{
+			reports:  []pendingReport{{Route: "held"}},
+			deadline: time.Now().Add(time.Hour),
+		}
+	}
+
+	host.Tick()
+	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != 0 {
+		t.Fatalf("dispatched %d batches with no free slot; want 0", got)
+	}
+	if got := host.GetQueueSize(pendingReportsQueueID); got != 10 {
+		t.Fatalf("parked reports = %d; want 10 (nothing may be dropped for want of a slot)", got)
+	}
+}
+
+// A batch the endpoint refuses goes back on the queue, attempts raised, and
+// the retry carries the same report_id.
+func TestNon2xxRetriesTheBatch(t *testing.T) {
+	host := newDispatchHost(t)
+	runDispatchExchange(t, host)
+
+	callouts := drainPendingReports(t, host)
+	if len(callouts) != 1 {
+		t.Fatalf("dispatched batches = %d; want 1", len(callouts))
+	}
+	firstID := gjson.ParseBytes(callouts[0].Body).Get("0.report_id").String()
+	answerBatch(host, callouts[0].CalloutID, "500")
+
+	// A failed batch is back on the queue at once, not held in the VM: the
+	// next tick is what sends it again.
+	if got := host.GetQueueSize(pendingReportsQueueID); got != 1 {
+		t.Fatalf("parked reports after the failure = %d; want 1", got)
+	}
+	tickPastGate(t, host)
+	retried := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
+	if len(retried) != 1 {
+		t.Fatalf("batches after the retry = %d; want 1", len(retried))
+	}
+	if got := batchReports(t, retried[0])[0].Get("report_id").String(); got != firstID {
+		t.Fatalf("report_id changed across the retry: %s", retried[0].Body)
+	}
+}
+
+// A batch the host refuses to dispatch is requeued the same way a non-2xx
+// answer is. The wrapper returns an error for a path url.Parse rejects,
+// which is the nearest thing to a dispatch failure the emulator offers.
+func TestDispatchFailureRequeuesTheBatch(t *testing.T) {
+	host := newDispatchHost(t)
+	reports := []pendingReport{{
+		ServiceName: "gpustack.static",
+		ServicePort: 80,
+		Path:        "/v2/usage/\x7fbad",
+		TimeoutMs:   5000,
+		Body:        json.RawMessage(`{"total_token":1}`),
+		Route:       "route",
+	}}
+	dispatchBatch(reports)
+	if len(inFlightCallouts) != 0 {
+		t.Fatalf("batches in flight after a dispatch failure = %d; want 0", len(inFlightCallouts))
+	}
+	if got := host.GetQueueSize(pendingReportsQueueID); got != 1 {
+		t.Fatalf("parked reports after a dispatch failure = %d; want 1", got)
+	}
+	if reports[0].Attempts != 1 {
+		t.Fatalf("attempts = %d; want 1", reports[0].Attempts)
+	}
+}
+
+// A batch the host never answers is reaped past its deadline: its slot is
+// freed and its reports go back on the queue, which the same tick sends
+// again. Nothing is lost with the slot.
+func TestReapedBatchIsRequeued(t *testing.T) {
+	host := newDispatchHost(t)
+	config := dispatchConfig("gpustack.static", "/v2/usage/gateway-metrics")
+	config.Endpoint.TimeoutMs = 1
+	parkReports(t, config, 2)
+
+	host.Tick()
+	if len(inFlightCallouts) != 1 {
+		t.Fatalf("batches in flight = %d; want 1", len(inFlightCallouts))
+	}
+
+	time.Sleep(time.Duration(config.Endpoint.TimeoutMs)*time.Millisecond + inFlightGrace + 100*time.Millisecond)
+	tickPastGate(t, host)
+
+	callouts := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
+	if len(callouts) != 2 {
+		t.Fatalf("batches = %d; want 2 (the original and its retry)", len(callouts))
+	}
+	if got := len(batchReports(t, callouts[1])); got != 2 {
+		t.Fatalf("the retry carries %d reports; want 2", got)
+	}
+	if got := host.GetQueueSize(pendingReportsQueueID); got != 0 {
+		t.Fatalf("parked reports after the retry = %d; want 0", got)
+	}
+	if len(inFlightCallouts) != 1 {
+		t.Fatalf("batches in flight after the retry = %d; want 1", len(inFlightCallouts))
+	}
+}
+
+// A report is dispatched at most maxReportAttempts times; after that it is
+// given up on rather than retried for ever.
+func TestAttemptsAreCapped(t *testing.T) {
+	host := newDispatchHost(t)
+	runDispatchExchange(t, host)
+
+	for attempt := 1; attempt < maxReportAttempts; attempt++ {
+		callouts := drainPendingReports(t, host)
+		if len(callouts) != 1 {
+			t.Fatalf("attempt %d: batches = %d; want 1", attempt, len(callouts))
+		}
+		answerBatch(host, callouts[0].CalloutID, "500")
+		tickPastGate(t, host)
+	}
+
+	callouts := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
+	if len(callouts) != 1 {
+		t.Fatalf("final attempt: batches = %d; want 1", len(callouts))
+	}
+	answerBatch(host, callouts[0].CalloutID, "500")
+	tickPastGate(t, host)
+
+	if got := host.GetQueueSize(pendingReportsQueueID); got != 0 {
+		t.Fatalf("parked reports after the last attempt = %d; want 0", got)
+	}
+	if droppedReports != 0 {
+		t.Fatalf("the drop was not logged and cleared at the end of the tick (%d left)", droppedReports)
+	}
+	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != 0 {
+		t.Fatalf("batches after the report was dropped = %d; want 0", got)
+	}
+}
+
+// The id is the hash of the report without it, so it is reproducible: a
+// consumer can recompute it, and a retry carries the same one.
+func TestReportIDIsTheHashOfTheReport(t *testing.T) {
+	host := newDispatchHost(t)
+	runDispatchExchange(t, host)
+	callouts := drainPendingReports(t, host)
+	report := batchReports(t, callouts[0])[0]
+
+	id := report.Get("report_id").String()
+	if len(id) != 64 {
+		t.Fatalf("report_id = %q; want 64 hex characters", id)
+	}
+	canonical, err := sjson.DeleteBytes([]byte(report.Raw), "report_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(canonical)
+	if got := hex.EncodeToString(sum[:]); got != id {
+		t.Fatalf("report_id = %s; want the hash of the report without it (%s)", id, got)
+	}
+}
+
 // A rebuild cancels every callout the plugin context still owns, so the
-// plugin must not even arm one while a report is in flight.
-func TestRebuildIsNotArmedWhileAReportIsInFlight(t *testing.T) {
+// plugin must not even arm one while a batch is in flight.
+func TestRebuildIsNotArmedWhileABatchIsInFlight(t *testing.T) {
 	host := newDispatchHost(t)
 	runDispatchExchange(t, host)
 	armRebuild()
 
 	drainPendingReports(t, host)
-	if reportsInFlight != 1 {
-		t.Fatalf("reportsInFlight = %d; want 1", reportsInFlight)
+	if len(inFlightCallouts) != 1 {
+		t.Fatalf("batches in flight = %d; want 1", len(inFlightCallouts))
 	}
 	if rebuildArmed || rebuildHold {
-		t.Fatal("a rebuild was armed while a report was still in flight")
+		t.Fatal("a rebuild was armed while a batch was still in flight")
 	}
 	if rebuildRequested(host) {
-		t.Fatal("the host was asked to rebuild while a report was still in flight")
+		t.Fatal("the host was asked to rebuild while a batch was still in flight")
 	}
 
-	// Answering the report makes the VM safe to rebuild.
+	// Answering the batch makes the VM safe to rebuild.
 	callouts := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
-	host.CallOnHttpCallResponse(callouts[0].CalloutID, [][2]string{{":status", "200"}}, nil, nil)
-	if reportsInFlight != 0 {
-		t.Fatalf("reportsInFlight after the response = %d; want 0", reportsInFlight)
+	answerBatch(host, callouts[0].CalloutID, "200")
+	if len(inFlightCallouts) != 0 {
+		t.Fatalf("batches in flight after the response = %d; want 0", len(inFlightCallouts))
 	}
 	tickPastGate(t, host)
 	if !rebuildArmed {
@@ -187,7 +453,7 @@ func TestRebuildIsRequestedFromAStreamContext(t *testing.T) {
 }
 
 // Once the rebuild is requested the host may take this VM at any moment, so
-// this VM must stop dispatching: a report it put in flight would be cancelled
+// this VM must stop dispatching: a batch it put in flight would be cancelled
 // with it. Reports keep being parked, and are sent when the hold ends.
 func TestReportsAreHeldWhileARebuildIsPending(t *testing.T) {
 	host := newDispatchHost(t)
@@ -204,7 +470,7 @@ func TestReportsAreHeldWhileARebuildIsPending(t *testing.T) {
 		t.Fatalf("parked reports during the hold = %d; want 1", got)
 	}
 	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != 0 {
-		t.Fatalf("dispatched %d reports during the hold; want 0", got)
+		t.Fatalf("dispatched %d batches during the hold; want 0", got)
 	}
 
 	// The host may never rebuild. The hold is bounded so that reporting
@@ -213,7 +479,7 @@ func TestReportsAreHeldWhileARebuildIsPending(t *testing.T) {
 	rebuildHoldSince = time.Now().Add(-rebuildHoldMax - time.Second)
 	tickPastGate(t, host)
 	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != 1 {
-		t.Fatalf("dispatched %d reports after the hold expired; want 1", got)
+		t.Fatalf("dispatched %d batches after the hold expired; want 1", got)
 	}
 	if !rebuildAsked || rebuildArmed {
 		t.Fatalf("after the hold expired: asked=%v armed=%v; want asked and not armed", rebuildAsked, rebuildArmed)
@@ -244,7 +510,7 @@ func TestArmedRebuildIsGivenUpWhenNoStreamArrives(t *testing.T) {
 	}
 
 	// The deferred ask is retried when a stream arrives -- as a want, not as
-	// a request: the stream that re-arms it has a report of its own in
+	// a request: the stream that re-arms it has a batch of its own in
 	// flight, so the next safe point is what turns it into an ask.
 	runDispatchExchange(t, host)
 	if !rebuildWanted {
@@ -302,22 +568,21 @@ func TestMemoryThresholdArmsTheRebuild(t *testing.T) {
 	}
 }
 
-// A report the host fails rather than answers never runs its callback, so a
-// rebuild waiting for a safe point would wait forever. The force path is what
-// stops that, at the cost of the reports then in flight.
-func TestForcePathArmsTheRebuildWithAReportInFlight(t *testing.T) {
+// A batch that never comes back would stop this plugin rebuilding for good;
+// the force path is what stops that, at the cost of the batches in flight.
+func TestForcePathArmsTheRebuildWithABatchInFlight(t *testing.T) {
 	host := newDispatchHost(t)
 	runDispatchExchange(t, host)
 	armRebuild()
 	drainPendingReports(t, host)
-	if reportsInFlight != 1 {
-		t.Fatalf("reportsInFlight = %d; want 1", reportsInFlight)
+	if len(inFlightCallouts) != 1 {
+		t.Fatalf("batches in flight = %d; want 1", len(inFlightCallouts))
 	}
 
-	// Not forced yet: the report is still in flight and the wait is short.
+	// Not forced yet: the batch is still in flight and the wait is short.
 	tickPastGate(t, host)
 	if rebuildArmed {
-		t.Fatal("armed before the force deadline with a report in flight")
+		t.Fatal("armed before the force deadline with a batch in flight")
 	}
 
 	rebuildWantedSince = time.Now().Add(-rebuildForceAfter - time.Second)
@@ -327,105 +592,6 @@ func TestForcePathArmsTheRebuildWithAReportInFlight(t *testing.T) {
 	}
 	if rebuildRequested(host) {
 		t.Fatal("the plugin context asked the host; only a stream may")
-	}
-}
-
-// A backlog must not become unbounded concurrency: reports wait on the
-// queue until this VM has a free callout slot, and a tick dispatches no more
-// than the slots it has.
-func TestDispatchIsBoundedByReportsInFlight(t *testing.T) {
-	host := newDispatchHost(t)
-	config := PluginConfig{Endpoint: &EndpointConfig{
-		ServiceName: "gpustack.static",
-		ServicePort: 80,
-		Path:        "/v2/usage/gateway-metrics",
-		TimeoutMs:   5000,
-	}}
-	const extra = 2
-	for i := 0; i < maxReportsInFlight+extra; i++ {
-		enqueueReport(config, config.Endpoint.Path, nil, []byte(`{"total_token":1}`), "route")
-	}
-	if got := host.GetQueueSize(pendingReportsQueueID); got != maxReportsInFlight+extra {
-		t.Fatalf("parked reports = %d; want %d", got, maxReportsInFlight+extra)
-	}
-
-	host.Tick()
-	callouts := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
-	if len(callouts) != maxReportsInFlight {
-		t.Fatalf("dispatched in one tick = %d; want %d", len(callouts), maxReportsInFlight)
-	}
-	if got := host.GetQueueSize(pendingReportsQueueID); got != extra {
-		t.Fatalf("parked reports after the bounded tick = %d; want %d", got, extra)
-	}
-	// The emulator shifts the slice it hands out as callouts are answered,
-	// so the ids are taken now rather than read back later.
-	ids := make([]uint32, 0, len(callouts))
-	for _, callout := range callouts {
-		ids = append(ids, callout.CalloutID)
-	}
-
-	// A second tick with every slot still taken dispatches nothing: the
-	// queue is the buffer, not the callout count.
-	tickPastGate(t, host)
-	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != maxReportsInFlight {
-		t.Fatalf("dispatched with no free slot = %d; want %d", got, maxReportsInFlight)
-	}
-
-	// Answering the callouts frees the slots, and the rest goes out.
-	for _, id := range ids {
-		host.CallOnHttpCallResponse(id, [][2]string{{":status", "200"}}, nil, nil)
-	}
-	if reportsInFlight != 0 {
-		t.Fatalf("reportsInFlight after the responses = %d; want 0", reportsInFlight)
-	}
-	tickPastGate(t, host)
-	// Answered callouts leave the emulator's list, so what is left is what
-	// this tick dispatched.
-	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != extra {
-		t.Fatalf("dispatched after the slots freed = %d; want %d", got, extra)
-	}
-	if reportsInFlight != extra {
-		t.Fatalf("reportsInFlight after the slots freed = %d; want %d", reportsInFlight, extra)
-	}
-	if got := host.GetQueueSize(pendingReportsQueueID); got != 0 {
-		t.Fatalf("parked reports after the slots freed = %d; want 0", got)
-	}
-}
-
-// The Go SDK has no proxy_on_http_call_failure, so a callout the host fails
-// rather than answers never runs its callback. Its slot is given up once the
-// callout is past its own timeout, or enough of them would stop reporting
-// altogether -- and a late answer must not take a second slot with it.
-func TestExpiredCalloutsReleaseTheirSlot(t *testing.T) {
-	host := newDispatchHost(t)
-	config := PluginConfig{Endpoint: &EndpointConfig{
-		ServiceName: "gpustack.static",
-		ServicePort: 80,
-		Path:        "/v2/usage/gateway-metrics",
-		TimeoutMs:   1,
-	}}
-	enqueueReport(config, config.Endpoint.Path, nil, []byte(`{"total_token":1}`), "route")
-	host.Tick()
-	if reportsInFlight != 1 {
-		t.Fatalf("reportsInFlight = %d; want 1", reportsInFlight)
-	}
-
-	time.Sleep(time.Duration(config.Endpoint.TimeoutMs)*time.Millisecond + inFlightGrace + 100*time.Millisecond)
-	enqueueReport(config, config.Endpoint.Path, nil, []byte(`{"total_token":2}`), "route")
-	tickPastGate(t, host)
-	if reportsInFlight != 1 {
-		t.Fatalf("reportsInFlight after the reaper = %d; want 1", reportsInFlight)
-	}
-	callouts := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
-	if len(callouts) != 2 {
-		t.Fatalf("dispatched reports = %d; want 2 (the reaped slot was reused)", len(callouts))
-	}
-
-	// The reaped callout is answered late; it must not release the slot the
-	// second report is using.
-	host.CallOnHttpCallResponse(callouts[0].CalloutID, [][2]string{{":status", "200"}}, nil, nil)
-	if reportsInFlight != 1 {
-		t.Fatalf("reportsInFlight after the late answer = %d; want 1", reportsInFlight)
 	}
 }
 
@@ -451,7 +617,7 @@ func TestRuleWithoutAnEndpointDoesNotDisableReporting(t *testing.T) {
 
 	runDispatchExchange(t, host)
 	if got := len(drainPendingReports(t, host)); got != 1 {
-		t.Fatalf("dispatched reports = %d; want 1", got)
+		t.Fatalf("dispatched batches = %d; want 1", got)
 	}
 }
 
@@ -463,11 +629,11 @@ func TestPluginStartResetsDispatchState(t *testing.T) {
 	runDispatchExchange(t, host)
 	armRebuild()
 	drainPendingReports(t, host)
-	if reportsInFlight != 1 {
-		t.Fatalf("reportsInFlight = %d; want 1", reportsInFlight)
+	if len(inFlightCallouts) != 1 {
+		t.Fatalf("batches in flight = %d; want 1", len(inFlightCallouts))
 	}
 	if rebuildRequested(host) {
-		t.Fatal("rebuild requested while a report was still in flight")
+		t.Fatal("rebuild requested while a batch was still in flight")
 	}
 
 	// The harness can hold only one host at a time, so the next plugin start
@@ -476,17 +642,18 @@ func TestPluginStartResetsDispatchState(t *testing.T) {
 	if err := onPluginStartOrReload(nil); err != nil {
 		t.Fatalf("plugin start: %v", err)
 	}
-	if reportsInFlight != 0 || rebuildWanted || rebuildArmed || rebuildHold || rebuildAsked || pendingReportsRegistered {
+	if len(inFlightCallouts) != 0 || rebuildWanted || rebuildArmed || rebuildHold || rebuildAsked || pendingReportsRegistered {
 		t.Fatalf("state carried into the next plugin start: inFlight=%d wanted=%v armed=%v hold=%v asked=%v registered=%v",
-			reportsInFlight, rebuildWanted, rebuildArmed, rebuildHold, rebuildAsked, pendingReportsRegistered)
+			len(inFlightCallouts), rebuildWanted, rebuildArmed, rebuildHold, rebuildAsked, pendingReportsRegistered)
 	}
 
-	// The previous context's report is answered late; it belongs to a plugin
-	// context that is gone and must not take this one's count negative.
+	// The previous context's batch is answered late, with a failure; it
+	// belongs to a plugin context that is gone and must not be requeued into
+	// this one.
 	callouts := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
-	host.CallOnHttpCallResponse(callouts[0].CalloutID, [][2]string{{":status", "200"}}, nil, nil)
-	if reportsInFlight != 0 {
-		t.Fatalf("reportsInFlight after a stale response = %d; want 0", reportsInFlight)
+	answerBatch(host, callouts[0].CalloutID, "500")
+	if got := host.GetQueueSize(pendingReportsQueueID); got != 0 {
+		t.Fatalf("a stale answer requeued %d report(s) into the next plugin start", got)
 	}
 }
 

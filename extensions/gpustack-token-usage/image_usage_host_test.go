@@ -90,7 +90,7 @@ func runImageExchangeWithBody(t *testing.T, x imageExchange) (gjson.Result, []by
 	if len(callouts) != 1 {
 		t.Fatalf("got %d usage reports; want 1", len(callouts))
 	}
-	return gjson.ParseBytes(callouts[0].Body), body
+	return firstReport(t, callouts[0].Body), body
 }
 
 func jsonType() [][2]string { return [][2]string{{"content-type", "application/json"}} }
@@ -338,7 +338,7 @@ func TestImagePathTakesPrecedenceOverTextPath(t *testing.T) {
 		if len(callouts) != 1 {
 			t.Fatalf("got %d reports", len(callouts))
 		}
-		assertImageReport(t, gjson.ParseBytes(callouts[0].Body), 2, 2*512*512)
+		assertImageReport(t, firstReport(t, callouts[0].Body), 2, 2*512*512)
 	})
 }
 
