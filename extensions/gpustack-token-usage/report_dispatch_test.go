@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"testing"
 	"time"
@@ -37,6 +38,23 @@ func runDispatchExchange(t *testing.T, host wasmtest.TestHost) {
 	host.CallOnHttpResponseHeaders([][2]string{{":status", "200"}, {"content-type", "application/json"}})
 	host.CallOnHttpResponseBody([]byte(`{"model":"m","usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`))
 	host.CompleteHttp()
+}
+
+// startStream runs only the request header phase, which is where a stream
+// turns an armed rebuild into an actual request.
+func startStream(t *testing.T, host wasmtest.TestHost) {
+	t.Helper()
+	host.InitHttp()
+	host.CallOnHttpRequestHeaders([][2]string{
+		{":authority", "gateway"}, {":method", "POST"}, {":path", "/v1/embeddings"},
+		{"content-type", "application/json"},
+	})
+}
+
+// rebuildRequested reports whether the host has been asked to rebuild.
+func rebuildRequested(host wasmtest.TestHost) bool {
+	_, err := host.GetProperty([]string{"wasm_need_rebuild"})
+	return err == nil
 }
 
 // tickPastGate drives the plugin context's tick after waiting out the
@@ -92,9 +110,26 @@ func TestReportIsDeliveredAfterTheStreamContextIsGone(t *testing.T) {
 	}
 }
 
+// The body is parked as JSON, not as base64: the report the plugin context
+// sends must be byte-identical to the one the stream built.
+func TestParkedReportKeepsItsBody(t *testing.T) {
+	host := newDispatchHost(t)
+	runDispatchExchange(t, host)
+	callouts := drainPendingReports(t, host)
+	if len(callouts) != 1 {
+		t.Fatalf("dispatched reports = %d; want 1", len(callouts))
+	}
+	if !json.Valid(callouts[0].Body) {
+		t.Fatalf("dispatched body is not JSON: %q", callouts[0].Body)
+	}
+	if got := gjson.GetBytes(callouts[0].Body, "model").String(); got != "m" {
+		t.Errorf("model = %q; want m (%s)", got, callouts[0].Body)
+	}
+}
+
 // A rebuild cancels every callout the plugin context still owns, so the
-// plugin must not ask for one while a report is in flight.
-func TestRebuildIsNotRequestedWhileAReportIsInFlight(t *testing.T) {
+// plugin must not even arm one while a report is in flight.
+func TestRebuildIsNotArmedWhileAReportIsInFlight(t *testing.T) {
 	host := newDispatchHost(t)
 	runDispatchExchange(t, host)
 	armRebuild()
@@ -103,8 +138,11 @@ func TestRebuildIsNotRequestedWhileAReportIsInFlight(t *testing.T) {
 	if reportsInFlight != 1 {
 		t.Fatalf("reportsInFlight = %d; want 1", reportsInFlight)
 	}
-	if _, err := host.GetProperty([]string{"wasm_need_rebuild"}); err == nil {
-		t.Fatal("rebuild requested while a report was still in flight")
+	if rebuildArmed || rebuildHold {
+		t.Fatal("a rebuild was armed while a report was still in flight")
+	}
+	if rebuildRequested(host) {
+		t.Fatal("the host was asked to rebuild while a report was still in flight")
 	}
 
 	// Answering the report makes the VM safe to rebuild.
@@ -114,8 +152,37 @@ func TestRebuildIsNotRequestedWhileAReportIsInFlight(t *testing.T) {
 		t.Fatalf("reportsInFlight after the response = %d; want 0", reportsInFlight)
 	}
 	tickPastGate(t, host)
-	if _, err := host.GetProperty([]string{"wasm_need_rebuild"}); err != nil {
-		t.Fatalf("rebuild not requested with nothing in flight: %v", err)
+	if !rebuildArmed {
+		t.Fatal("not armed with the queue drained and nothing in flight")
+	}
+}
+
+// The host's `Context::setProperty` returns NotFound without stream info, so
+// the `wasm_need_rebuild` branch is unreachable from the plugin context: the
+// tick may decide, but only a stream may ask. The emulator accepts the
+// property from any context, which is exactly why this has to be asserted
+// here rather than left to the host.
+func TestRebuildIsRequestedFromAStreamContext(t *testing.T) {
+	host := newDispatchHost(t)
+	armRebuild()
+
+	// Ticks alone must never ask the host.
+	host.Tick()
+	tickPastGate(t, host)
+	if !rebuildArmed {
+		t.Fatal("not armed at a safe point")
+	}
+	if rebuildRequested(host) {
+		t.Fatal("the plugin context asked the host for a rebuild; it has no stream info, so the host would ignore it")
+	}
+
+	// A stream's header phase is where the ask belongs.
+	startStream(t, host)
+	if !rebuildRequested(host) {
+		t.Fatal("a stream did not ask the host for the rebuild")
+	}
+	if !rebuildHold {
+		t.Fatal("dispatch was not held after the rebuild was requested")
 	}
 }
 
@@ -126,6 +193,7 @@ func TestReportsAreHeldWhileARebuildIsPending(t *testing.T) {
 	host := newDispatchHost(t)
 	armRebuild()
 	host.Tick()
+	startStream(t, host)
 	if !rebuildHold {
 		t.Fatal("rebuild not requested with an empty queue")
 	}
@@ -145,6 +213,9 @@ func TestReportsAreHeldWhileARebuildIsPending(t *testing.T) {
 	tickPastGate(t, host)
 	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != 1 {
 		t.Fatalf("dispatched %d reports after the hold expired; want 1", got)
+	}
+	if !rebuildDeferred {
+		t.Fatal("the ask was not deferred to the next stream after the hold expired")
 	}
 }
 
@@ -166,14 +237,104 @@ func TestRequestCountArmsTheRebuild(t *testing.T) {
 	}
 }
 
-// The queue and its drain are plugin-wide. parseConfig runs once per rule, so
-// a rule that reports nothing is parsed after the ones that do -- and must not
-// take the queue away from them.
+// The memory ceiling is the other one, and it is read in the header phase
+// like the wrapper read it.
+func TestMemoryThresholdArmsTheRebuild(t *testing.T) {
+	host := newDispatchHost(t)
+	requestsSinceStart = 0
+	rebuildWanted = false
+	rebuildWantedSince = time.Time{}
+
+	below := make([]byte, 8)
+	binary.LittleEndian.PutUint64(below, rebuildMaxMemBytes-1)
+	if err := host.SetProperty([]string{"plugin_vm_memory"}, below); err != nil {
+		t.Fatal(err)
+	}
+	noteRequestForRebuild()
+	if rebuildWanted {
+		t.Fatal("rebuild armed below the memory threshold")
+	}
+
+	at := make([]byte, 8)
+	binary.LittleEndian.PutUint64(at, rebuildMaxMemBytes)
+	if err := host.SetProperty([]string{"plugin_vm_memory"}, at); err != nil {
+		t.Fatal(err)
+	}
+	noteRequestForRebuild()
+	if !rebuildWanted {
+		t.Fatal("rebuild not armed at the memory threshold")
+	}
+}
+
+// A report the host fails rather than answers never runs its callback, so a
+// rebuild waiting for a safe point would wait forever. The force path is what
+// stops that, at the cost of the reports then in flight.
+func TestForcePathArmsTheRebuildWithAReportInFlight(t *testing.T) {
+	host := newDispatchHost(t)
+	runDispatchExchange(t, host)
+	armRebuild()
+	drainPendingReports(t, host)
+	if reportsInFlight != 1 {
+		t.Fatalf("reportsInFlight = %d; want 1", reportsInFlight)
+	}
+
+	// Not forced yet: the report is still in flight and the wait is short.
+	tickPastGate(t, host)
+	if rebuildArmed {
+		t.Fatal("armed before the force deadline with a report in flight")
+	}
+
+	rebuildWantedSince = time.Now().Add(-rebuildForceAfter - time.Second)
+	tickPastGate(t, host)
+	if !rebuildArmed {
+		t.Fatal("the force path did not arm the rebuild")
+	}
+	if rebuildRequested(host) {
+		t.Fatal("the plugin context asked the host; only a stream may")
+	}
+}
+
+// A backlog must not turn one tick into thousands of synchronous dispatches
+// on the worker thread; the rest waits for the next tick.
+func TestDrainIsCappedPerTick(t *testing.T) {
+	host := newDispatchHost(t)
+	config := PluginConfig{Endpoint: &EndpointConfig{
+		ServiceName: "gpustack.static",
+		ServicePort: 80,
+		Path:        "/v2/usage/gateway-metrics",
+		TimeoutMs:   5000,
+	}}
+	const extra = 2
+	for i := 0; i < maxDispatchesPerTick+extra; i++ {
+		enqueueReport(config, config.Endpoint.Path, nil, []byte(`{"total_token":1}`), "route")
+	}
+	if got := host.GetQueueSize(pendingReportsQueueID); got != maxDispatchesPerTick+extra {
+		t.Fatalf("parked reports = %d; want %d", got, maxDispatchesPerTick+extra)
+	}
+
+	host.Tick()
+	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != maxDispatchesPerTick {
+		t.Fatalf("dispatched in one tick = %d; want %d", got, maxDispatchesPerTick)
+	}
+	if got := host.GetQueueSize(pendingReportsQueueID); got != extra {
+		t.Fatalf("parked reports after the capped tick = %d; want %d", got, extra)
+	}
+
+	tickPastGate(t, host)
+	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != maxDispatchesPerTick+extra {
+		t.Fatalf("dispatched after the second tick = %d; want %d", got, maxDispatchesPerTick+extra)
+	}
+}
+
+// The queue and its drain are plugin-wide. parseConfig runs once for the
+// global config and once per rule, so a rule that reports nothing is parsed
+// after the ones that do -- and must not take the queue away from them.
 func TestRuleWithoutAnEndpointDoesNotDisableReporting(t *testing.T) {
 	cfg := json.RawMessage(`{
 		"endpoint": {"service_name": "gpustack.static", "service_port": 80, "path": "/v2/usage/gateway-metrics"},
 		"_rules_": [
-			{"_match_domain_": ["never.invalid"]}
+			{"_match_domain_": ["reporting.invalid"], "endpoint": {"service_name": "gpustack.static", "service_port": 80, "path": "/v2/usage/gateway-metrics"}},
+			{"_match_domain_": ["silent.invalid"]}
 		]
 	}`)
 	host, status := wasmtest.NewTestHost(cfg)
@@ -202,7 +363,7 @@ func TestPluginStartResetsDispatchState(t *testing.T) {
 	if reportsInFlight != 1 {
 		t.Fatalf("reportsInFlight = %d; want 1", reportsInFlight)
 	}
-	if _, err := host.GetProperty([]string{"wasm_need_rebuild"}); err == nil {
+	if rebuildRequested(host) {
 		t.Fatal("rebuild requested while a report was still in flight")
 	}
 
@@ -212,9 +373,9 @@ func TestPluginStartResetsDispatchState(t *testing.T) {
 	if err := onPluginStartOrReload(nil); err != nil {
 		t.Fatalf("plugin start: %v", err)
 	}
-	if reportsInFlight != 0 || rebuildWanted || rebuildHold || pendingReportsRegistered {
-		t.Fatalf("state carried into the next plugin start: inFlight=%d wanted=%v hold=%v registered=%v",
-			reportsInFlight, rebuildWanted, rebuildHold, pendingReportsRegistered)
+	if reportsInFlight != 0 || rebuildWanted || rebuildArmed || rebuildHold || pendingReportsRegistered {
+		t.Fatalf("state carried into the next plugin start: inFlight=%d wanted=%v armed=%v hold=%v registered=%v",
+			reportsInFlight, rebuildWanted, rebuildArmed, rebuildHold, pendingReportsRegistered)
 	}
 
 	// The previous context's report is answered late; it belongs to a plugin

@@ -3,10 +3,13 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
+	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
 	"github.com/higress-group/wasm-go/pkg/wrapper"
 )
 
@@ -34,6 +37,15 @@ import (
 // VM cannot lose a report -- queue drained, nothing in flight -- and then
 // stops dispatching until the host has rebuilt, so that a stream still running
 // on the old VM cannot put a report in flight as it is torn down.
+//
+// Asking is a **stream-context** act, not a plugin-context one: the host's
+// `Context::setProperty` opens with `getRequestStreamInfo(); if (!stream_info)
+// return WasmResult::NotFound;`, and the `wasm_need_rebuild` branch sits below
+// that early return, so the flag set from a plugin context (a tick) never
+// reaches it. That is why `noteRequestForRebuild` -- called from the request
+// header phase -- is what writes it, and why the tick only decides *when* it
+// is safe to ask. The tick and the header phase run on the same worker
+// thread's VM, so the two never interleave.
 const (
 	// pendingReportsQueueName is the shared queue the reports are parked on.
 	// It must be unique among the plugins sharing this VM id.
@@ -45,6 +57,14 @@ const (
 	// accounting is unaffected.
 	reportTickPeriodMs = 100
 
+	// maxDispatchesPerTick bounds one tick's work. Without it a backlog --
+	// a burst, or the seconds a rebuild hold parks reports for -- would be
+	// dispatched as thousands of synchronous calls inside a single tick, on
+	// the worker thread that also serves requests. 256 per 100 ms is well
+	// above any plausible arrival rate while keeping a tick short; a backlog
+	// simply takes more ticks, and reports are only delayed, never dropped.
+	maxDispatchesPerTick = 256
+
 	// rebuildAfterRequests and rebuildMaxMemBytes are the thresholds this
 	// plugin used to give the host through WithRebuildAfterRequests /
 	// WithRebuildMaxMemBytes. The thresholds are unchanged; only the moment
@@ -53,11 +73,12 @@ const (
 	rebuildMaxMemBytes   = 200 * 1024 * 1024
 
 	// rebuildHoldMax bounds how long the plugin keeps reports parked while it
-	// waits for the host to rebuild. The host may defer a rebuild (it
-	// enforces a minimum interval and skips while the previous handle is
-	// still referenced), and a hold that never ends would stop reporting
-	// altogether -- a worse failure than the one being fixed. On expiry the
-	// plugin resumes dispatching and asks again at the next safe point.
+	// waits for a stream to ask the host for a rebuild, and then for the host
+	// to act on it. The host may defer a rebuild (it enforces a minimum
+	// interval and skips while the previous handle is still referenced), and
+	// a hold that never ends would stop reporting altogether -- a worse
+	// failure than the one being fixed. On expiry the plugin resumes
+	// dispatching and asks again once a stream arrives.
 	rebuildHoldMax = 5 * time.Second
 
 	// rebuildForceAfter bounds how long a due rebuild waits for a safe point.
@@ -73,14 +94,18 @@ const (
 // own endpoint rather than a client, because the plugin context that drains
 // the queue has no per-request config: with rule-level configuration, reports
 // from different rules go to different endpoints.
+//
+// Body is a json.RawMessage: the report body is already JSON (`reportMetrics`
+// marshals it), so embedding it as-is avoids the base64 round trip a []byte
+// field would cost on both sides.
 type pendingReport struct {
-	ServiceName string      `json:"service_name"`
-	ServicePort int64       `json:"service_port"`
-	TimeoutMs   uint32      `json:"timeout_ms"`
-	Path        string      `json:"path"`
-	Headers     [][2]string `json:"headers"`
-	Body        []byte      `json:"body"`
-	Route       string      `json:"route"`
+	ServiceName string          `json:"service_name"`
+	ServicePort int64           `json:"service_port"`
+	TimeoutMs   uint32          `json:"timeout_ms"`
+	Path        string          `json:"path"`
+	Headers     [][2]string     `json:"headers"`
+	Body        json.RawMessage `json:"body"`
+	Route       string          `json:"route"`
 }
 
 var (
@@ -102,6 +127,11 @@ var (
 	// context that is gone, and must not touch this one's counters.
 	dispatchGeneration uint64
 
+	// clusterClients caches one client per endpoint. A client holds nothing
+	// but its cluster, and the endpoints come from the configuration, so the
+	// map is bounded by the number of rules.
+	clusterClients = map[string]*wrapper.ClusterClient[wrapper.FQDNCluster]{}
+
 	// reportsInFlight counts callouts this VM has dispatched and not yet had
 	// answered. A report is at risk exactly while it is counted here.
 	reportsInFlight int
@@ -115,11 +145,26 @@ var (
 	rebuildWanted      bool
 	rebuildWantedSince time.Time
 
-	// rebuildHold is set once the rebuild has been requested: the host takes
-	// the VM at the next stream, and until it has, this VM must not put a
-	// report in flight.
+	// rebuildArmed is set at a safe point: this VM has stopped dispatching
+	// and the next stream must ask the host for the rebuild.
+	rebuildArmed bool
+
+	// rebuildHold is set once a stream has asked: the host takes the VM at
+	// the next stream it creates, and until it has, this VM must not put a
+	// report in flight. rebuildHoldSince is when dispatch stopped, and it is
+	// restarted when the ask lands so the host gets its own window.
 	rebuildHold      bool
 	rebuildHoldSince time.Time
+
+	// rebuildDeferred is set when a hold expired without the host
+	// rebuilding. Dispatch resumes, and the ask is retried only once a
+	// stream arrives -- re-arming immediately would pause dispatch again
+	// every tick for as long as no stream is there to ask.
+	rebuildDeferred bool
+
+	// queueErrorLogged keeps a failing dequeue from logging every tick: the
+	// queue being gone is a standing condition, not a per-tick event.
+	queueErrorLogged bool
 )
 
 // onPluginStartOrReload runs once per plugin start, before the wrapper reads
@@ -133,11 +178,16 @@ func onPluginStartOrReload(wrapper.PluginContext) error {
 	tickRegistered = false
 	pendingReportsQueueID = 0
 	pendingReportsRegistered = false
+	clusterClients = map[string]*wrapper.ClusterClient[wrapper.FQDNCluster]{}
 	reportsInFlight = 0
 	requestsSinceStart = 0
 	rebuildWanted = false
 	rebuildWantedSince = time.Time{}
+	rebuildArmed = false
 	rebuildHold = false
+	rebuildHoldSince = time.Time{}
+	rebuildDeferred = false
+	queueErrorLogged = false
 	return nil
 }
 
@@ -184,7 +234,7 @@ func enqueueReport(config PluginConfig, path string, headers [][2]string, body [
 		TimeoutMs:   config.Endpoint.TimeoutMs,
 		Path:        path,
 		Headers:     headers,
-		Body:        body,
+		Body:        json.RawMessage(body),
 		Route:       route,
 	})
 	if err != nil {
@@ -197,28 +247,60 @@ func enqueueReport(config PluginConfig, path string, headers [][2]string, body [
 }
 
 // dispatchPendingReports runs on the plugin context, from the tick. It drains
-// the shared queue and dispatches what it took, then asks for a rebuild if one
-// is due and nothing is at risk.
+// the shared queue and dispatches what it took, then decides whether asking
+// for a rebuild is safe. It never asks the host itself: see the file comment.
 func dispatchPendingReports() {
 	if !pendingReportsRegistered {
 		return
 	}
-	if rebuildHold {
+	if rebuildArmed || rebuildHold {
 		if time.Since(rebuildHoldSince) < rebuildHoldMax {
-			// Waiting for the host to take this VM. Reports keep piling up
-			// on the shared queue, where the next VM will find them.
+			// Waiting for a stream to ask, then for the host to take this
+			// VM. Reports keep piling up on the shared queue, where the
+			// next VM will find them.
 			return
 		}
 		proxywasm.LogWarnf("dispatchPendingReports: no rebuild within %s, resuming dispatch", rebuildHoldMax)
+		rebuildArmed = false
 		rebuildHold = false
-		armRebuild()
+		rebuildDeferred = true
 	}
 
-	for {
+	drained := drainQueuedReports()
+
+	// The queue is drained and nothing is in flight: a rebuild here cannot
+	// lose a report, because from this point this VM dispatches nothing more
+	// and anything a still-running stream produces stays on the shared
+	// queue.
+	if rebuildWanted {
+		switch {
+		case drained && reportsInFlight == 0:
+			armRebuildForStream()
+		case time.Since(rebuildWantedSince) >= rebuildForceAfter:
+			proxywasm.LogWarnf("dispatchPendingReports: %d reports still in flight after %s, asking for the rebuild anyway",
+				reportsInFlight, rebuildForceAfter)
+			armRebuildForStream()
+		}
+	}
+}
+
+// drainQueuedReports dispatches what is parked, at most maxDispatchesPerTick
+// reports, and says whether the queue is empty now. An empty queue is the
+// common case and is not an error; anything else is logged, because a queue
+// the host no longer knows would otherwise stop dispatching silently.
+func drainQueuedReports() bool {
+	for dispatched := 0; dispatched < maxDispatchesPerTick; dispatched++ {
 		data, err := proxywasm.DequeueSharedQueue(pendingReportsQueueID)
 		if err != nil {
-			// Empty (the common case), or the queue is gone.
-			break
+			if errors.Is(err, types.ErrorStatusEmpty) {
+				queueErrorLogged = false
+				return true
+			}
+			if !queueErrorLogged {
+				proxywasm.LogErrorf("dispatchPendingReports: dequeue failed, reports will not be dispatched: %v", err)
+				queueErrorLogged = true
+			}
+			return false
 		}
 		var report pendingReport
 		if err := json.Unmarshal(data, &report); err != nil {
@@ -227,32 +309,16 @@ func dispatchPendingReports() {
 		}
 		dispatchReport(report)
 	}
-
-	// The queue is drained and nothing is in flight: a rebuild here cannot
-	// lose a report, because from this point this VM dispatches nothing more
-	// and anything a still-running stream produces stays on the shared queue.
-	if rebuildWanted {
-		switch {
-		case reportsInFlight == 0:
-			requestRebuild()
-		case time.Since(rebuildWantedSince) >= rebuildForceAfter:
-			proxywasm.LogWarnf("dispatchPendingReports: %d reports still in flight after %s, forcing the rebuild",
-				reportsInFlight, rebuildForceAfter)
-			requestRebuild()
-		}
-	}
+	proxywasm.LogDebugf("dispatchPendingReports: dispatched %d reports, more are queued", maxDispatchesPerTick)
+	return false
 }
 
 // dispatchReport sends one report and accounts for it until it is answered.
 func dispatchReport(report pendingReport) {
-	client := wrapper.NewClusterClient(wrapper.FQDNCluster{
-		FQDN: report.ServiceName,
-		Port: report.ServicePort,
-	})
 	route := report.Route
 	generation := dispatchGeneration
 	reportsInFlight++
-	err := client.Post(
+	err := clusterClient(report.ServiceName, report.ServicePort).Post(
 		report.Path,
 		report.Headers,
 		report.Body,
@@ -277,19 +343,25 @@ func dispatchReport(report pendingReport) {
 	}
 }
 
-// requestRebuild asks the host to rebuild this VM at the next stream, and
-// holds dispatch until it has. The flag cannot be withdrawn once set -- the
-// host's setProperty handler always marks the VM -- which is why the caller
-// only sets it when nothing is at risk.
-func requestRebuild() {
-	if err := proxywasm.SetProperty([]string{"wasm_need_rebuild"}, []byte("true")); err != nil {
-		proxywasm.LogWarnf("dispatchPendingReports: setting the rebuild flag failed: %v", err)
-		return
+// clusterClient returns the client for an endpoint, building it on first use.
+func clusterClient(serviceName string, servicePort int64) *wrapper.ClusterClient[wrapper.FQDNCluster] {
+	key := serviceName + ":" + strconv.FormatInt(servicePort, 10)
+	if client, ok := clusterClients[key]; ok {
+		return client
 	}
+	client := wrapper.NewClusterClient(wrapper.FQDNCluster{FQDN: serviceName, Port: servicePort})
+	clusterClients[key] = client
+	return client
+}
+
+// armRebuildForStream is called from the tick at a safe point: it stops this
+// VM dispatching and leaves the ask itself to the next stream, which is the
+// only context the host accepts it from.
+func armRebuildForStream() {
 	rebuildWanted = false
-	rebuildHold = true
+	rebuildArmed = true
 	rebuildHoldSince = time.Now()
-	proxywasm.LogInfof("dispatchPendingReports: requested a VM rebuild, holding dispatch for up to %s", rebuildHoldMax)
+	proxywasm.LogInfof("dispatchPendingReports: rebuild is safe, waiting for a stream to request it")
 }
 
 // armRebuild records that a rebuild is due, keeping the moment it was first
@@ -301,10 +373,11 @@ func armRebuild() {
 	}
 }
 
-// noteRequestForRebuild is called on every request and crosses the two
-// thresholds that used to be the host's business: a request count, and the
-// VM's linear memory, which never shrinks and is therefore a ceiling rather
-// than a leak indicator.
+// noteRequestForRebuild is called on every request, in the header phase, and
+// does two things: it crosses the two thresholds that used to be the host's
+// business (a request count, and the VM's linear memory, which never shrinks
+// and is therefore a ceiling rather than a leak indicator), and it is where a
+// safe point is turned into an actual request.
 func noteRequestForRebuild() {
 	requestsSinceStart++
 	if requestsSinceStart >= rebuildAfterRequests {
@@ -316,4 +389,31 @@ func noteRequestForRebuild() {
 			armRebuild()
 		}
 	}
+	if rebuildDeferred {
+		// A hold expired without the host rebuilding; a stream is here now,
+		// so it is worth asking again.
+		rebuildDeferred = false
+		armRebuild()
+	}
+	if rebuildArmed {
+		requestRebuild()
+	}
+}
+
+// requestRebuild asks the host to rebuild this VM at the next stream it
+// creates, and holds dispatch until it has. It must run on a stream context:
+// the host's setProperty returns NotFound without stream info, so the same
+// call from a plugin context silently does nothing.
+func requestRebuild() {
+	rebuildArmed = false
+	if err := proxywasm.SetProperty([]string{"wasm_need_rebuild"}, []byte("true")); err != nil {
+		proxywasm.LogWarnf("noteRequestForRebuild: setting the rebuild flag failed: %v", err)
+		// Nothing was asked of the host, so resume dispatching and ask again
+		// at the next safe point.
+		armRebuild()
+		return
+	}
+	rebuildHold = true
+	rebuildHoldSince = time.Now()
+	proxywasm.LogInfof("noteRequestForRebuild: requested a VM rebuild, holding dispatch for up to %s", rebuildHoldMax)
 }

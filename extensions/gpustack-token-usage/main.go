@@ -261,8 +261,9 @@ func init() {
 		// not set. Both hand the host the moment the VM is rebuilt, and a
 		// rebuild cancels every HTTP callout the plugin context still owns —
 		// the usage report is one. This plugin rebuilds on the same two
-		// thresholds, at a point where no report is at risk; see
-		// report_dispatch.go.
+		// thresholds, at a point where no report is at risk, and asks from
+		// the request header phase because the host only accepts the flag
+		// from a stream; see report_dispatch.go.
 		// The queue and its drain are plugin-wide and must be registered
 		// once per plugin start, not once per parsed rule; the start hook is
 		// where that per-start state begins (see report_dispatch.go).
@@ -801,8 +802,9 @@ func prepareStream(ctx wrapper.HttpContext, config PluginConfig) bool {
 }
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Action {
-	// The rebuild thresholds are counted here, on the plugin context's
-	// behalf; the rebuild itself happens at a safe point (report_dispatch.go).
+	// The rebuild thresholds are counted here, and this is also where a safe
+	// point becomes an actual request: the host only accepts the rebuild flag
+	// from a stream context (report_dispatch.go).
 	noteRequestForRebuild()
 
 	// 0. Inject trust headers (real-IP + header_add) into the upstream
