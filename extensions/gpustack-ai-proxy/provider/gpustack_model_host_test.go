@@ -99,6 +99,10 @@ func TestGpustackModelTransformRequestHeadersTokenizePaths(t *testing.T) {
 		})
 	}
 
+	t.Run("nil headers is a no-op", func(t *testing.T) {
+		assert.NotPanics(t, func() { normalizeTokenizePath(nil) })
+	})
+
 	t.Run("the rewrite is idempotent", func(t *testing.T) {
 		p := gpustackModelHostSubject([]string{"test-token"})
 		headers := http.Header{}

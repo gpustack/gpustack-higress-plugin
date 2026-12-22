@@ -289,6 +289,9 @@ func (m *gpustackModelProvider) upstreamToken(ctx wrapper.HttpContext) string {
 // slash passes through, and the query string is kept; the bare spelling is
 // already what the engine wants, which makes the rewrite idempotent.
 func normalizeTokenizePath(headers http.Header) {
+	if headers == nil {
+		return
+	}
 	path := headers.Get(":path")
 	if path == "" {
 		return
@@ -307,6 +310,15 @@ func normalizeTokenizePath(headers http.Header) {
 		return
 	}
 	headers.Set(":path", normalized+query)
+}
+
+// RestoreRequestPath writes the basePath-stripped original path back for
+// protocol "original" and then re-applies the tokenize normalization: the
+// shared restoration exists to undo a provider's path mapping, but it must
+// not undo this provider's own rewrite.
+func (m *gpustackModelProvider) RestoreRequestPath(headers http.Header, strippedPath string) {
+	headers.Set(":path", strippedPath)
+	normalizeTokenizePath(headers)
 }
 
 func (m *gpustackModelProvider) TransformRequestHeaders(ctx wrapper.HttpContext, apiName ApiName, headers http.Header) {
