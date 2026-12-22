@@ -28,8 +28,8 @@ import (
 
 const pluginName = "gpustack-ext-auth"
 
-// The two policy values the plugin understands, both of them route policies
-// whose verdict the gateway can reproduce.
+// The policy values the plugin understands, all of them route policies whose
+// verdict the gateway can reproduce.
 //
 // Every other policy is the server's business. `allowed_principals` turns on
 // per-principal grants the gateway holds no copy of, and a value from a server
@@ -38,8 +38,9 @@ const pluginName = "gpustack-ext-auth"
 // the digest prefixes follow: a value this build cannot name costs a round
 // trip, never a wrong verdict.
 const (
-	accessPolicyPublic = "public"
-	accessPolicyAuthed = "authed"
+	accessPolicyPublic    = "public"
+	accessPolicyAuthed    = "authed"
+	accessPolicyAuthedMcp = "authed_mcp"
 )
 
 // anonymousConsumer is what the server records for a request it could not
@@ -209,7 +210,6 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	if !matchesRoute(config.RouteMatchRegexes, routeName) {
 		return types.ActionContinue
 	}
-
 	// The plugin rewrites headers that other filters may route on, and the
 	// authorization dispatch is async, so pin the route before either happens.
 	ctx.DisableReroute()
@@ -396,9 +396,9 @@ func matchesRoute(patterns []*regexp.Regexp, routeName string) bool {
 // localSkipConsumer decides whether this request can be allowed without asking
 // the server, and what consumer to record if so.
 //
-// Two route policies qualify, and for the same reason: the server's answer is
-// a constant function of things the gateway already holds, so the call is not
-// redundant only while the server is down -- it is redundant always.
+// Three route policies qualify, and for the same reason: the server's answer
+// is a constant function of things the gateway already holds, so the call is
+// not redundant only while the server is down -- it is redundant always.
 //
 // On a **public** route the server evaluates no policy at all: scope,
 // allowed_model_names and RBAC are skipped entirely, and even an unrecognised
@@ -408,6 +408,10 @@ func matchesRoute(patterns []*regexp.Regexp, routeName string) bool {
 // facts about the key that the server publishes in the key's own entry -- see
 // authedSkipEligible for why the third thing it looks like it evaluates, the
 // user's RBAC against this model, is constant-true under this policy.
+//
+// On an **authed_mcp** route the same two facts decide, minus the model
+// header: the route is selected by its path, not by a model name, so there is
+// no header to require -- see authedMcpSkipEligible.
 //
 // What stays on the server is `allowed_principals`, where the verdict turns on
 // per-principal grants the gateway holds no copy of, and any key that is not
@@ -433,6 +437,10 @@ func localSkipConsumer(config PluginConfig, id identity, model string, now time.
 		// localConsumer below -- Go does not fall into the next case.
 	case accessPolicyAuthed:
 		if !authedSkipEligible(config, id, model, now) {
+			return "", false
+		}
+	case accessPolicyAuthedMcp:
+		if !authedMcpSkipEligible(config, id, now) {
 			return "", false
 		}
 	default:
@@ -480,6 +488,38 @@ func localSkipConsumer(config PluginConfig, id identity, model string, now time.
 // reach a path that treats it as an authenticated identity.
 func authedSkipEligible(config PluginConfig, id identity, model string, now time.Time) bool {
 	if id.State != identityResolved || id.Anonymous || model == "" {
+		return false
+	}
+	return config.LocalAuth.unrestricted(id, now)
+}
+
+// authedMcpSkipEligible reports whether an authed MCP route's authorization
+// verdict is already settled by what the gateway holds.
+//
+// The authed MCP policy is the authed policy without the model header
+// requirement. An MCP request carries no `x-higress-llm-model`: the route is
+// selected by its unique `/mcp/<owner>/<slug>` path, so there is no header
+// whose presence stands in for "the route was selected" and no model to bind
+// the server's check to. Everything else is unchanged -- the key must be
+// resolved, non-anonymous and unrestricted -- because on an authed MCP route
+// the server's own check is likewise scope and key restriction only.
+//
+// Server lifecycle is deliberately not in this decision, because the gateway
+// holds no copy of it: a disabled or deleted MCP server is the reconciler's to
+// withdraw, in the same immediate flush as a revocation -- by removing the
+// route's rule (or the route itself). Until that push lands the rule still
+// declares the policy and still skips, exactly as a revoked key keeps
+// authenticating until its own push lands; the window is bounded by the flush,
+// not by this plugin. A rule dropped by the CR budget is the same absence as
+// no rule: it costs the route a server round trip, never grants a skip.
+//
+// No marker is ever minted here: markerClaimsFor requires a model, and an MCP
+// request carries none. That is sound only while MCP routes have no fallback
+// that replaces Authorization -- the original credential survives to
+// re-authenticate any redirect. Giving MCP such a fallback would need a
+// model-independent marker identity first.
+func authedMcpSkipEligible(config PluginConfig, id identity, now time.Time) bool {
+	if id.State != identityResolved || id.Anonymous {
 		return false
 	}
 	return config.LocalAuth.unrestricted(id, now)

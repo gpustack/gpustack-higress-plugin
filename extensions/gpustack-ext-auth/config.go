@@ -51,7 +51,9 @@ type PluginConfig struct {
 	// AccessPolicy is the route's own policy, present only on routes that carry
 	// a dedicated rule for it. Absent everywhere else, which is what makes a
 	// missing rule fail towards "authorize normally" -- and equally what makes
-	// a policy this build does not recognise do the same.
+	// a policy this build does not recognise do the same. A rule dropped by
+	// the CR budget is the same absence: it costs a round trip, never grants
+	// a skip.
 	//
 	// A rule is the only place it can be declared; parseGlobalConfig drops it.
 	AccessPolicy string

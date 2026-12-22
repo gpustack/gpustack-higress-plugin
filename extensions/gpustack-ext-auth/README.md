@@ -14,8 +14,8 @@ comments. This file documents configuration.
 
 Implemented: the authorization call, the route gate, marker verification
 and minting, local key authentication, the verification cache, identity
-assertion, local allow on public and authed routes, a narrow fail-open for
-authenticated callers, and the default request priority.
+assertion, local allow on public, authed and authed_mcp routes, a narrow
+fail-open for authenticated callers, and the default request priority.
 
 The verification cache needs the server to return `X-GPUStack-Key-Ref` on the
 authorization response. Until it does, credentials without a digest keep going
@@ -32,14 +32,16 @@ non-empty `matchRules` *overwrites* `_rules_` wholesale
 because `matchRules` can only express `ingress` / `service` / `domain` — nothing
 emits `_match_route_prefix_` — so a catch-all rule cannot live there. It does not
 need to: `route_match_regexes` is a plugin-level check, which frees `matchRules`
-for the only thing that needs a rule at all, declaring a route public.
+for the only thing that needs a rule at all, declaring a route's policy.
 
 ## Example
 
 ```yaml
 spec:
   defaultConfig:
-    route_match_regexes: ["^<namespace>/ai-route-route-"]
+    route_match_regexes:
+      - "^<namespace>/ai-route-route-"
+      - "^<namespace>/mcp-server-"
 
     local_auth:
       enabled: true
@@ -69,6 +71,12 @@ spec:
           - { exact: x-api-key }
           - { exact: cookie }
           - { exact: X-GPUStack-Auth-Token }
+          # Required for MCP requests on the non-skipped path: /token-auth
+          # identifies the MCP server and the acting organization from these.
+          # Only declared headers are forwarded, so omitting them makes
+          # restricted MCP requests fail rather than be authorized.
+          - { exact: x-gpustack-mcp-server }
+          - { exact: X-Organization-Id }
         headers_to_add:
           X-GPUStack-Auth-Token: <derived gateway token>
 
@@ -82,10 +90,10 @@ spec:
     status_on_error: 403
     failure_mode_allow_authenticated: false
 
-  # One entry per route whose policy the gateway can act on, which is every
-  # public and every authed route. A route with any other policy needs none: it
-  # falls back to defaultConfig, which the route gate has already claimed, and
-  # is authorized per request as before.
+  # One entry per route whose policy the gateway can act on: public, authed
+  # and authed_mcp. A route with any other policy needs none: it falls back
+  # to defaultConfig, which the route gate has already claimed, and is
+  # authorized per request as before.
   matchRules:
     - ingress:
         - <namespace>/ai-route-route-42.internal
@@ -97,6 +105,13 @@ spec:
         - <namespace>/ai-route-route-43.fallback.internal
       config:
         access_policy: authed
+    # MCP routes carry a rule like any model route, one ingress name each
+    # (no fallback ingress). mcp-server-12 is allowed_principals and needs
+    # no rule: absence means /token-auth evaluates its grants per request.
+    - ingress:
+        - <namespace>/mcp-server-7
+      config:
+        access_policy: authed_mcp
 ```
 
 ## Fields
@@ -122,7 +137,7 @@ spec:
 | `failure_mode_allow` | Allow **everything** when the authorization service fails, credentialed or not. Default false. |
 | `failure_mode_allow_authenticated` | Allow only callers the plugin resolved locally when the service fails. Default false. |
 | `route_match_regexes` | Route names this plugin owns. Empty or absent matches nothing. Not anchored implicitly. |
-| `matchRules[].config.access_policy` | The route's own policy, `public` or `authed`. Any other value, and absence, mean "authorize at the server". |
+| `matchRules[].config.access_policy` | The route's own policy: `public`, `authed` or `authed_mcp` act locally. Any other value, and absence, mean "authorize at the server". |
 
 `local_auth`, `authz`, `auth_cache`, `upstream_request` may all be overridden per
 rule; a rule inherits whatever it does not redeclare. Redeclaring `keys` /
@@ -175,7 +190,7 @@ Anything still unnamed goes to the server with its credential, as before.
 
 Naming the caller is authentication. Whether the call happens at all is a
 separate question, and it has one answer: skip it exactly where the server's
-verdict is a constant of things the gateway already holds. Two route policies
+verdict is a constant of things the gateway already holds. Three route policies
 qualify, and nothing else does.
 
 **`public`** — the server evaluates no policy at all. Scope,
@@ -221,6 +236,31 @@ it. The argument above substitutes "this route is authed" for the server's
 that header is what selected this route; with none the server answers 400, and
 forwarding is how it keeps doing so. A public skip asks nothing of the model, so
 it does not require the header.
+
+**`authed_mcp`** — the authed skip without the model header. An MCP request
+carries no `x-higress-llm-model`: the route is selected by its unique
+`/mcp/<owner>/<slug>` path, so there is no header whose presence stands in for
+"the route was selected" and no model to bind the server's check to. Everything
+else is unchanged — resolved, non-anonymous, `unrestricted` — because on an
+authed MCP route the server's own check is likewise scope and key restriction
+only.
+
+Two properties of MCP routes follow from the same missing header and are
+load-bearing:
+
+- **No marker is minted.** The marker claims require a model, so tier 0 never
+  resolves on an MCP route. This is sound only while MCP routes have no
+  fallback that replaces `Authorization` — the original credential survives to
+  re-authenticate a redirect. Giving MCP such a fallback requires a
+  model-independent marker identity first.
+- **Server lifecycle travels as the route's rule.** The gateway holds no copy
+  of "server enabled / not deleted". Disabling or deleting an MCP server is a
+  tightening in the same class as a revocation: it must flush immediately, by
+  removing the route's rule (or the route itself). Until the push lands the
+  rule still declares the policy and still skips, exactly as a revoked key
+  keeps authenticating until its own push lands; the window is bounded by the
+  flush. A rule dropped by the CR budget is the same absence as no rule: it
+  costs a round trip, never grants a skip.
 
 The remaining limit is consumer fidelity, not safety: a `ref:` identity with no
 marker or cache entry behind it cannot be rendered locally, because a custom
@@ -449,8 +489,8 @@ already ran at the baseline.
 
 ### Route rules
 
-A route gets a `matchRules` entry when its policy is `PUBLIC` or `AUTHED`, and
-the entry carries that policy verbatim.
+A route gets a `matchRules` entry when its policy is `PUBLIC`, `AUTHED` or
+`AUTHED_MCP`, and the entry carries that policy verbatim.
 
 `AUTHED` is the default policy, so this is close to one entry per model route
 rather than the handful `PUBLIC` produced — **and that invalidates the reason
@@ -475,6 +515,30 @@ rather than all rules → key entries.
 Losing either policy is a tightening and flushes immediately, for the same
 reason as a withdrawn `unrestricted`: the route is being skipped, so the server
 has no other chance to say no.
+
+### MCP routes (`authed_mcp`)
+
+An MCP route carries a `matchRules` entry like any model route, with
+`access_policy: authed_mcp` — the authed skip without the model header. One
+ingress name per entry: MCP routes have no fallback ingress, so the pairing
+model rules need does not apply.
+
+The scale makes the plain rule the right carrier: MCP servers number in the
+dozens, so a rule each costs a few KB against the ~1.1 MB budget. The linear
+growth that would justify a compacter encoding only bites at thousands; if
+that scale ever changes, revisit the encoding then — the policy semantics
+here do not depend on it.
+
+Everything else is the existing rule contract, unchanged:
+
+- A restricted (`allowed_principals`) server needs no rule: absence means
+  `/token-auth` evaluates its grants per request. A `public` server carries
+  `access_policy: public` like a public model route.
+- Tightening is the removal of the rule (or the route), flushed immediately
+  like a revocation. Absence asks the server, so removal is always the safe
+  direction.
+- A rule dropped by the CR budget is the same absence: the route loses only
+  its skip, exactly like a model route past the budget.
 
 ### Digest constructions
 
