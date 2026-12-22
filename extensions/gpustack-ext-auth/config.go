@@ -146,6 +146,13 @@ func effectiveAccessPolicy(config PluginConfig, routeName string) string {
 // policy, an unlisted one (or a name of neither family) yields none, so the
 // request authorizes at the server. Both lookups are positive: nothing here
 // grants a skip on absence.
+//
+// An id in both of a family's lists is a conflict, not a precedence question:
+// it can arise when a rule redeclares one list while inheriting the other, and
+// granting the less restrictive member (public) would locally allow an
+// anonymous request on a route also declared authed. A conflict therefore
+// yields no policy in both families, leaving the server authoritative -- the
+// one direction that never widens access.
 func routePolicyFromLists(config PluginConfig, routeName string) string {
 	name := routeName
 	if i := strings.LastIndex(name, "/"); i >= 0 {
@@ -156,18 +163,26 @@ func routePolicyFromLists(config PluginConfig, routeName string) string {
 		id := strings.TrimPrefix(name, modelRouteIngressPrefix)
 		id = strings.TrimSuffix(id, modelRouteFallbackSuffix)
 		id = strings.TrimSuffix(id, modelRouteSuffix)
-		if _, ok := config.PublicRoutes[id]; ok {
+		_, public := config.PublicRoutes[id]
+		_, authed := config.AuthedRoutes[id]
+		switch {
+		case public && authed:
+			return ""
+		case public:
 			return accessPolicyPublic
-		}
-		if _, ok := config.AuthedRoutes[id]; ok {
+		case authed:
 			return accessPolicyAuthed
 		}
 	case strings.HasPrefix(name, mcpServerIngressPrefix):
 		id := strings.TrimPrefix(name, mcpServerIngressPrefix)
-		if _, ok := config.AuthedMcpServers[id]; ok {
+		_, authed := config.AuthedMcpServers[id]
+		_, public := config.PublicMcpServers[id]
+		switch {
+		case public && authed:
+			return ""
+		case authed:
 			return accessPolicyAuthedMcp
-		}
-		if _, ok := config.PublicMcpServers[id]; ok {
+		case public:
 			return accessPolicyPublic
 		}
 	}

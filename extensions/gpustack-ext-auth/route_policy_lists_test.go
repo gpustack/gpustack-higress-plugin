@@ -176,3 +176,46 @@ func TestFlattenedListsRuleReplacement(t *testing.T) {
 		t.Errorf("effectiveAccessPolicy on an inheriting rule = %q, want %q", got, accessPolicyAuthedMcp)
 	}
 }
+
+// An id in both of a family's lists is a conflict: it yields no policy, so the
+// server decides, rather than granting the less restrictive (public) member
+// and locally allowing an anonymous request on a route also declared authed.
+func TestFlattenedConflictingMembershipAsksServer(t *testing.T) {
+	config := flattenedConfig()
+	config.PublicRoutes["43"] = struct{}{}    // 43 is already in AuthedRoutes
+	config.PublicMcpServers["7"] = struct{}{} // 7 is already in AuthedMcpServers
+
+	if got := effectiveAccessPolicy(config, "gpustack/ai-route-route-43.internal"); got != "" {
+		t.Errorf("conflicting model id resolved to %q, want none", got)
+	}
+	if got := effectiveAccessPolicy(config, "gpustack/mcp-server-7"); got != "" {
+		t.Errorf("conflicting MCP id resolved to %q, want none", got)
+	}
+	// The conflict must not grant the public skip to an anonymous caller.
+	config.AccessPolicy = effectiveAccessPolicy(config, "gpustack/ai-route-route-43.internal")
+	anon := identity{State: identityResolved, Source: sourceAnonymous, Anonymous: true}
+	if _, ok := localSkipConsumer(config, anon, "my-org/qwen3-8b", markerNow()); ok {
+		t.Error("a conflicting model id granted the public skip to an anonymous caller")
+	}
+}
+
+// The conflict can arise from a merge: a global list inherited alongside a
+// rule that redeclares the other list with the same id.
+func TestFlattenedConflictFromGlobalRuleMerge(t *testing.T) {
+	var global PluginConfig
+	raw := gjson.Parse(`{
+		"route_match_regexes": ["^gpustack/ai-route-route-"],
+		"public_routes": ["42"]
+	}`)
+	if err := parseGlobalConfig(raw, &global); err != nil {
+		t.Fatalf("parseGlobalConfig: %v", err)
+	}
+	var merged PluginConfig
+	rule := gjson.Parse(`{"authed_routes": ["42"]}`)
+	if err := parseOverrideRuleConfig(rule, global, &merged); err != nil {
+		t.Fatalf("parseOverrideRuleConfig: %v", err)
+	}
+	if got := effectiveAccessPolicy(merged, "gpustack/ai-route-route-42.internal"); got != "" {
+		t.Errorf("merged conflict resolved to %q, want none", got)
+	}
+}
