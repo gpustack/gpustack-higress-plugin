@@ -528,6 +528,17 @@ An MCP route carries a `matchRules` entry like any model route, with
 ingress name per entry: MCP routes have no fallback ingress, so the pairing
 model rules need does not apply.
 
+The plugin infers no policy from the route family: an MCP server takes the
+local skip only when a rule declares `authed_mcp` (or `public`) for it, or its
+id appears in `authed_mcp_servers` / `public_mcp_servers`. A default `authed`
+server with neither still authorizes at the server per request — the intended
+fallback, not a gap. The companion reconciler must therefore emit one of the
+two for every server it wants skipped; it cannot rely on the plugin defaulting
+an unruled MCP route. (An earlier iteration carried a `route_policy_prefixes`
+family default; it was removed because a default granted on the *absence* of a
+rule turns a CR-budget drop into a bypass. Both surviving carriers are positive
+whitelists, so absence always asks the server.)
+
 At a few dozen servers a rule each costs a few KB against the ~1.1 MB budget,
 so the plain rule is a fine carrier. Where the family grows into the thousands
 — model routes especially, since `AUTHED` is their default — the
