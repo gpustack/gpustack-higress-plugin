@@ -44,11 +44,11 @@ func streamUpload(t *testing.T, path, ct string, body []byte, chunk int, resp []
 	host.CallOnHttpResponseHeaders([][2]string{{":status", "200"}, {"content-type", "application/json"}})
 	host.CallOnHttpStreamingResponseBody(resp, true)
 	host.CompleteHttp()
-	callouts := host.GetHttpCalloutAttributes()
+	callouts := drainPendingReports(t, host)
 	if len(callouts) != 1 {
 		t.Fatalf("got %d usage reports; want 1", len(callouts))
 	}
-	return gjson.ParseBytes(callouts[0].Body)
+	return firstReport(t, callouts[0].Body)
 }
 
 func TestMultipartUploadIsStreamed(t *testing.T) {
@@ -130,11 +130,11 @@ func TestMultipartModelSurvivesEarlyResponse(t *testing.T) {
 		host.CallOnHttpStreamingResponseBody([]byte(`{"error":"too large"}`), true)
 		host.CompleteHttp()
 
-		callouts := host.GetHttpCalloutAttributes()
+		callouts := drainPendingReports(t, host)
 		if len(callouts) != 1 {
 			t.Fatalf("got %d usage reports; want 1", len(callouts))
 		}
-		if m := gjson.GetBytes(callouts[0].Body, "model").String(); m != "whisper-1" {
+		if m := firstReport(t, callouts[0].Body).Get("model").String(); m != "whisper-1" {
 			t.Errorf("model = %q; want whisper-1 (%s)", m, callouts[0].Body)
 		}
 	})

@@ -86,11 +86,11 @@ func runImageExchangeWithBody(t *testing.T, x imageExchange) (gjson.Result, []by
 	}
 	host.CompleteHttp()
 
-	callouts := host.GetHttpCalloutAttributes()
+	callouts := drainPendingReports(t, host)
 	if len(callouts) != 1 {
 		t.Fatalf("got %d usage reports; want 1", len(callouts))
 	}
-	return gjson.ParseBytes(callouts[0].Body), body
+	return firstReport(t, callouts[0].Body), body
 }
 
 func jsonType() [][2]string { return [][2]string{{"content-type", "application/json"}} }
@@ -334,11 +334,11 @@ func TestImagePathTakesPrecedenceOverTextPath(t *testing.T) {
 		host.CallOnHttpResponseHeaders([][2]string{{":status", "200"}, {"content-type", "text/event-stream"}})
 		host.CallOnHttpStreamingResponseBody([]byte(sseEvent(imageChunk(0, "stop"))+sseEvent(imageChunk(1, "stop"))), true)
 		host.CompleteHttp()
-		callouts := host.GetHttpCalloutAttributes()
+		callouts := drainPendingReports(t, host)
 		if len(callouts) != 1 {
 			t.Fatalf("got %d reports", len(callouts))
 		}
-		assertImageReport(t, gjson.ParseBytes(callouts[0].Body), 2, 2*512*512)
+		assertImageReport(t, firstReport(t, callouts[0].Body), 2, 2*512*512)
 	})
 }
 
