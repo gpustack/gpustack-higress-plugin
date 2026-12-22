@@ -624,8 +624,11 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 	// regexp -- does not leave a queue and a drain registered for a config
 	// no request will ever use. The queue and the tick are plugin-wide, not
 	// per-rule: this registers them at most once per plugin start, and a
-	// rule that reports nothing leaves them alone.
-	initReportDispatch(*config)
+	// rule that reports nothing leaves them alone. A failed registration is
+	// returned too: without a queue every report would be dropped.
+	if err := initReportDispatch(*config); err != nil {
+		return err
+	}
 
 	return nil
 }

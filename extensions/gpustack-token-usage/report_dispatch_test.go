@@ -13,6 +13,7 @@ import (
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/proxytest"
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
 	wasmtest "github.com/higress-group/wasm-go/pkg/test"
+	"github.com/higress-group/wasm-go/pkg/wrapper"
 	"github.com/tidwall/gjson"
 )
 
@@ -848,7 +849,9 @@ func TestRuleWithoutAnEndpointDoesNotDisableReporting(t *testing.T) {
 
 // A plugin start is a new plugin context: what the previous one was counting
 // is the host's to cancel, and the wrapper drops the tick functions it
-// collected, so the drain has to be registered again.
+// collected, so the drain has to be registered again. The reports of a batch
+// that was in flight are not lost with it: they go back on the shared queue
+// before the per-start state is cleared, and the next start drains them.
 func TestPluginStartResetsDispatchState(t *testing.T) {
 	host := newDispatchHost(t)
 	runDispatchExchange(t, host)
@@ -864,6 +867,7 @@ func TestPluginStartResetsDispatchState(t *testing.T) {
 	// The harness can hold only one host at a time, so the next plugin start
 	// is driven directly. That it runs on every real start is what makes
 	// each host in this package begin from clean state.
+	queueID := pendingReportsQueueID
 	if err := onPluginStartOrReload(nil); err != nil {
 		t.Fatalf("plugin start: %v", err)
 	}
@@ -872,13 +876,41 @@ func TestPluginStartResetsDispatchState(t *testing.T) {
 			len(inFlightCallouts), rebuildWanted, rebuildArmed, rebuildHold, rebuildAsked, pendingReportsRegistered)
 	}
 
+	// The interrupted batch is back on the queue with its attempts
+	// untouched: its outcome is unknown, and it was dispatched, not failed.
+	if got := host.GetQueueSize(queueID); got != 1 {
+		t.Fatalf("parked reports after the start = %d; want 1 (the in-flight batch)", got)
+	}
+	reports := takeQueuedReports(t)
+	if len(reports) != 1 || reports[0].Attempts != 0 {
+		t.Fatalf("parked report after the start = %+v; want one report with attempts 0", reports)
+	}
+
 	// The previous context's batch is answered late, with a failure; it
 	// belongs to a plugin context that is gone and must not be requeued into
-	// this one.
+	// this one a second time.
 	callouts := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
 	answerBatch(host, callouts[0].CalloutID, "500")
-	if got := host.GetQueueSize(pendingReportsQueueID); got != 0 {
-		t.Fatalf("a stale answer requeued %d report(s) into the next plugin start", got)
+	if got := host.GetQueueSize(queueID); got != 1 {
+		t.Fatalf("a stale answer left %d report(s) parked; want 1 (no second copy)", got)
+	}
+
+	// The next start registers the queue under the same name and drains what
+	// the previous one returned.
+	config := dispatchConfig("gpustack.static", "/v2/usage/gateway-metrics")
+	config.ReportClient = wrapper.NewClusterClient(wrapper.FQDNCluster{
+		FQDN: config.Endpoint.ServiceName,
+		Port: config.Endpoint.ServicePort,
+	})
+	if err := initReportDispatch(config); err != nil {
+		t.Fatalf("register dispatch: %v", err)
+	}
+	tickPastGate(t, host)
+	if got := host.GetQueueSize(queueID); got != 0 {
+		t.Fatalf("parked reports after the tick = %d; want 0", got)
+	}
+	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != 1 {
+		t.Fatalf("batches after the tick = %d; want 1 (the returned report, sent once)", got)
 	}
 }
 
@@ -898,5 +930,36 @@ func TestRejectedConfigDoesNotRegisterTheQueue(t *testing.T) {
 	}
 	if pendingReportsRegistered || tickRegistered {
 		t.Fatalf("registered for a rejected config: registered=%v tick=%v", pendingReportsRegistered, tickRegistered)
+	}
+}
+
+// A shared-queue registration failure must fail the plugin start: logging
+// and continuing would leave a plugin with reporting configured that drops
+// every report, because enqueueReport has no queue to park on.
+func TestSharedQueueRegistrationFailureFailsTheStart(t *testing.T) {
+	original := registerSharedQueue
+	t.Cleanup(func() { registerSharedQueue = original })
+	registerSharedQueue = func(string) (uint32, error) {
+		return 0, errors.New("no shared queue available")
+	}
+
+	host, status := wasmtest.NewTestHost(dispatchHostConfig)
+	// The emulator hands out a process-wide mock-host lock that only Reset
+	// releases, so a failed start has to be reset like any other.
+	t.Cleanup(host.Reset)
+	if status != types.OnPluginStartStatusFailed {
+		t.Fatalf("plugin start status = %v; want Failed", status)
+	}
+	if pendingReportsRegistered || tickRegistered {
+		t.Fatalf("registered after a failed registration: registered=%v tick=%v", pendingReportsRegistered, tickRegistered)
+	}
+
+	// The same configuration starts normally once registration works again.
+	registerSharedQueue = original
+	if status := host.StartPlugin(); status != types.OnPluginStartStatusOK {
+		t.Fatalf("plugin start after restoring registration = %v; want OK", status)
+	}
+	if !pendingReportsRegistered || !tickRegistered {
+		t.Fatalf("not registered after a successful start: registered=%v tick=%v", pendingReportsRegistered, tickRegistered)
 	}
 }

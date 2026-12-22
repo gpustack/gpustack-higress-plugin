@@ -255,9 +255,14 @@ var (
 // the configuration and drops the tick functions it collected from the
 // previous one. It is where a new plugin context begins: package state
 // survives a reconfigure within one VM, and the callouts of the context that
-// just went away are the host's to cancel, so nothing it was counting may be
-// carried into this one.
+// just went away are still the host's to answer or cancel. Their reports,
+// though, go back on the shared queue first, attempts untouched: the outcome
+// of a dispatch this start interrupted is unknown, and the queue is what
+// survives the start, so the next plugin context drains them. The generation
+// bump below keeps a late answer from releasing a slot or requeueing a second
+// time.
 func onPluginStartOrReload(wrapper.PluginContext) error {
+	returnInFlightReports()
 	dispatchGeneration++
 	tickRegistered = false
 	pendingReportsQueueID = 0
@@ -282,30 +287,55 @@ func onPluginStartOrReload(wrapper.PluginContext) error {
 	return nil
 }
 
+// returnInFlightReports parks the reports of every batch the previous plugin
+// context still had in flight. It must run before pendingReportsQueueID is
+// reset: the re-park goes through the queue the previous start registered.
+func returnInFlightReports() {
+	if len(inFlightCallouts) == 0 {
+		return
+	}
+	batches := len(inFlightCallouts)
+	reports := 0
+	for _, callout := range inFlightCallouts {
+		for _, report := range callout.reports {
+			reports++
+			parkPendingReport(report)
+		}
+	}
+	proxywasm.LogWarnf("onPluginStartOrReload: returned %d report(s) from %d in-flight batch(es) to the shared queue",
+		reports, batches)
+}
+
+// registerSharedQueue is proxywasm.RegisterSharedQueue behind a variable so
+// tests can make the registration fail without a host that does.
+var registerSharedQueue = proxywasm.RegisterSharedQueue
+
 // initReportDispatch is called from parseConfig, so it runs on the plugin
 // context, once for the global config and once per rule when the config
 // carries `_rules_`. It registers the shared queue and the tick that drains
-// it, at most once per plugin start.
+// it, at most once per plugin start. A registration failure is returned:
+// the plugin would otherwise run with reporting configured and drop every
+// report it produced, because enqueueReport has no queue to park on.
 //
 // A rule without an endpoint returns early without touching the plugin-wide
 // state: the queue is shared by every rule, and a rule that reports nothing
 // must not take it away from the rules that do.
-func initReportDispatch(config PluginConfig) {
+func initReportDispatch(config PluginConfig) error {
 	if config.ReportClient == nil || config.Endpoint == nil {
-		return
+		return nil
 	}
 	if tickRegistered {
-		return
+		return nil
 	}
-	id, err := proxywasm.RegisterSharedQueue(pendingReportsQueueName)
+	id, err := registerSharedQueue(pendingReportsQueueName)
 	if err != nil {
-		proxywasm.LogErrorf("initReportDispatch: register shared queue failed: %v", err)
-		return
+		return fmt.Errorf("register shared queue %q: %w", pendingReportsQueueName, err)
 	}
 	pendingReportsQueueID = id
 	pendingReportsRegistered = true
 	tickRegistered = true
 	wrapper.RegisterTickFunc(reportTickPeriodMs, dispatchPendingReports)
+	return nil
 }
 
 // enqueueReport parks one report for the plugin context to dispatch.
