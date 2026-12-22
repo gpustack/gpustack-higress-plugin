@@ -203,6 +203,27 @@ func TestGpustackModelUnprocessedPathIsUntouched(t *testing.T) {
 	})
 }
 
+// protocol "original" + basePathHandling removePrefix: handleRequestHeaders
+// puts the stripped original path back after TransformRequestHeaders, which
+// used to undo the tokenize normalization and send /v1/tokenize to vLLM as a
+// 404. RestoreRequestPath re-applies it after that restoration.
+func TestGpustackModelTokenizePathSurvivesBasePathRestore(t *testing.T) {
+	wasmhost.RunTest(t, func(t *testing.T) {
+		cfg := gpustackModelConfig(gpustackModelShape{config: map[string]interface{}{
+			"protocol":         "original",
+			"basePath":         "/gateway",
+			"basePathHandling": "removePrefix",
+		}})
+		for _, tt := range []struct{ in, want string }{
+			{"/gateway/v1/tokenize?x=1", "/tokenize?x=1"},
+			{"/gateway/v1/detokenize?x=1", "/detokenize?x=1"},
+		} {
+			_, headers, _ := gpustackModelExchange(t, cfg, tt.in, nil, `{"model":"m","prompt":"hi"}`)
+			require.Equal(t, tt.want, headerValue(headers, ":path"), "request path %s", tt.in)
+		}
+	})
+}
+
 // With no apiTokens the inbound credential is forwarded, resolved the way the
 // openai entry did: x-api-key becomes a Bearer Authorization.
 func TestGpustackModelForwardsInboundCredential(t *testing.T) {

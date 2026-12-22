@@ -694,8 +694,9 @@ func inheritInt64(j gjson.Result, path string, dst *int64, globalVal int64) {
 }
 
 // defaultPathSuffixes is higress's original list plus the multipart endpoints
-// (/audio/transcriptions, /audio/translations, /images/edits). Upstream leaves
-// those out because it only handles JSON bodies; we handle them.
+// (/audio/transcriptions, /audio/translations, /images/edits), which upstream
+// leaves out because it only handles JSON bodies, and the tokenize endpoints
+// (/tokenize, /detokenize), which upstream does not serve.
 func defaultPathSuffixes() []string {
 	return []string{
 		"/completions",
@@ -712,6 +713,8 @@ func defaultPathSuffixes() []string {
 		"/rerank",
 		"/messages",
 		"/responses",
+		"/tokenize",
+		"/detokenize",
 	}
 }
 

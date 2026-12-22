@@ -160,7 +160,8 @@ func parseConfig(j gjson.Result, config *Config) error {
 		// Verbatim from higress, PLUS the multipart-form endpoints
 		// (`/audio/transcriptions`, `/audio/translations`, `/images/edits`)
 		// which the upstream plugin omits because its JSON-only body
-		// handler can't process them anyway. We can.
+		// handler can't process them anyway, PLUS the tokenize endpoints
+		// (`/tokenize`, `/detokenize`) which upstream does not serve.
 		config.enableOnPathSuffix = []string{
 			"/completions",
 			"/embeddings",
@@ -176,6 +177,8 @@ func parseConfig(j gjson.Result, config *Config) error {
 			"/rerank",
 			"/messages",
 			"/responses",
+			"/tokenize",
+			"/detokenize",
 		}
 	}
 

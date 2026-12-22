@@ -320,6 +320,15 @@ type TransformRequestHeadersHandler interface {
 	TransformRequestHeaders(ctx wrapper.HttpContext, apiName ApiName, headers http.Header)
 }
 
+// RestoreRequestPathHandler lets a provider keep a path rewrite it made in
+// TransformRequestHeaders across the original-protocol basePath restoration:
+// that restoration puts the stripped original path back to undo a provider's
+// path mapping, and a provider whose own rewrite must survive receives the
+// value here and writes the path that should reach the upstream.
+type RestoreRequestPathHandler interface {
+	RestoreRequestPath(headers http.Header, strippedPath string)
+}
+
 type TransformRequestBodyHandler interface {
 	TransformRequestBody(ctx wrapper.HttpContext, apiName ApiName, body []byte) ([]byte, error)
 }
@@ -1619,7 +1628,11 @@ func (c *ProviderConfig) handleRequestHeaders(provider Provider, ctx wrapper.Htt
 	// TogetherAI, Stepfun, Ollama, Hunyuan, GitHub, Doubao, Cohere, Baichuan, AI360, Claude,
 	// Groq, Grok, Spark, Fireworks, Cloudflare, Baidu, OpenRouter, DeepL (24+ providers)
 	if c.IsOriginal() && removePrefixPath != "" {
-		headers.Set(":path", removePrefixPath)
+		if handler, ok := provider.(RestoreRequestPathHandler); ok {
+			handler.RestoreRequestPath(headers, removePrefixPath)
+		} else {
+			headers.Set(":path", removePrefixPath)
+		}
 	}
 
 	if c.basePath != "" && c.basePathHandling == basePathHandlingPrepend {

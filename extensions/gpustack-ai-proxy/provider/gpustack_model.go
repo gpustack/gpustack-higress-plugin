@@ -282,7 +282,48 @@ func (m *gpustackModelProvider) upstreamToken(ctx wrapper.HttpContext) string {
 	return ""
 }
 
+// normalizeTokenizePath maps GPUStack's /v1-prefixed tokenize and detokenize
+// paths to the root spelling self-hosted engines serve: vLLM exposes
+// /tokenize and /detokenize only, with no /v1 prefix (upstream ai-proxy has
+// no counterpart for either). The match is exact, so a sub-path or a trailing
+// slash passes through, and the query string is kept; the bare spelling is
+// already what the engine wants, which makes the rewrite idempotent.
+func normalizeTokenizePath(headers http.Header) {
+	if headers == nil {
+		return
+	}
+	path := headers.Get(":path")
+	if path == "" {
+		return
+	}
+	pathPart, query := path, ""
+	if idx := strings.Index(path, "?"); idx != -1 {
+		pathPart, query = path[:idx], path[idx:]
+	}
+	var normalized string
+	switch pathPart {
+	case "/v1/tokenize":
+		normalized = "/tokenize"
+	case "/v1/detokenize":
+		normalized = "/detokenize"
+	default:
+		return
+	}
+	headers.Set(":path", normalized+query)
+}
+
+// RestoreRequestPath writes the basePath-stripped original path back for
+// protocol "original" and then re-applies the tokenize normalization: the
+// shared restoration exists to undo a provider's path mapping, but it must
+// not undo this provider's own rewrite.
+func (m *gpustackModelProvider) RestoreRequestPath(headers http.Header, strippedPath string) {
+	headers.Set(":path", strippedPath)
+	normalizeTokenizePath(headers)
+}
+
 func (m *gpustackModelProvider) TransformRequestHeaders(ctx wrapper.HttpContext, apiName ApiName, headers http.Header) {
+	normalizeTokenizePath(headers)
+
 	if apiName != "" {
 		util.OverwriteRequestPathHeaderByCapability(headers, string(apiName), m.config.capabilities)
 	}
