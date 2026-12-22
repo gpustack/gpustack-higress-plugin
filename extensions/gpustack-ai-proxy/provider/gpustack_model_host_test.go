@@ -1,7 +1,8 @@
 // GPUStack-local test (no upstream counterpart): the header side of
-// gpustack_model.go -- host attribution and the credential. Replaces
-// openai_host_test.go, which covered the same behaviour while these
-// deployments rode `type: openai`.
+// gpustack_model.go -- host attribution, the credential and the
+// tokenize/detokenize path normalization. Replaces openai_host_test.go,
+// which covered the same behaviour while these deployments rode
+// `type: openai`.
 
 package provider
 
@@ -64,4 +65,48 @@ func TestGpustackModelTransformRequestHeadersHost(t *testing.T) {
 	// The "no apiTokens" branch resolves the credential from live request
 	// headers, which also nil-derefs outside a VM: covered on the in-process
 	// host by TestGpustackModelForwardsInboundCredential.
+}
+
+// The path normalization touches only the passed header map, so unlike the
+// capability path rewrite it is unit-testable here.
+func TestGpustackModelTransformRequestHeadersTokenizePaths(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"/v1/tokenize -> /tokenize", "/v1/tokenize", "/tokenize"},
+		{"/v1/detokenize -> /detokenize", "/v1/detokenize", "/detokenize"},
+		{"query preserved on tokenize", "/v1/tokenize?model=foo&x=1", "/tokenize?model=foo&x=1"},
+		{"query preserved on detokenize", "/v1/detokenize?x=1", "/detokenize?x=1"},
+		{"bare /tokenize unchanged", "/tokenize", "/tokenize"},
+		{"bare /detokenize unchanged", "/detokenize", "/detokenize"},
+		{"bare path with query unchanged", "/tokenize?x=1", "/tokenize?x=1"},
+		{"sub-path unchanged", "/v1/tokenize/foo", "/v1/tokenize/foo"},
+		{"trailing slash unchanged", "/v1/tokenize/", "/v1/tokenize/"},
+		{"other path unchanged", "/v1/models", "/v1/models"},
+		{"other path with query unchanged", "/v1/models?x=1", "/v1/models?x=1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := gpustackModelHostSubject([]string{"test-token"})
+			headers := http.Header{}
+			headers.Set(":path", tt.in)
+
+			p.TransformRequestHeaders(gpustackModelHostCtx(), "", headers)
+
+			assert.Equal(t, tt.want, headers.Get(":path"))
+		})
+	}
+
+	t.Run("the rewrite is idempotent", func(t *testing.T) {
+		p := gpustackModelHostSubject([]string{"test-token"})
+		headers := http.Header{}
+		headers.Set(":path", "/v1/tokenize")
+
+		p.TransformRequestHeaders(gpustackModelHostCtx(), "", headers)
+		p.TransformRequestHeaders(gpustackModelHostCtx(), "", headers)
+
+		assert.Equal(t, "/tokenize", headers.Get(":path"))
+	})
 }

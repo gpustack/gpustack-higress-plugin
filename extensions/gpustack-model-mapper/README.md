@@ -66,12 +66,14 @@ Resolution order (verbatim from higress upstream):
 ```text
 /completions /embeddings /images/generations /images/edits /audio/speech
 /audio/transcriptions /audio/translations /fine_tuning/jobs /moderations
-/image-synthesis /video-synthesis /rerank /messages /responses
+/image-synthesis /video-synthesis /rerank /messages /responses /tokenize
+/detokenize
 ```
 
 This list is **higress's default plus three multipart endpoints** that
-upstream omits because its JSON-only handler can't process them:
-`/audio/transcriptions`, `/audio/translations`, `/images/edits`.
+upstream omits because its JSON-only handler can't process them
+(`/audio/transcriptions`, `/audio/translations`, `/images/edits`), plus the
+tokenize endpoints (`/tokenize`, `/detokenize`) that upstream does not serve.
 
 ### Plugin config example
 
