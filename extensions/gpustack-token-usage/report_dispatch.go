@@ -65,16 +65,22 @@ const (
 	// It must be unique among the plugins sharing this VM id.
 	pendingReportsQueueName = "gpustack_token_usage_pending_reports"
 
-	// reportTickPeriodMs is how often the plugin context drains the queue.
-	// 100 ms is the finest period the wrapper accepts; it only delays the
-	// report, and the payload carries started_at / completed_at, so
-	// accounting is unaffected.
-	reportTickPeriodMs = 100
+	// reportTickPeriodMs is how often the plugin context drains the queue,
+	// and therefore the batching window: at moderate rates a fuller batch
+	// leaves per tick, so the usage endpoint sees fewer requests. The period
+	// only adds latency to a report (up to 500 ms); the payload carries
+	// started_at / completed_at, so accounting is unaffected.
+	reportTickPeriodMs = 500
 
 	// maxReportsPerTick bounds how many reports one tick takes off the
-	// queue. A backlog -- a burst, or the seconds a rebuild hold parks
-	// reports for -- is worked off over several ticks rather than in one.
-	maxReportsPerTick = 256
+	// queue. It keeps the drain rate the 256-per-100-ms cap gave (2560
+	// reports/s), so a backlog does not drain more slowly on the longer
+	// period; the in-flight bound below still limits what one tick can
+	// dispatch, so the larger cap adds no concurrency against the usage
+	// service. A backlog -- a burst, or the seconds a rebuild hold parks
+	// reports for -- is still worked off over several ticks rather than in
+	// one.
+	maxReportsPerTick = 1280
 
 	// maxReportsPerBatch is how many reports travel in one callout. The
 	// request body is a JSON array of the report bodies; the endpoint sees
