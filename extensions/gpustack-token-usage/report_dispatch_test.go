@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -273,28 +274,56 @@ func TestDrainIsCappedPerTick(t *testing.T) {
 }
 
 // The bound is on batches, not reports: a VM with every callout slot taken
-// leaves what it cannot send on the queue.
+// leaves what it cannot send on the queue, and sends it once a slot frees.
 func TestDispatchIsBoundedByCalloutsInFlight(t *testing.T) {
 	host := newDispatchHost(t)
-	config := dispatchConfig("gpustack.static", "/v2/usage/gateway-metrics")
-	parkReports(t, config, 10)
 
-	// Every slot taken by batches that are still outstanding.
+	// One report per endpoint makes one batch per slot: maxCalloutsInFlight
+	// batches fill every slot, and the last endpoint's two reports stay.
 	for i := 0; i < maxCalloutsInFlight; i++ {
-		id := nextCalloutID
-		nextCalloutID++
-		inFlightCallouts[id] = inFlightCallout{
-			reports:  []pendingReport{{Route: "held"}},
-			deadline: time.Now().Add(time.Hour),
-		}
+		config := dispatchConfig("gpustack.static", fmt.Sprintf("/v2/usage/gateway-metrics/%d", i))
+		parkReports(t, config, 1)
 	}
+	tail := dispatchConfig("gpustack.static", "/v2/usage/gateway-metrics/tail")
+	parkReports(t, tail, 2)
 
 	host.Tick()
-	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != 0 {
-		t.Fatalf("dispatched %d batches with no free slot; want 0", got)
+	callouts := host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
+	if len(callouts) != maxCalloutsInFlight {
+		t.Fatalf("dispatched %d batches; want %d (one per slot)", len(callouts), maxCalloutsInFlight)
 	}
-	if got := host.GetQueueSize(pendingReportsQueueID); got != 10 {
-		t.Fatalf("parked reports = %d; want 10 (nothing may be dropped for want of a slot)", got)
+	if len(inFlightCallouts) != maxCalloutsInFlight {
+		t.Fatalf("batches in flight = %d; want %d", len(inFlightCallouts), maxCalloutsInFlight)
+	}
+	if got := host.GetQueueSize(pendingReportsQueueID); got != 2 {
+		t.Fatalf("parked reports = %d; want 2 (nothing may be dropped for want of a slot)", got)
+	}
+
+	// Answering the outstanding batches frees their slots; the next tick
+	// sends the rest.
+	// The emulator shifts the context's callout list on every answer, so the
+	// ids are taken before the first one.
+	ids := make([]uint32, 0, len(callouts))
+	for _, callout := range callouts {
+		ids = append(ids, callout.CalloutID)
+	}
+	for _, id := range ids {
+		answerBatch(host, id, "200")
+	}
+	if len(inFlightCallouts) != 0 {
+		t.Fatalf("batches in flight after the answers = %d; want 0", len(inFlightCallouts))
+	}
+	tickPastGate(t, host)
+
+	callouts = host.GetCalloutAttributesFromContext(proxytest.PluginContextID)
+	if len(callouts) != 1 {
+		t.Fatalf("batches after the slots freed = %d; want 1", len(callouts))
+	}
+	if got := len(batchReports(t, callouts[0])); got != 2 {
+		t.Fatalf("the released batch carries %d reports; want 2", got)
+	}
+	if got := host.GetQueueSize(pendingReportsQueueID); got != 0 {
+		t.Fatalf("parked reports after the slots freed = %d; want 0", got)
 	}
 }
 
@@ -380,6 +409,24 @@ func TestReapedBatchIsRequeued(t *testing.T) {
 	}
 	if len(inFlightCallouts) != 1 {
 		t.Fatalf("batches in flight after the retry = %d; want 1", len(inFlightCallouts))
+	}
+
+	// The reaper freed the original's slot and the retry took it. A late
+	// answer to the original must not release the retry's slot, nor put its
+	// reports back on the queue a second time.
+	originalID, retryID := callouts[0].CalloutID, callouts[1].CalloutID
+	answerBatch(host, originalID, "500")
+	if len(inFlightCallouts) != 1 {
+		t.Fatalf("batches in flight after a late answer = %d; want 1 (the retry's slot)", len(inFlightCallouts))
+	}
+	if got := host.GetQueueSize(pendingReportsQueueID); got != 0 {
+		t.Fatalf("a late answer requeued %d report(s); want 0", got)
+	}
+
+	// The retry's own answer is what releases its slot.
+	answerBatch(host, retryID, "200")
+	if len(inFlightCallouts) != 0 {
+		t.Fatalf("batches in flight after the retry was answered = %d; want 0", len(inFlightCallouts))
 	}
 }
 
