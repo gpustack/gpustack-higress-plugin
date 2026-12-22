@@ -340,17 +340,22 @@ func parkPendingReport(report pendingReport) {
 }
 
 // endpointKey groups reports that can travel in one callout: same cluster,
-// same path, same headers. The headers are sorted when they are built
-// (buildReportHeaders), so map iteration order cannot split one endpoint into
-// several batches.
+// same path, same headers, same timeout. The timeout belongs in the key
+// because a batch is sent with the longest timeout of its reports: merging
+// two rules that differ only in timeout_ms would stretch the shorter rule's
+// configured timeout and hold its slot for the longer one. The headers are
+// sorted when they are built (buildReportHeaders), so map iteration order
+// cannot split one endpoint into several batches.
 func endpointKey(report pendingReport) string {
+	endpoint := report.ServiceName + ":" + strconv.FormatInt(report.ServicePort, 10) + ":" + report.Path +
+		":" + strconv.FormatUint(uint64(report.TimeoutMs), 10)
 	headers, err := json.Marshal(report.Headers)
 	if err != nil {
 		// [][2]string always marshals; fall back to a key of its own so a
 		// surprise cannot merge two endpoints.
-		return report.ServiceName + ":" + strconv.FormatInt(report.ServicePort, 10) + ":" + report.Path + ":unencodable"
+		return endpoint + ":unencodable"
 	}
-	return report.ServiceName + ":" + strconv.FormatInt(report.ServicePort, 10) + ":" + report.Path + ":" + string(headers)
+	return endpoint + ":" + string(headers)
 }
 
 // dispatchPendingReports runs on the plugin context, from the tick. It drains
@@ -413,9 +418,11 @@ func dispatchPendingReports() {
 // drainQueuedReports takes up to maxReportsPerTick reports off the queue,
 // groups them by endpoint, and dispatches each group in batches of at most
 // maxReportsPerBatch while this VM has a free callout slot. It says whether
-// the queue is empty and nothing is owed back to it. An empty queue is the
-// common case and is not an error; anything else is logged, because a queue
-// the host no longer knows would otherwise stop dispatching silently.
+// the queue is empty and nothing is owed back to it. A dispatch that fails
+// synchronously stops the drain for the rest of the tick -- see the loop --
+// so the answer is false then as well. An empty queue is the common case and
+// is not an error; anything else is logged, because a queue the host no
+// longer knows would otherwise stop dispatching silently.
 func drainQueuedReports() bool {
 	requeuedThisTick = 0
 	reapExpiredCallouts()
@@ -423,6 +430,7 @@ func drainQueuedReports() bool {
 	buckets := map[string][]pendingReport{}
 	var order []string
 	queueEmpty := false
+	stopped := false
 
 	for dequeued := 0; dequeued < maxReportsPerTick && len(inFlightCallouts) < maxCalloutsInFlight; dequeued++ {
 		data, err := proxywasm.DequeueSharedQueue(pendingReportsQueueID)
@@ -447,14 +455,29 @@ func drainQueuedReports() bool {
 		}
 		buckets[key] = append(buckets[key], report)
 		if len(buckets[key]) >= maxReportsPerBatch {
-			dispatchBatch(buckets[key])
+			if dispatchBatch(buckets[key]) {
+				// The dispatch failed synchronously, so the host refused it
+				// and its reports are already back on this queue. Taking them
+				// again now would spend the retry budget inside one tick,
+				// before the endpoint gets a tick to recover; the backlog
+				// waits for the next tick instead. The reaper's requeues are
+				// not stopped for: those reports already waited out their
+				// timeout plus grace.
+				stopped = true
+			}
 			buckets[key] = nil
+			if stopped {
+				break
+			}
 		}
 	}
 
 	// The partial buckets left by the loop, in the order their endpoints
-	// first showed up. A bucket that finds no free slot goes back on the
-	// queue untouched: it has not been dispatched, so it is not an attempt.
+	// first showed up -- including any already dequeued when a dispatch
+	// failure stopped it: they have not been attempted this tick, so they get
+	// their first attempt now. A bucket that finds no free slot goes back on
+	// the queue untouched: it has not been dispatched, so it is not an
+	// attempt.
 	left := 0
 	for _, key := range order {
 		batch := buckets[key]
@@ -475,14 +498,15 @@ func drainQueuedReports() bool {
 		proxywasm.LogDebugf("dispatchPendingReports: %d reports left queued, %d batches in flight", left, len(inFlightCallouts))
 	}
 
-	return queueEmpty && requeuedThisTick == 0
+	return queueEmpty && !stopped && requeuedThisTick == 0
 }
 
 // dispatchBatch sends one batch: the report bodies as a JSON array, in one
 // callout. A batch that fails goes back on the queue with its attempt counts
 // raised; the bodies are never touched, so a retry is byte-identical to the
-// first attempt.
-func dispatchBatch(reports []pendingReport) {
+// first attempt. It reports whether the dispatch failed synchronously -- the
+// host refused it -- which is what stops the drain for the rest of the tick.
+func dispatchBatch(reports []pendingReport) bool {
 	bodies := make([]json.RawMessage, 0, len(reports))
 	timeoutMs := uint32(0)
 	for _, report := range reports {
@@ -494,7 +518,7 @@ func dispatchBatch(reports []pendingReport) {
 	payload, err := json.Marshal(bodies)
 	if err != nil {
 		requeueReports(reports, fmt.Sprintf("encoding the batch failed: %v", err))
-		return
+		return true
 	}
 
 	first := reports[0]
@@ -528,8 +552,10 @@ func dispatchBatch(reports []pendingReport) {
 		proxywasm.LogErrorf("reportMetrics: dispatch failed for route %s: %v", first.Route, err)
 		if releaseInFlight(id, generation) {
 			requeueReports(reports, fmt.Sprintf("dispatch failed: %v", err))
+			return true
 		}
 	}
+	return false
 }
 
 // reapExpiredCallouts gives up the slots of batches the host never answered

@@ -3,11 +3,13 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"testing"
 	"time"
 
+	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/proxytest"
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
 	wasmtest "github.com/higress-group/wasm-go/pkg/test"
@@ -97,6 +99,33 @@ func parkReports(t *testing.T, config PluginConfig, n int) {
 	for i := 0; i < n; i++ {
 		enqueueReport(config, config.Endpoint.Path, nil, []byte(`{"total_token":1}`), "route")
 	}
+}
+
+// takeQueuedReports reads every report parked on the queue, in queue order,
+// and puts them back as they were. The emulator exposes only the queue's
+// size, so a test that asserts on the reports themselves has to take them
+// off; parking them again keeps their order and their attempts.
+func takeQueuedReports(t *testing.T) []pendingReport {
+	t.Helper()
+	var reports []pendingReport
+	for {
+		data, err := proxywasm.DequeueSharedQueue(pendingReportsQueueID)
+		if err != nil {
+			if errors.Is(err, types.ErrorStatusEmpty) {
+				break
+			}
+			t.Fatalf("dequeue parked report: %v", err)
+		}
+		var report pendingReport
+		if err := json.Unmarshal(data, &report); err != nil {
+			t.Fatalf("decode parked report: %v", err)
+		}
+		reports = append(reports, report)
+	}
+	for _, report := range reports {
+		parkPendingReport(report)
+	}
+	return reports
 }
 
 // batchReports parses a callout body, which is a JSON array of report bodies.
@@ -252,6 +281,52 @@ func TestReportHeadersAreStableAcrossMapIterationOrder(t *testing.T) {
 	}
 }
 
+// Two rules can share service, port, path and headers and differ only in
+// timeout_ms. A batch is sent with the longest timeout of its reports, so
+// merging them would stretch the shorter rule's timeout and hold its slot for
+// the longer one; the timeout is part of the batching identity instead.
+func TestDifferentTimeoutsAreNotBatchedTogether(t *testing.T) {
+	host := newDispatchHost(t)
+	short := dispatchConfig("gpustack.static", "/v2/usage/gateway-metrics")
+	short.Endpoint.TimeoutMs = 1000
+	long := dispatchConfig("gpustack.static", "/v2/usage/gateway-metrics")
+	long.Endpoint.TimeoutMs = 5000
+	parkReports(t, short, 1)
+	parkReports(t, long, 1)
+
+	callouts := drainPendingReports(t, host)
+	if len(callouts) != 2 {
+		t.Fatalf("reports with different timeouts landed in %d batches; want 2", len(callouts))
+	}
+	for _, callout := range callouts {
+		if got := len(batchReports(t, callout)); got != 1 {
+			t.Fatalf("a batch carries %d reports; want 1", got)
+		}
+	}
+	if len(inFlightCallouts) != 2 {
+		t.Fatalf("batches in flight = %d; want 2", len(inFlightCallouts))
+	}
+
+	// The emulator's callout attribute carries no timeout, but each slot's
+	// deadline is its own timeout plus the grace.
+	remaining := map[uint32]time.Duration{}
+	for _, callout := range inFlightCallouts {
+		if len(callout.reports) != 1 {
+			t.Fatalf("a batch carries %d reports; want 1", len(callout.reports))
+		}
+		remaining[callout.reports[0].TimeoutMs] = time.Until(callout.deadline)
+	}
+	if len(remaining) != 2 {
+		t.Fatalf("saw %d distinct timeouts; want 2 (%v)", len(remaining), remaining)
+	}
+	for timeoutMs, got := range remaining {
+		want := time.Duration(timeoutMs)*time.Millisecond + inFlightGrace
+		if got > want || want-got > 500*time.Millisecond {
+			t.Fatalf("timeout %d ms: slot deadline in %s; want about %s", timeoutMs, got, want)
+		}
+	}
+}
+
 // One tick takes at most maxReportsPerTick reports off the queue; the rest
 // waits for the next tick.
 func TestDrainIsCappedPerTick(t *testing.T) {
@@ -377,6 +452,86 @@ func TestDispatchFailureRequeuesTheBatch(t *testing.T) {
 	}
 	if reports[0].Attempts != 1 {
 		t.Fatalf("attempts = %d; want 1", reports[0].Attempts)
+	}
+}
+
+// A dispatch the host refuses fails synchronously and requeues its reports on
+// the queue the tick is still draining. Taking them again in the same tick
+// would spend the retry budget before the endpoint gets a tick to recover, so
+// the drain stops for the rest of the tick: one batch is attempted, and the
+// backlog -- including the requeued batch -- waits for the next tick.
+func TestSynchronousDispatchFailureStopsTheTick(t *testing.T) {
+	host := newDispatchHost(t)
+	config := dispatchConfig("gpustack.static", "/v2/usage/\x7fbad")
+	parkReports(t, config, 150)
+
+	host.Tick()
+
+	// The emulator records no callout for a Post it refuses, so the one
+	// attempted batch is read off the queue: its 100 reports came back with
+	// their attempts raised, and the 50 the tick never reached are untouched.
+	if got := len(host.GetCalloutAttributesFromContext(proxytest.PluginContextID)); got != 0 {
+		t.Fatalf("a dispatch the host refused produced %d callouts; want 0", got)
+	}
+	if len(inFlightCallouts) != 0 {
+		t.Fatalf("batches in flight after a dispatch failure = %d; want 0", len(inFlightCallouts))
+	}
+	if got := host.GetQueueSize(pendingReportsQueueID); got != 150 {
+		t.Fatalf("parked reports after the tick = %d; want 150 (nothing dropped)", got)
+	}
+	if got := requeuedThisTick; got != maxReportsPerBatch {
+		t.Fatalf("requeued %d report(s) in the tick; want %d (one batch)", got, maxReportsPerBatch)
+	}
+	if droppedReports != 0 {
+		t.Fatalf("dropped %d report(s) in the first tick; want 0", droppedReports)
+	}
+
+	// The attempted batch is back on the queue with its attempts raised; the
+	// 50 reports the tick never reached are untouched.
+	attempts := map[int]int{}
+	for _, report := range takeQueuedReports(t) {
+		attempts[report.Attempts]++
+	}
+	if attempts[1] != maxReportsPerBatch || attempts[0] != 150-maxReportsPerBatch {
+		t.Fatalf("attempts after the tick = %v; want %d at 1 and %d at 0",
+			attempts, maxReportsPerBatch, 150-maxReportsPerBatch)
+	}
+
+	// A drain that stopped early has not drained the queue, and says so.
+	if drainQueuedReports() {
+		t.Fatal("the drain reported the queue drained after stopping early")
+	}
+}
+
+// The retry budget is spent across ticks, not inside one: a report is given
+// up on only after maxReportAttempts failed dispatches, and with one batch per
+// tick that is three ticks of failure. Nothing is dropped before the third.
+func TestRetryBudgetIsSpentAcrossTicks(t *testing.T) {
+	host := newDispatchHost(t)
+	config := dispatchConfig("gpustack.static", "/v2/usage/\x7fbad")
+	parkReports(t, config, maxReportsPerBatch)
+
+	for attempt := 1; attempt < maxReportAttempts; attempt++ {
+		tickPastGate(t, host)
+		if got := host.GetQueueSize(pendingReportsQueueID); got != maxReportsPerBatch {
+			t.Fatalf("after failed tick %d: parked reports = %d; want %d (nothing dropped before the budget is spent)",
+				attempt, got, maxReportsPerBatch)
+		}
+		attempts := map[int]int{}
+		for _, report := range takeQueuedReports(t) {
+			attempts[report.Attempts]++
+		}
+		if attempts[attempt] != maxReportsPerBatch {
+			t.Fatalf("after failed tick %d: attempts = %v; want all %d", attempt, attempts, attempt)
+		}
+	}
+
+	tickPastGate(t, host)
+	if got := host.GetQueueSize(pendingReportsQueueID); got != 0 {
+		t.Fatalf("parked reports after the last failed tick = %d; want 0 (all dropped)", got)
+	}
+	if len(inFlightCallouts) != 0 {
+		t.Fatalf("batches in flight after the last failed tick = %d; want 0", len(inFlightCallouts))
 	}
 }
 
