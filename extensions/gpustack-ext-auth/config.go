@@ -48,14 +48,19 @@ type PluginConfig struct {
 	// Patterns are not anchored implicitly; write `^` if that is what is meant.
 	RouteMatchRegexes []*regexp.Regexp
 
-	// AccessPolicy is the route's own policy, present only on routes that carry
-	// a dedicated rule for it. Absent everywhere else, which is what makes a
-	// missing rule fail towards "authorize normally" -- and equally what makes
-	// a policy this build does not recognise do the same. A rule dropped by
-	// the CR budget is the same absence: it costs a round trip, never grants
-	// a skip.
+	// AccessPolicy is the route's own policy as declared by its matched rule
+	// (the per-route matchRules mode). Absent when no rule matched or the rule
+	// declared none, which is what makes a missing rule fail towards
+	// "authorize normally" -- and equally what makes a policy this build does
+	// not recognise do the same. A rule dropped by the CR budget is the same
+	// absence: it costs a round trip, never grants a skip.
 	//
-	// A rule is the only place it can be declared; parseGlobalConfig drops it.
+	// Absent also leaves room for the flattened mode below: effectiveAccessPolicy
+	// then resolves a policy from the id lists and the route name. An explicit
+	// rule policy always wins over the lists, so the two modes coexist.
+	//
+	// A rule is the only place access_policy can be declared; parseGlobalConfig
+	// drops it from the global block.
 	AccessPolicy string
 
 	// AccessPolicyInGlobalBlock records that defaultConfig declared an
@@ -65,6 +70,24 @@ type PluginConfig struct {
 	// line in the parser would put it out of reach of every unit test that
 	// parses a config.
 	AccessPolicyInGlobalBlock bool
+
+	// The flattened route-policy lists: the compact alternative to one
+	// matchRule per route. Each is a positive whitelist of bare route/server
+	// ids -- presence grants the named policy, absence asks the server -- so a
+	// CR truncated by budget loses skips, never grants them, exactly like the
+	// key table. An id costs ~8 bytes against a rule's ~170, which is what
+	// makes the family's CR cost flat in its member count.
+	//
+	// The plugin recovers the id from the route name (routePolicyFromLists)
+	// and resolves a policy only when the matched rule carries no access_policy
+	// of its own. The reconciler renders these inside `_rules_` entries
+	// selected by `_match_route_prefix_` (one per route family), so a request
+	// sees only its own family's lists; they parse wherever they appear,
+	// global or rule, like every other field.
+	PublicRoutes     map[string]struct{} // model route ids -> public
+	AuthedRoutes     map[string]struct{} // model route ids -> authed
+	AuthedMcpServers map[string]struct{} // MCP server ids -> authed_mcp
+	PublicMcpServers map[string]struct{} // MCP server ids -> public
 
 	LocalAuth       LocalAuth
 	Authz           Authz
@@ -92,6 +115,63 @@ type PluginConfig struct {
 	// Authorization is still skipped for the duration, so a key valid for one
 	// model can reach another until the server returns.
 	FailureModeAllowAuthenticated bool
+}
+
+// The ingress-name shapes gpustack renders (gateway/utils.py): a model route
+// is `ai-route-route-<id>.internal` with a `.fallback.internal` sibling, an
+// MCP server is `mcp-server-<id>` with no fallback. The flattened lists carry
+// bare ids, so the plugin recovers the id by stripping these affixes. This is
+// a naming contract with the reconciler; the fallback suffix is stripped
+// before the plain one so `.fallback.internal` is not read as `.internal`.
+const (
+	modelRouteIngressPrefix  = "ai-route-route-"
+	mcpServerIngressPrefix   = "mcp-server-"
+	modelRouteFallbackSuffix = ".fallback.internal"
+	modelRouteSuffix         = ".internal"
+)
+
+// effectiveAccessPolicy is the policy a request runs under: the matched
+// rule's own access_policy first (the per-route matchRules mode), then the
+// flattened id lists resolved against the route name, then none. The
+// precedence is what keeps the old mode working unchanged alongside the new.
+func effectiveAccessPolicy(config PluginConfig, routeName string) string {
+	if config.AccessPolicy != "" {
+		return config.AccessPolicy
+	}
+	return routePolicyFromLists(config, routeName)
+}
+
+// routePolicyFromLists resolves a policy from the flattened id lists. The
+// route name selects the family and yields the id; a listed id grants its
+// policy, an unlisted one (or a name of neither family) yields none, so the
+// request authorizes at the server. Both lookups are positive: nothing here
+// grants a skip on absence.
+func routePolicyFromLists(config PluginConfig, routeName string) string {
+	name := routeName
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
+	switch {
+	case strings.HasPrefix(name, modelRouteIngressPrefix):
+		id := strings.TrimPrefix(name, modelRouteIngressPrefix)
+		id = strings.TrimSuffix(id, modelRouteFallbackSuffix)
+		id = strings.TrimSuffix(id, modelRouteSuffix)
+		if _, ok := config.PublicRoutes[id]; ok {
+			return accessPolicyPublic
+		}
+		if _, ok := config.AuthedRoutes[id]; ok {
+			return accessPolicyAuthed
+		}
+	case strings.HasPrefix(name, mcpServerIngressPrefix):
+		id := strings.TrimPrefix(name, mcpServerIngressPrefix)
+		if _, ok := config.AuthedMcpServers[id]; ok {
+			return accessPolicyAuthedMcp
+		}
+		if _, ok := config.PublicMcpServers[id]; ok {
+			return accessPolicyPublic
+		}
+	}
+	return ""
 }
 
 // LocalAuth holds the authentication state pushed down to the gateway.
@@ -324,6 +404,25 @@ func parseInto(raw gjson.Result, config *PluginConfig) error {
 		}
 		config.RouteMatchRegexes = compiled
 	}
+	// The flattened id lists, all the same shape. Rebuilt rather than merged
+	// so a rule can narrow a list without mutating the global set it copied.
+	for _, f := range []struct {
+		key string
+		dst *map[string]struct{}
+	}{
+		{"public_routes", &config.PublicRoutes},
+		{"authed_routes", &config.AuthedRoutes},
+		{"authed_mcp_servers", &config.AuthedMcpServers},
+		{"public_mcp_servers", &config.PublicMcpServers},
+	} {
+		if v := raw.Get(f.key); v.IsArray() {
+			set, err := parseRouteIDSet(v, f.key)
+			if err != nil {
+				return err
+			}
+			*f.dst = set
+		}
+	}
 	if v := raw.Get("access_policy"); v.Exists() {
 		config.AccessPolicy = strings.ToLower(v.String())
 	}
@@ -371,6 +470,22 @@ func parseInto(raw gjson.Result, config *PluginConfig) error {
 		}
 	}
 	return nil
+}
+
+// parseRouteIDSet reads one flattened id list into a set. String() renders a
+// JSON number as its literal, so ids may be written either way; null and ""
+// render empty and are refused, since an empty id could never name a route.
+func parseRouteIDSet(raw gjson.Result, field string) (map[string]struct{}, error) {
+	arr := raw.Array()
+	set := make(map[string]struct{}, len(arr))
+	for i, entry := range arr {
+		id := entry.String()
+		if id == "" {
+			return nil, fmt.Errorf("%s[%d]: id must not be empty", field, i)
+		}
+		set[id] = struct{}{}
+	}
+	return set, nil
 }
 
 // parseLocalAuth rebuilds the key tables from scratch whenever the block is

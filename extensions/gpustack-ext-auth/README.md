@@ -15,7 +15,10 @@ comments. This file documents configuration.
 Implemented: the authorization call, the route gate, marker verification
 and minting, local key authentication, the verification cache, identity
 assertion, local allow on public, authed and authed_mcp routes, a narrow
-fail-open for authenticated callers, and the default request priority.
+fail-open for authenticated callers, and the default request priority. Route
+policies travel either as one `matchRules` entry per route or as flattened id
+lists (`public_routes` / `authed_routes` / `authed_mcp_servers` /
+`public_mcp_servers`); the two modes coexist, an explicit rule policy winning.
 
 The verification cache needs the server to return `X-GPUStack-Key-Ref` on the
 authorization response. Until it does, credentials without a digest keep going
@@ -137,7 +140,9 @@ spec:
 | `failure_mode_allow` | Allow **everything** when the authorization service fails, credentialed or not. Default false. |
 | `failure_mode_allow_authenticated` | Allow only callers the plugin resolved locally when the service fails. Default false. |
 | `route_match_regexes` | Route names this plugin owns. Empty or absent matches nothing. Not anchored implicitly. |
-| `matchRules[].config.access_policy` | The route's own policy: `public`, `authed` or `authed_mcp` act locally. Any other value, and absence, mean "authorize at the server". |
+| `matchRules[].config.access_policy` | The route's own policy: `public`, `authed` or `authed_mcp` act locally. Any other value, and absence, mean "authorize at the server". An explicit value here wins over the flattened id lists. |
+| `public_routes`, `authed_routes` | Flattened whitelists of model route ids (strings or numbers). A route `ai-route-route-<id>.internal` (or `.fallback.internal`) runs under the named policy when its id is listed and no rule declares `access_policy`. Unlisted ids authorize at the server. See [Flattened route policies](#flattened-route-policies-id-lists). |
+| `authed_mcp_servers`, `public_mcp_servers` | The same for MCP server ids: a route `mcp-server-<id>` runs under `authed_mcp` or `public` when listed. An empty or null id is rejected at parse time. |
 
 `local_auth`, `authz`, `auth_cache`, `upstream_request` may all be overridden per
 rule; a rule inherits whatever it does not redeclare. Redeclaring `keys` /
@@ -523,11 +528,12 @@ An MCP route carries a `matchRules` entry like any model route, with
 ingress name per entry: MCP routes have no fallback ingress, so the pairing
 model rules need does not apply.
 
-The scale makes the plain rule the right carrier: MCP servers number in the
-dozens, so a rule each costs a few KB against the ~1.1 MB budget. The linear
-growth that would justify a compacter encoding only bites at thousands; if
-that scale ever changes, revisit the encoding then — the policy semantics
-here do not depend on it.
+At a few dozen servers a rule each costs a few KB against the ~1.1 MB budget,
+so the plain rule is a fine carrier. Where the family grows into the thousands
+— model routes especially, since `AUTHED` is their default — the
+[flattened id lists](#flattened-route-policies-id-lists) carry the same
+policies at ~8 bytes an id instead of ~170 a rule. The policy semantics are
+identical either way; only the encoding differs.
 
 Everything else is the existing rule contract, unchanged:
 
@@ -539,6 +545,51 @@ Everything else is the existing rule contract, unchanged:
   direction.
 - A rule dropped by the CR budget is the same absence: the route loses only
   its skip, exactly like a model route past the budget.
+
+### Flattened route policies (id lists)
+
+One `matchRules` entry per route costs ~170 bytes (two ingress names plus the
+policy). At thousands of routes that squeezes the key table — the ordering
+`split_cr_budget` serves exists to manage exactly that. The flattened mode
+carries the same policies as bare id lists at ~8 bytes an id, so a family's CR
+cost is flat in its member count:
+
+```yaml
+defaultConfig:
+  route_match_regexes: ["^<ns>/ai-route-route-", "^<ns>/mcp-server-"]
+  # ... local_auth, authz, ...
+  _rules_:
+    - _match_route_prefix_: ["<ns>/ai-route-route-"]
+      public_routes: ["42"]
+      authed_routes: ["43", "44"]
+    - _match_route_prefix_: ["<ns>/mcp-server-"]
+      authed_mcp_servers: ["7"]
+      public_mcp_servers: ["8"]
+```
+
+`_match_route_prefix_` is a wasm-go rule-matcher key (the SDK selects the rule
+by route-name prefix); the reconciler writes these `_rules_` entries directly
+and leaves `matchRules` empty, since a non-empty `matchRules` overwrites
+`_rules_` wholesale. The plugin recovers the id from the route name — stripping
+`ai-route-route-` and the `.internal` / `.fallback.internal` suffixes for a
+model route, `mcp-server-` for an MCP server — and looks it up in the lists.
+
+The lists are **positive whitelists**, like the key table and like `matchRules`
+before them: presence grants the policy, absence asks the server. So a CR
+truncated by budget can only drop ids, which costs those routes a round trip —
+never a bypass. No completeness attestation or ordering contract is needed.
+
+Compatibility and precedence:
+
+- An explicit `access_policy` on the matched rule always wins over the lists,
+  so the per-route `matchRules` mode keeps working unchanged. The two modes can
+  even coexist during a migration.
+- A restricted (`allowed_principals`) route is simply unlisted: it authorizes
+  at the server, no rule or list entry needed.
+- The id extraction is a naming contract with the reconciler
+  (`gateway/utils.py`): `ai-route-route-<id>.internal`, its `.fallback.internal`
+  sibling, and `mcp-server-<id>`. The fallback suffix is stripped before the
+  plain one so the id is recovered whole.
 
 ### Digest constructions
 

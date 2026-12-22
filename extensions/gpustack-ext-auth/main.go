@@ -210,6 +210,14 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	if !matchesRoute(config.RouteMatchRegexes, routeName) {
 		return types.ActionContinue
 	}
+	// Resolve the policy the request runs under. In the per-route matchRules
+	// mode the rule matcher has already set AccessPolicy; in the flattened mode
+	// the matched rule carries id lists instead and the policy is a function of
+	// the route name. effectiveAccessPolicy folds the two -- explicit rule
+	// policy first, then the lists -- so every branch below reads one policy,
+	// the way it reads one route name.
+	config.AccessPolicy = effectiveAccessPolicy(config, routeName)
+
 	// The plugin rewrites headers that other filters may route on, and the
 	// authorization dispatch is async, so pin the route before either happens.
 	ctx.DisableReroute()
