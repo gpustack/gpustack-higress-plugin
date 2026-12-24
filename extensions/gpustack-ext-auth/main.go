@@ -216,7 +216,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	// the route name. effectiveAccessPolicy folds the two -- explicit rule
 	// policy first, then the lists -- so every branch below reads one policy,
 	// the way it reads one route name.
-	config.AccessPolicy = effectiveAccessPolicy(config, routeName)
+	config.AccessPolicy = resolveAccessPolicy(config, routeName, ctx.Path())
 
 	// The plugin rewrites headers that other filters may route on, and the
 	// authorization dispatch is async, so pin the route before either happens.
