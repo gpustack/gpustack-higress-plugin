@@ -176,6 +176,80 @@ func TestToolsListResponseIsFiltered(t *testing.T) {
 	})
 }
 
+// A JSON-RPC batch is denied: no single tool can be attributed, and a batch
+// could carry a tools/call past an unevaluated policy.
+func TestBatchRequestIsDenied(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHost(t, hostConfigJSON)
+		host.CallOnHttpRequestHeaders([][2]string{
+			{":authority", "gateway"},
+			{":method", "POST"},
+			{":path", "/mcp/default/weather"},
+			{"content-type", "application/json"},
+			{"authorization", "Bearer gpustack_client"},
+			{"x-mse-consumer", "key.gpustack-7"},
+		})
+		if a := host.CallOnHttpRequestBody([]byte(`[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup"}}]`)); a != types.ActionPause {
+			t.Fatalf("request body action = %v; want Pause", a)
+		}
+		response := host.GetLocalResponse()
+		if response == nil || response.StatusCode != 403 {
+			t.Fatalf("local response = %+v; want 403", response)
+		}
+		mustNotHaveHeader(t, host.GetRequestHeaders(), "authorization")
+	})
+}
+
+// A compressed body never reaches the body callback: the wrapper disables
+// body reading for it. The header phase strips the caller's credential and
+// denies the request instead of forwarding it unevaluated.
+func TestCompressedRequestIsDenied(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHost(t, hostConfigJSON)
+		if a := host.CallOnHttpRequestHeaders([][2]string{
+			{":authority", "gateway"},
+			{":method", "POST"},
+			{":path", "/mcp/default/weather"},
+			{"content-type", "application/json"},
+			{"content-encoding", "gzip"},
+			{"authorization", "Bearer gpustack_client"},
+			{"x-api-key", "client-key"},
+			{"x-mse-consumer", "key.gpustack-7"},
+		}); a != types.ActionPause {
+			t.Fatalf("request headers action = %v; want Pause", a)
+		}
+		response := host.GetLocalResponse()
+		if response == nil || response.StatusCode != 415 {
+			t.Fatalf("local response = %+v; want 415", response)
+		}
+		mustNotHaveHeader(t, host.GetRequestHeaders(), "authorization")
+		mustNotHaveHeader(t, host.GetRequestHeaders(), "x-api-key")
+	})
+}
+
+// A non-JSON body cannot be evaluated against the tool policy either; it is
+// denied rather than forwarded with the upstream credential.
+func TestNonJSONBodyIsDenied(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHost(t, hostConfigJSON)
+		if a := host.CallOnHttpRequestHeaders([][2]string{
+			{":authority", "gateway"},
+			{":method", "POST"},
+			{":path", "/mcp/default/weather"},
+			{"content-type", "text/plain"},
+			{"authorization", "Bearer gpustack_client"},
+			{"x-mse-consumer", "key.gpustack-7"},
+		}); a != types.ActionPause {
+			t.Fatalf("request headers action = %v; want Pause", a)
+		}
+		response := host.GetLocalResponse()
+		if response == nil || response.StatusCode != 415 {
+			t.Fatalf("local response = %+v; want 415", response)
+		}
+		mustNotHaveHeader(t, host.GetRequestHeaders(), "authorization")
+	})
+}
+
 // A bodyless request (a GET event stream) still gets the upstream credential,
 // in the header phase.
 func TestBodylessRequestGetsCredential(t *testing.T) {

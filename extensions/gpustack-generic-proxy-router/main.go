@@ -33,6 +33,13 @@ const (
 	defaultMcpProviderPathPrefix = "/mcp/default/"
 	mcpToolNamespaceSeparator    = "___"
 
+	// mcpSlugPattern is the server slug grammar GPUStack enforces on write
+	// (`^[a-z][a-z0-9-]{0,62}$`). The router validates it again because the
+	// slug comes from a client-supplied `params.name` and is concatenated into
+	// `:path`; without this, `../`, `?` or `#` in the name could steer the
+	// request outside the MCP family.
+	mcpSlugPattern = `^[a-z][a-z0-9-]{0,62}$`
+
 	mtJSON      = "application/json"
 	mtMultipart = "multipart/form-data"
 
@@ -310,14 +317,23 @@ type mcpHubCall struct {
 	tool string
 }
 
+// validMcpSlug reports whether a provider segment is a DNS label, the only
+// shape that may be concatenated into a provider path.
+var mcpSlugRE = regexp.MustCompile(mcpSlugPattern)
+
+func validMcpSlug(slug string) bool {
+	return mcpSlugRE.MatchString(slug)
+}
+
 // parseMcpHubCall reads the JSON-RPC request and reports whether it is a
 // tools/call addressed to a provider through the hub namespace. Discovery
 // methods (server/discover, initialize, tools/list, ping) are deliberately not
 // calls: they are answered by the hub itself and must keep their route.
 //
 // Anything that does not parse -- invalid JSON, a batch array, a missing
-// method or name, a name without a namespace -- is not a call. The caller then
-// forwards the request unchanged, which is the plugin's FAIL_OPEN direction.
+// method or name, a name without a namespace, or a provider segment that is
+// not a DNS label -- is not a call. The caller then forwards the request
+// unchanged, which is the plugin's FAIL_OPEN direction.
 func parseMcpHubCall(body []byte) (mcpHubCall, bool) {
 	if !gjson.ValidBytes(body) {
 		return mcpHubCall{}, false
@@ -327,7 +343,7 @@ func parseMcpHubCall(body []byte) (mcpHubCall, bool) {
 	}
 	name := gjson.GetBytes(body, "params.name").String()
 	slug, tool, ok := splitMcpToolName(name)
-	if !ok {
+	if !ok || !validMcpSlug(slug) {
 		return mcpHubCall{}, false
 	}
 	return mcpHubCall{slug: slug, tool: tool}, true

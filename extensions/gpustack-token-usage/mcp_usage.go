@@ -16,10 +16,11 @@ import (
 // counterpart of reportMetrics: same endpoint, same batch queue, same
 // best-effort delivery, but none of the token fields.
 //
-// Local replies are skipped, as on the model path: a request that never
-// reached an upstream has no provider answer to account for. A tool denied by
-// gpustack-mcp-provider (115) never reaches this filter's response phase
-// either, so a policy denial produces no usage row.
+// Local replies are skipped by the upstream.address guard below, as on the
+// model path: a request that never reached an upstream has no provider answer
+// to account for. A tool denied by gpustack-mcp-provider (115) does run this
+// filter's response phase, but it has no upstream connection, so the same
+// guard suppresses its row.
 func reportMcpUsage(ctx wrapper.HttpContext, config PluginConfig) {
 	if config.ReportClient == nil || ctx.GetBoolContext(MetricsReportedKey, false) {
 		return

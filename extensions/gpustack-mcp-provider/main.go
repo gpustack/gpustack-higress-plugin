@@ -58,7 +58,8 @@ const (
 
 	anonymousConsumer = "none"
 
-	detailToolDenied = "gpustack-mcp-provider.tool_denied"
+	detailToolDenied      = "gpustack-mcp-provider.tool_denied"
+	detailUnsupportedBody = "gpustack-mcp-provider.unsupported_body"
 
 	mcpServerIngressPrefix = "mcp-server-"
 )
@@ -71,7 +72,9 @@ const (
 const defaultMaxBodyBytes = 10 * 1024 * 1024
 
 // maxToolsListBodyBytes bounds the response body buffered for tools/list
-// filtering. A larger tools/list is forwarded unfiltered rather than read.
+// filtering. It is an Envoy encoder buffer limit, not a passthrough switch: a
+// response past it is not filtered and the stream may fail rather than reach
+// the client unfiltered.
 const maxToolsListBodyBytes = 4 * 1024 * 1024
 
 // PluginConfig is the merged view of the global defaultConfig and the matched
@@ -280,13 +283,34 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPServer, strconv.FormatInt(serverID, 10))
 	}
 
+	// Strip the caller's credential in the header phase, before any body
+	// decision. wasm-go disables body reading for a compressed or binary
+	// body, and the body callback is where injection and the tool verdict
+	// live; without this, such a request would travel with the caller's
+	// GPUStack key intact.
+	stripClientCredentials()
+
 	contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
-	if baseMediaType(contentType) != "application/json" || !ctx.HasRequestBody() {
-		// No body to read: a GET event stream, or a non-JSON POST. The
-		// credential is applied now and no tool verdict is possible.
+	encoding, _ := proxywasm.GetHttpRequestHeader("content-encoding")
+	if !ctx.HasRequestBody() {
+		// No body to read: a GET event stream. The credential is applied now
+		// and no tool verdict is possible.
 		applyUpstreamAuth(config)
 		ctx.DontReadRequestBody()
 		return types.ActionContinue
+	}
+	if baseMediaType(contentType) != "application/json" || ctx.IsBinaryRequestBody() ||
+		(encoding != "" && !strings.EqualFold(encoding, "identity")) {
+		// A body this plugin cannot read as JSON-RPC cannot be evaluated
+		// against the tool policy. Deny it rather than forward a credential
+		// past an unevaluated policy. This covers a compressed JSON body
+		// (the wrapper hands a plugin no compressed body), a non-JSON content
+		// type, and a non-identity content-encoding the wrapper would have
+		// buffered but this plugin cannot decompress.
+		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "denied")
+		sendJSONRPCError(http.StatusUnsupportedMediaType, detailUnsupportedBody,
+			-32600, "unsupported request body", nil)
+		return types.ActionPause
 	}
 
 	// The body decides the tool verdict, so pause until it is buffered. No
@@ -301,6 +325,17 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 	caller, _ := ctx.GetContext(ctxKeyMcpCaller).(mcpCaller)
 	method, tool, isMessage := readRPCRequest(body)
 
+	if isMessage && method == "" {
+		// A JSON-RPC batch, or an object with no method. No single tool can
+		// be attributed, so the request is denied rather than forwarded with
+		// the upstream credential and no policy verdict. Batching is not
+		// part of MCP's Streamable HTTP transport, but a provider may still
+		// accept one; an unevaluated batch is exactly the bypass this
+		// plugin exists to close.
+		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "denied")
+		sendToolDenied(body)
+		return types.ActionPause
+	}
 	if isMessage && method == "tools/call" {
 		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPTool, tool)
 		if !config.toolAllowed(tool, caller) {
@@ -327,7 +362,8 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 // JSON array is reported as a message with an empty method: JSON-RPC batches
 // are not part of MCP's Streamable HTTP transport, and a batch could carry a
 // tools/call the gateway cannot attribute, so the caller denies it rather
-// than forwarding credentials for it.
+// than forwarding credentials for it. An object with no method is reported
+// the same way and denied for the same reason.
 func readRPCRequest(body []byte) (method, tool string, isMessage bool) {
 	if !gjson.ValidBytes(body) {
 		return "", "", false
@@ -348,9 +384,7 @@ func readRPCRequest(body []byte) (method, tool string, isMessage bool) {
 // auth of `none` never forwards the caller's GPUStack key to an external
 // server.
 func applyUpstreamAuth(config PluginConfig) {
-	for _, header := range []string{headerAuthorization, headerXAPIKey, headerCookie} {
-		_ = proxywasm.RemoveHttpRequestHeader(header)
-	}
+	stripClientCredentials()
 	switch config.Auth.Type {
 	case "bearer":
 		if config.Auth.Token != "" {
@@ -369,12 +403,29 @@ func applyUpstreamAuth(config PluginConfig) {
 	}
 }
 
+// stripClientCredentials removes every header that could carry the caller's
+// GPUStack credential. Called in the header phase on every route this plugin
+// owns, so the request never travels with it even on a path whose body the
+// plugin cannot read.
+func stripClientCredentials() {
+	for _, header := range []string{headerAuthorization, headerXAPIKey, headerCookie} {
+		_ = proxywasm.RemoveHttpRequestHeader(header)
+	}
+}
+
 // sendToolDenied answers a denied tools/call locally with a JSON-RPC error,
 // so an MCP client sees a protocol error rather than a bare 403. The request
 // id is echoed when the body carried one.
 func sendToolDenied(body []byte) {
+	sendJSONRPCError(http.StatusForbidden, detailToolDenied, -32001, "tool not allowed", body)
+}
+
+// sendJSONRPCError is the one local-reply shape: a JSON-RPC error object with
+// the request id when the body carried one, so a client can correlate the
+// refusal with its call.
+func sendJSONRPCError(status uint32, detail string, code int, message string, body []byte) {
 	id := json.RawMessage("null")
-	if gjson.ValidBytes(body) {
+	if len(body) > 0 && gjson.ValidBytes(body) {
 		if v := gjson.GetBytes(body, "id"); v.Exists() {
 			id = json.RawMessage(v.Raw)
 		}
@@ -383,17 +434,17 @@ func sendToolDenied(body []byte) {
 		"jsonrpc": "2.0",
 		"id":      id,
 		"error": map[string]interface{}{
-			"code":    -32001,
-			"message": "tool not allowed",
+			"code":    code,
+			"message": message,
 		},
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		encoded = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"tool not allowed"}}`)
+		encoded = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"internal error"}}`)
 	}
 	_ = proxywasm.SendHttpResponseWithDetail(
-		http.StatusForbidden,
-		detailToolDenied,
+		status,
+		detail,
 		[][2]string{{"content-type", "application/json"}},
 		encoded,
 		-1,

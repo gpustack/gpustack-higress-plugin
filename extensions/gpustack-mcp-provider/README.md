@@ -27,10 +27,19 @@ priority: 115
 
 UNSPECIFIED runs after AUTHN/AUTHZ, so `gpustack-ext-auth` (360) and
 `gpustack-generic-proxy-router` (900) have already authenticated the caller
-and, for a hub `tools/call`, rewritten the path to the provider route. At 115
-the plugin runs after ai-proxy (100) and before token-usage (400), which is
-where the credential belongs: the provider sees the upstream credential, and
-the usage plugin sees the same request the provider answers.
+and, for a hub `tools/call`, rewritten the path to the provider route. Within
+UNSPECIFIED the request chain runs in descending priority: token-usage (400)
+→ mcp-provider (115) → ai-proxy (100). The credential is therefore in place
+before ai-proxy forwards the request. The response chain is the reverse:
+ai-proxy (100) → mcp-provider (115) → token-usage (400), so the usage plugin
+sees the request the provider answered.
+
+**Body copies.** An MCP `tools/call` body is buffered once by this plugin (up
+to `maxBodyBytes`, default 10 MiB), in addition to the router's copy and
+token-usage's MCP copy. That is three copies per worker VM, each under its own
+cap. A follow-up can publish method and tool from the router's filter state so
+the downstream plugins need not re-read the body; until then, budget for all
+three as described in AGENTS.md.
 
 ## CR shape
 
@@ -129,9 +138,22 @@ their raw bytes (schema included) and every other field is preserved. Both a
 JSON body and a `text/event-stream` body are filtered; for SSE, each event's
 data payload is rewritten and the event's other lines are kept.
 
-A response the plugin cannot parse is forwarded unchanged. This is
-fail-open: a malformed `tools/list` is not a privilege escalation, since the
-call itself is still gated by the tool policy above.
+A response the plugin can read but cannot parse is forwarded unchanged. This
+is fail-open: a malformed `tools/list` is not a privilege escalation, since
+the call itself is still gated by the tool policy above.
+
+Filtering is armed by the **POST** body's `tools/list` method. MCP Streamable
+HTTP also lets the server deliver the JSON-RPC response on the standalone GET
+event stream (the POST then returns 202 with no body); a `tools/list` result
+that arrives there is **not filtered** by this build. Invocation is still gated
+by the tool policy, so this is disclosure of names and schemas, not an
+escalation. Filtering `result.tools` payloads in SSE events on owned routes is
+a follow-up.
+
+The 4 MiB response cap is an Envoy encoder buffer limit, not a passthrough
+switch: a response past it is not filtered, and the stream may fail with a
+500/reset instead of reaching the client unfiltered. Keep tool catalogs below
+it.
 
 ## Metrics headers
 
@@ -150,12 +172,20 @@ the upstream should not see them.
 
 ## Failure behaviour
 
-The plugin never blocks a request it cannot understand: an invalid body, a
-missing method or a non-JSON request is forwarded with the upstream credential
-applied, exactly as a pre-policy MCP route was. The one deliberate exception
-is a `tools/call` whose tool cannot be evaluated (including a JSON-RPC batch,
-which MCP's Streamable HTTP transport does not use): that is denied rather
-than allowed to carry a credential past an unevaluated policy.
+The plugin never blocks a request it cannot understand: an invalid JSON body
+is forwarded with the upstream credential applied, exactly as a pre-policy MCP
+route was. Everything the plugin can read but cannot attribute to a tool is
+denied instead, with a local JSON-RPC error and no upstream credential:
+
+- a JSON-RPC batch, or an object with no method (403; MCP's Streamable HTTP
+  transport does not batch, but a provider may still accept one);
+- a compressed or otherwise unreadable body (415; the wrapper hands a plugin
+  no compressed body, so the tool name cannot be evaluated);
+- a non-JSON body (415).
+
+On every owned route the caller's credential is stripped in the header phase,
+before any body decision, so a request whose body the plugin cannot read never
+travels with the caller's GPUStack key.
 
 `failStrategy: FAIL_CLOSE` is recommended in the CR, so a plugin fault does not
 turn into an unauthenticated passthrough.

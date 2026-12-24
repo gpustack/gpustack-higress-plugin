@@ -57,6 +57,11 @@ func TestParseMcpHubCall(t *testing.T) {
 		{name: "tools/list", body: `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`, wantOK: false},
 		{name: "ping", body: `{"jsonrpc":"2.0","id":1,"method":"ping"}`, wantOK: false},
 		{name: "unnamespaced call", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup"}}`, wantOK: false},
+		{name: "path traversal in the slug", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"../../v1/chat/completions___x"}}`, wantOK: false},
+		{name: "query in the slug", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather?x=1___lookup"}}`, wantOK: false},
+		{name: "fragment in the slug", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather#x___lookup"}}`, wantOK: false},
+		{name: "uppercase slug", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"Weather___lookup"}}`, wantOK: false},
+		{name: "slug starting with a digit", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"7weather___lookup"}}`, wantOK: false},
 		{name: "name missing", body: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}`, wantOK: false},
 		{name: "method missing", body: `{"jsonrpc":"2.0","id":1,"params":{"name":"weather___lookup"}}`, wantOK: false},
 		{name: "batch array", body: `[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather___lookup"}}]`, wantOK: false},
@@ -69,6 +74,35 @@ func TestParseMcpHubCall(t *testing.T) {
 			if ok != tc.wantOK || call.slug != tc.wantSlug || call.tool != tc.wantTool {
 				t.Errorf("parseMcpHubCall = (%+v, %v), want (%q, %q, %v)",
 					call, ok, tc.wantSlug, tc.wantTool, tc.wantOK)
+			}
+		})
+	}
+}
+
+// The slug is client-supplied and lands in :path, so only the DNS-label
+// grammar GPUStack enforces on write is accepted.
+func TestValidMcpSlug(t *testing.T) {
+	cases := []struct {
+		slug string
+		want bool
+	}{
+		{"weather", true},
+		{"a", true},
+		{"a-b-c", true},
+		{"a1b2", true},
+		{"Weather", false},
+		{"7weather", false},
+		{"-weather", false},
+		{"weather_", false},
+		{"../weather", false},
+		{"", false},
+		{strings.Repeat("a", 63), true},
+		{strings.Repeat("a", 64), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.slug, func(t *testing.T) {
+			if got := validMcpSlug(tc.slug); got != tc.want {
+				t.Errorf("validMcpSlug(%q) = %v, want %v", tc.slug, got, tc.want)
 			}
 		})
 	}
