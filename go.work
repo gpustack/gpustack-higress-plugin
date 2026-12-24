@@ -9,6 +9,7 @@ use (
 	./extensions/gpustack-lb-decision-service
 	./extensions/gpustack-lb-least-load
 	./extensions/gpustack-lb-session-affinity
+	./extensions/gpustack-mcp-provider
 	./extensions/gpustack-model-mapper
 	./extensions/gpustack-rate-limit
 	./extensions/gpustack-set-header-pre-route

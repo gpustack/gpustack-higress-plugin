@@ -1,0 +1,511 @@
+// gpustack-mcp-provider is the gateway half of MCP server management: it
+// injects the upstream credential the platform stores for a server, enforces
+// tool-level policy on tools/call, and filters a provider's tools/list down to
+// what the caller may use.
+//
+// It replaces the earlier MCP header transformer, which only injected the
+// credential and could not see the request body. Tool policy needs the body
+// (`params.name`), so the credential and the verdict live in one plugin: a
+// denied request never carries the upstream credential, and an allowed one
+// always does.
+//
+// The plugin reads its configuration from the WasmPlugin CR the control plane
+// renders: one match rule per MCP server ingress, carrying the server's auth
+// block and its tool table. It owns no policy data of its own.
+package main
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
+	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
+	"github.com/higress-group/wasm-go/pkg/wrapper"
+	"github.com/tidwall/gjson"
+)
+
+const pluginName = "gpustack-mcp-provider"
+
+const (
+	accessPolicyPublic            = "public"
+	accessPolicyAuthed            = "authed"
+	accessPolicyAllowedPrincipals = "allowed_principals"
+
+	headerConsumer = "x-mse-consumer"
+
+	// Metrics headers: authoritative values for the access log and
+	// ai-statistics. A client-supplied copy is dropped on every route this
+	// plugin owns, so the values cannot be forged. The edge transformer is
+	// responsible for stripping them on routes it does not own (see README).
+	headerMCPServer   = "x-gpustack-mcp-server"
+	headerMCPTool     = "x-gpustack-mcp-tool"
+	headerMCPDecision = "x-gpustack-mcp-decision"
+
+	// Credentials that must never reach the upstream MCP server: the caller's
+	// GPUStack key, a cookie session, or an x-api-key. Stripped before the
+	// upstream credential is added, in every auth mode including `none`.
+	headerAuthorization = "authorization"
+	headerXAPIKey       = "x-api-key"
+	headerCookie        = "cookie"
+
+	ctxKeyMcpCaller = "gpustack_mcp_caller"
+	ctxKeyToolsList = "gpustack_mcp_tools_list"
+
+	anonymousConsumer = "none"
+
+	detailToolDenied = "gpustack-mcp-provider.tool_denied"
+
+	mcpServerIngressPrefix = "mcp-server-"
+)
+
+// defaultMaxBodyBytes bounds the request body the plugin buffers to read the
+// JSON-RPC method and tool name. It is deliberately far below the router's
+// 100 MiB limit: this plugin needs the first bytes of the body, not a
+// multimodal upload, and a copy of a large tool argument is not worth the
+// memory. Override with `maxBodyBytes`.
+const defaultMaxBodyBytes = 10 * 1024 * 1024
+
+// maxToolsListBodyBytes bounds the response body buffered for tools/list
+// filtering. A larger tools/list is forwarded unfiltered rather than read.
+const maxToolsListBodyBytes = 4 * 1024 * 1024
+
+// PluginConfig is the merged view of the global defaultConfig and the matched
+// ingress rule. The global block carries the route gate; each rule carries its
+// server's auth block and tool table.
+type PluginConfig struct {
+	// RouteMatchRegexes is the safety gate: the plugin acts only when Envoy's
+	// route_name matches one of these. Empty matches nothing, so a missing or
+	// malformed config leaves the plugin inert rather than injecting a
+	// credential on an unrelated route.
+	RouteMatchRegexes []*regexp.Regexp
+
+	// Auth is the upstream credential the platform stores for this server.
+	Auth UpstreamAuth
+
+	// Tools is the server's tool table as the control plane rendered it.
+	Tools []ToolRule
+
+	// toolsByName indexes Tools for the per-request lookup. Rebuilt whenever
+	// Tools is parsed; never mutated afterwards, so the map header is safe to
+	// share across the rule copies the matcher makes.
+	toolsByName map[string]ToolRule
+
+	// MaxBodyBytes caps the buffered request body.
+	MaxBodyBytes uint32
+}
+
+func main() {}
+
+func init() {
+	wrapper.SetCtx(
+		pluginName,
+		// Two-level config, like gpustack-ext-auth: defaultConfig carries the
+		// route gate, and each ingress rule lays its server's auth and tools
+		// over it. The rule is also what keeps the plugin off every route the
+		// control plane has not rendered a rule for (defaultConfigDisable).
+		wrapper.ParseOverrideConfig(parseGlobalConfig, parseOverrideRuleConfig),
+		wrapper.ProcessRequestHeaders(onHttpRequestHeaders),
+		wrapper.ProcessRequestBody(onHttpRequestBody),
+		wrapper.ProcessResponseHeaders(onHttpResponseHeaders),
+		wrapper.ProcessResponseBody(onHttpResponseBody),
+	)
+}
+
+// parseGlobalConfig reads defaultConfig.
+func parseGlobalConfig(raw gjson.Result, config *PluginConfig) error {
+	return parseInto(raw, config)
+}
+
+// parseOverrideRuleConfig layers one ingress rule onto the global config.
+// `*config = global` shares the maps and slices, which is safe only because
+// nothing writes to them after parsing: parseInto always builds a fresh tool
+// table when a rule declares one. See the same invariant in gpustack-ext-auth.
+func parseOverrideRuleConfig(raw gjson.Result, global PluginConfig, config *PluginConfig) error {
+	*config = global
+	return parseInto(raw, config)
+}
+
+// parseInto applies whatever raw declares, leaving everything else inherited.
+func parseInto(raw gjson.Result, config *PluginConfig) error {
+	if v := raw.Get("route_match_regexes"); v.IsArray() {
+		compiled := make([]*regexp.Regexp, 0, len(v.Array()))
+		for i, entry := range v.Array() {
+			pattern := entry.String()
+			if pattern == "" {
+				continue
+			}
+			re, err := regexp.Compile(pattern)
+			if err != nil {
+				return fmt.Errorf("route_match_regexes[%d]: %w", i, err)
+			}
+			compiled = append(compiled, re)
+		}
+		config.RouteMatchRegexes = compiled
+	}
+	if v := raw.Get("auth"); v.IsObject() {
+		config.Auth = parseUpstreamAuth(v)
+	}
+	if v := raw.Get("tools"); v.IsArray() {
+		tools, err := parseToolRules(v)
+		if err != nil {
+			return err
+		}
+		config.Tools = tools
+		config.toolsByName = indexToolRules(tools)
+	}
+	if v := raw.Get("maxBodyBytes"); v.Exists() {
+		if n := v.Int(); n > 0 {
+			config.MaxBodyBytes = uint32(n)
+		}
+	}
+	if config.MaxBodyBytes == 0 {
+		config.MaxBodyBytes = defaultMaxBodyBytes
+	}
+	return nil
+}
+
+// UpstreamAuth is the platform-stored credential for one MCP server. It maps
+// one-to-one onto the server's `auth` column.
+type UpstreamAuth struct {
+	Type     string // none | bearer | basic | headers
+	Token    string
+	Username string
+	Password string
+	// HasUsername distinguishes an absent basic username from an empty one,
+	// the same distinction the server makes (`username is not None`).
+	HasUsername bool
+	Headers     map[string]string
+}
+
+// parseUpstreamAuth reads the auth block. An unknown type yields no
+// credential at all rather than a guess: the caller's credential is stripped
+// regardless, so the upstream answers 401 instead of receiving a secret it was
+// never meant to see.
+func parseUpstreamAuth(raw gjson.Result) UpstreamAuth {
+	auth := UpstreamAuth{Type: strings.ToLower(raw.Get("type").String())}
+	if auth.Type == "" {
+		auth.Type = "none"
+	}
+	auth.Token = raw.Get("token").String()
+	if u := raw.Get("username"); u.Exists() {
+		auth.Username = u.String()
+		auth.HasUsername = true
+	}
+	auth.Password = raw.Get("password").String()
+	if h := raw.Get("headers"); h.IsObject() {
+		headers := make(map[string]string, len(h.Map()))
+		for k, v := range h.Map() {
+			if k == "" {
+				continue
+			}
+			headers[k] = v.String()
+		}
+		auth.Headers = headers
+	}
+	return auth
+}
+
+// ToolRule is one row of the server's tool table as rendered into the CR.
+// `enabled` and `policy` are the control plane's verdict; `users` is the
+// per-user grant list, already expanded from groups and orgs by the server.
+type ToolRule struct {
+	Name    string
+	Enabled bool
+	Policy  string
+	Users   map[int64]struct{}
+}
+
+// parseToolRules reads the tool table. A duplicate name is rejected: two rows
+// for one tool would make the policy depend on map iteration order.
+func parseToolRules(raw gjson.Result) ([]ToolRule, error) {
+	arr := raw.Array()
+	tools := make([]ToolRule, 0, len(arr))
+	seen := make(map[string]struct{}, len(arr))
+	for i, entry := range arr {
+		name := entry.Get("name").String()
+		if name == "" {
+			return nil, fmt.Errorf("tools[%d]: name must not be empty", i)
+		}
+		if _, dup := seen[name]; dup {
+			return nil, fmt.Errorf("tools[%d]: duplicate tool %q", i, name)
+		}
+		seen[name] = struct{}{}
+		tool := ToolRule{
+			Name:    name,
+			Enabled: entry.Get("enabled").Bool(),
+			Policy:  strings.ToLower(entry.Get("policy").String()),
+		}
+		if users := entry.Get("users"); users.IsArray() {
+			tool.Users = make(map[int64]struct{}, len(users.Array()))
+			for _, id := range users.Array() {
+				if n, err := strconv.ParseInt(id.String(), 10, 64); err == nil && n > 0 {
+					tool.Users[n] = struct{}{}
+				}
+			}
+		}
+		tools = append(tools, tool)
+	}
+	return tools, nil
+}
+
+func indexToolRules(tools []ToolRule) map[string]ToolRule {
+	index := make(map[string]ToolRule, len(tools))
+	for _, tool := range tools {
+		index[tool.Name] = tool
+	}
+	return index
+}
+
+func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Action {
+	routeName := currentRouteName()
+	if !matchesRoute(config.RouteMatchRegexes, routeName) {
+		ctx.DontReadRequestBody()
+		return types.ActionContinue
+	}
+
+	// Drop any client-supplied metrics header before this plugin writes an
+	// authoritative value. On a route this plugin owns, the value below is
+	// always the one the gateway derived.
+	for _, header := range []string{headerMCPServer, headerMCPTool, headerMCPDecision} {
+		_ = proxywasm.RemoveHttpRequestHeader(header)
+	}
+	caller := callerFromConsumer(requestHeader(headerConsumer))
+	ctx.SetContext(ctxKeyMcpCaller, caller)
+	if serverID, ok := mcpServerIDFromRouteName(routeName); ok {
+		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPServer, strconv.FormatInt(serverID, 10))
+	}
+
+	contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
+	if baseMediaType(contentType) != "application/json" || !ctx.HasRequestBody() {
+		// No body to read: a GET event stream, or a non-JSON POST. The
+		// credential is applied now and no tool verdict is possible.
+		applyUpstreamAuth(config)
+		ctx.DontReadRequestBody()
+		return types.ActionContinue
+	}
+
+	// The body decides the tool verdict, so pause until it is buffered. No
+	// other filter sees the request before the credential is in place, which is
+	// what keeps a denied request from travelling with one.
+	ctx.BufferRequestBody()
+	ctx.SetRequestBodyBufferLimit(config.MaxBodyBytes)
+	return types.HeaderStopIteration
+}
+
+func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte) types.Action {
+	caller, _ := ctx.GetContext(ctxKeyMcpCaller).(mcpCaller)
+	method, tool, isMessage := readRPCRequest(body)
+
+	if isMessage && method == "tools/call" {
+		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPTool, tool)
+		if !config.toolAllowed(tool, caller) {
+			_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "denied")
+			proxywasm.LogInfof("%s: tools/call %q denied (route policy)", pluginName, tool)
+			sendToolDenied(body)
+			return types.ActionPause
+		}
+		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "allowed")
+		applyUpstreamAuth(config)
+		return types.ActionContinue
+	}
+	if isMessage && method == "tools/list" {
+		// The response is filtered below, so ask the upstream for an
+		// identity-encoded body we can read.
+		ctx.SetContext(ctxKeyToolsList, true)
+		_ = proxywasm.RemoveHttpRequestHeader("accept-encoding")
+	}
+	applyUpstreamAuth(config)
+	return types.ActionContinue
+}
+
+// readRPCRequest reads the JSON-RPC method and params.name. A body that is a
+// JSON array is reported as a message with an empty method: JSON-RPC batches
+// are not part of MCP's Streamable HTTP transport, and a batch could carry a
+// tools/call the gateway cannot attribute, so the caller denies it rather
+// than forwarding credentials for it.
+func readRPCRequest(body []byte) (method, tool string, isMessage bool) {
+	if !gjson.ValidBytes(body) {
+		return "", "", false
+	}
+	parsed := gjson.ParseBytes(body)
+	if parsed.IsArray() {
+		return "", "", true
+	}
+	if !parsed.IsObject() {
+		return "", "", false
+	}
+	return gjson.GetBytes(body, "method").String(), gjson.GetBytes(body, "params.name").String(), true
+}
+
+// applyUpstreamAuth strips the caller's credential and adds the configured
+// upstream one. Order matters: removals first, so a `headers` auth that names
+// `authorization` replaces the caller's value rather than racing it, and an
+// auth of `none` never forwards the caller's GPUStack key to an external
+// server.
+func applyUpstreamAuth(config PluginConfig) {
+	for _, header := range []string{headerAuthorization, headerXAPIKey, headerCookie} {
+		_ = proxywasm.RemoveHttpRequestHeader(header)
+	}
+	switch config.Auth.Type {
+	case "bearer":
+		if config.Auth.Token != "" {
+			_ = proxywasm.ReplaceHttpRequestHeader(headerAuthorization, "Bearer "+config.Auth.Token)
+		}
+	case "basic":
+		if config.Auth.HasUsername {
+			raw := config.Auth.Username + ":" + config.Auth.Password
+			_ = proxywasm.ReplaceHttpRequestHeader(headerAuthorization,
+				"Basic "+base64.StdEncoding.EncodeToString([]byte(raw)))
+		}
+	case "headers":
+		for name, value := range config.Auth.Headers {
+			_ = proxywasm.ReplaceHttpRequestHeader(name, value)
+		}
+	}
+}
+
+// sendToolDenied answers a denied tools/call locally with a JSON-RPC error,
+// so an MCP client sees a protocol error rather than a bare 403. The request
+// id is echoed when the body carried one.
+func sendToolDenied(body []byte) {
+	id := json.RawMessage("null")
+	if gjson.ValidBytes(body) {
+		if v := gjson.GetBytes(body, "id"); v.Exists() {
+			id = json.RawMessage(v.Raw)
+		}
+	}
+	payload := map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"error": map[string]interface{}{
+			"code":    -32001,
+			"message": "tool not allowed",
+		},
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		encoded = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"tool not allowed"}}`)
+	}
+	_ = proxywasm.SendHttpResponseWithDetail(
+		http.StatusForbidden,
+		detailToolDenied,
+		[][2]string{{"content-type", "application/json"}},
+		encoded,
+		-1,
+	)
+}
+
+func onHttpResponseHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Action {
+	if !ctx.GetBoolContext(ctxKeyToolsList, false) || !ctx.HasResponseBody() {
+		ctx.DontReadResponseBody()
+		return types.ActionContinue
+	}
+	if status, err := proxywasm.GetHttpResponseHeader(":status"); err != nil || !is2xx(status) {
+		// Nothing to filter on an error response; its body is the upstream's
+		// own explanation and the client should see it.
+		ctx.DontReadResponseBody()
+		return types.ActionContinue
+	}
+	ctx.BufferResponseBody()
+	ctx.SetResponseBodyBufferLimit(maxToolsListBodyBytes)
+	return types.HeaderStopIteration
+}
+
+func onHttpResponseBody(ctx wrapper.HttpContext, config PluginConfig, body []byte) types.Action {
+	if !ctx.GetBoolContext(ctxKeyToolsList, false) {
+		return types.ActionContinue
+	}
+	caller, _ := ctx.GetContext(ctxKeyMcpCaller).(mcpCaller)
+	allowed := func(name string) bool { return config.toolAllowed(name, caller) }
+
+	contentType, _ := proxywasm.GetHttpResponseHeader("content-type")
+	var (
+		out     []byte
+		changed bool
+	)
+	if strings.Contains(strings.ToLower(contentType), "text/event-stream") {
+		out, changed = filterToolsListSSE(body, allowed)
+	} else {
+		var err error
+		out, changed, err = filterToolsListJSON(body, allowed)
+		if err != nil {
+			proxywasm.LogWarnf("%s: tools/list response could not be filtered: %v; forwarding unchanged", pluginName, err)
+			return types.ActionContinue
+		}
+	}
+	if !changed {
+		return types.ActionContinue
+	}
+	// The body length changed; Envoy re-chunks from the new body.
+	_ = proxywasm.RemoveHttpResponseHeader("content-length")
+	if err := proxywasm.ReplaceHttpResponseBody(out); err != nil {
+		proxywasm.LogWarnf("%s: failed to replace the filtered tools/list body: %v", pluginName, err)
+		return types.ActionContinue
+	}
+	return types.ActionContinue
+}
+
+func currentRouteName() string {
+	name, err := proxywasm.GetProperty([]string{"route_name"})
+	if err != nil {
+		return ""
+	}
+	return string(name)
+}
+
+// matchesRoute reports whether this route is one the plugin owns. An empty
+// list matches nothing on purpose.
+func matchesRoute(patterns []*regexp.Regexp, routeName string) bool {
+	if routeName == "" {
+		return false
+	}
+	for _, pattern := range patterns {
+		if pattern.MatchString(routeName) {
+			return true
+		}
+	}
+	return false
+}
+
+func requestHeader(name string) string {
+	value, err := proxywasm.GetHttpRequestHeader(name)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(value)
+}
+
+func baseMediaType(contentType string) string {
+	if i := strings.Index(contentType, ";"); i >= 0 {
+		contentType = contentType[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(contentType))
+}
+
+func is2xx(status string) bool {
+	code, err := strconv.Atoi(status)
+	return err == nil && code >= 200 && code < 300
+}
+
+// mcpServerIDFromRouteName recovers the server id from the ingress name the
+// control plane renders (`mcp-server-<id>`, optionally under a namespace).
+func mcpServerIDFromRouteName(routeName string) (int64, bool) {
+	name := routeName
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
+	id, ok := strings.CutPrefix(name, mcpServerIngressPrefix)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
