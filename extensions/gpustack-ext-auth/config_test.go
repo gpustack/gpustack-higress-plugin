@@ -12,10 +12,10 @@ const globalConfigJSON = `{
   "local_auth": {
     "enabled": true,
     "keys": {
-      "3192253c1f4a9b7e": {"exp": 1790000000, "digest": "sha256$aa$bb", "user_id": 7, "unrestricted": true},
+      "3192253c1f4a9b7e": {"exp": 1790000000, "digest": "sha256$aa$bb", "user_id": 7, "unrestricted": true, "mcp_unrestricted": true},
       "b7d2e91045ac6f38": {"exp": null, "digest": "sha256$cc$dd", "user_id": 9}
     },
-    "refs": {"58": {"exp": null, "unrestricted": true}, "77": {"exp": 1790000000}}
+    "refs": {"58": {"exp": null, "unrestricted": true, "mcp_unrestricted": true}, "77": {"exp": 1790000000}}
   },
   "authz": {
     "endpoint": {"path": "/token-auth", "request_method": "GET", "service_name": "gpustack.static", "service_port": 80},
@@ -105,6 +105,13 @@ func TestGlobalConfigParsesEveryBlock(t *testing.T) {
 	}
 	if !config.LocalAuth.Refs["58"].Unrestricted || config.LocalAuth.Refs["77"].Unrestricted {
 		t.Error("refs[].unrestricted not parsed, or absent did not read as false")
+	}
+	if !config.LocalAuth.Keys["3192253c1f4a9b7e"].McpUnrestricted ||
+		config.LocalAuth.Keys["b7d2e91045ac6f38"].McpUnrestricted {
+		t.Error("keys[].mcp_unrestricted not parsed, or absent did not read as false")
+	}
+	if !config.LocalAuth.Refs["58"].McpUnrestricted || config.LocalAuth.Refs["77"].McpUnrestricted {
+		t.Error("refs[].mcp_unrestricted not parsed, or absent did not read as false")
 	}
 	if config.Authz.Path != "/token-auth" || config.Authz.RequestMethod != "GET" {
 		t.Errorf("endpoint = %q %q", config.Authz.RequestMethod, config.Authz.Path)

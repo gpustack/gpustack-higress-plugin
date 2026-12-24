@@ -8,14 +8,14 @@ import (
 )
 
 // authedMcpConfig is an authed_mcp route whose one key carries the
-// unrestricted flag, i.e. the shape the reconciler renders for a default
+// mcp_unrestricted flag, i.e. the shape the reconciler renders for a default
 // MCP server: one match rule declaring the policy, like any model route.
 func authedMcpConfig() PluginConfig {
 	config := markerTestConfig()
 	config.RouteMatchRegexes = []*regexp.Regexp{regexp.MustCompile(`^gpustack/mcp-server-`)}
 	config.AccessPolicy = accessPolicyAuthedMcp
 	config.LocalAuth.Keys = map[string]keyEntry{
-		"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, Unrestricted: true},
+		"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, McpUnrestricted: true},
 	}
 	return config
 }
@@ -51,7 +51,19 @@ func TestAuthedMcpDeclines(t *testing.T) {
 				return c
 			},
 			id:  unrestrictedTier1(),
-			why: "an unflagged key may name allowed_model_names or lack inference scope",
+			why: "an unflagged key may name allowed_model_names or lack the mcp scope",
+		},
+		{
+			name: "key carries only the inference bit",
+			config: func() PluginConfig {
+				c := authedMcpConfig()
+				c.LocalAuth.Keys = map[string]keyEntry{
+					"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, Unrestricted: true},
+				}
+				return c
+			},
+			id:  unrestrictedTier1(),
+			why: "unrestricted is the inference scope; an inference-only key must not bypass the mcp scope",
 		},
 		{
 			name: "key is gone from the table",
@@ -68,7 +80,7 @@ func TestAuthedMcpDeclines(t *testing.T) {
 			config: func() PluginConfig {
 				c := authedMcpConfig()
 				c.LocalAuth.Keys = map[string]keyEntry{
-					"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, Unrestricted: true, Exp: &expired},
+					"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, McpUnrestricted: true, Exp: &expired},
 				}
 				return c
 			},
@@ -115,6 +127,59 @@ func TestAuthedMcpDeclines(t *testing.T) {
 				t.Errorf("skipped with consumer %q, but should have called the server. %s", consumer, tc.why)
 			}
 		})
+	}
+}
+
+// The two route families read two different bits on the same entry. An
+// inference-only key keeps its model-route skip and pays a round trip on MCP;
+// an mcp-only key is the mirror image. Reading one bit for both families would
+// let whichever scope a key lacks ride the skip granted for the other.
+func TestAuthedMcpAndModelRoutesReadDifferentBits(t *testing.T) {
+	// One key entry carrying only the mcp bit, seen under each family's policy.
+	mcpBit := authedMcpConfig()
+	mcpBitOnAModelRoute := authedMcpConfig()
+	mcpBitOnAModelRoute.AccessPolicy = accessPolicyAuthed
+
+	// One key entry carrying only the inference bit, likewise.
+	modelBit := authedMcpConfig()
+	modelBit.LocalAuth.Keys = map[string]keyEntry{
+		"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, Unrestricted: true},
+	}
+	modelBitOnAnMcpRoute := modelBit
+	modelBit.AccessPolicy = accessPolicyAuthed
+
+	if _, ok := localSkipConsumer(mcpBit, unrestrictedTier1(), "", markerNow()); !ok {
+		t.Error("an mcp_unrestricted key did not skip on an authed_mcp route")
+	}
+	if _, ok := localSkipConsumer(mcpBitOnAModelRoute, unrestrictedTier1(), "my-org/qwen3-8b", markerNow()); ok {
+		t.Error("an mcp_unrestricted key skipped a model route on the strength of the mcp bit")
+	}
+	if _, ok := localSkipConsumer(modelBit, unrestrictedTier1(), "my-org/qwen3-8b", markerNow()); !ok {
+		t.Error("an unrestricted key did not skip on an authed model route")
+	}
+	if _, ok := localSkipConsumer(modelBitOnAnMcpRoute, unrestrictedTier1(), "", markerNow()); ok {
+		t.Error("an inference-only key skipped an authed_mcp route on the strength of the model bit")
+	}
+}
+
+// A refs identity is named by a marker or a cache hit, both of which can land
+// on an MCP route's skip decision. The mcp bit therefore has to be readable
+// from refs as well, or a deployment with GATEWAY_AUTH_ALLOW_CUSTOM_KEYS off
+// would lose the skip entirely.
+func TestAuthedMcpReadsTheFlagFromRefs(t *testing.T) {
+	config := authedMcpConfig()
+	config.LocalAuth.Refs = map[string]refEntry{"58": {McpUnrestricted: true}}
+	id := identity{State: identityResolved, Source: sourceCache,
+		Ref: "58", Consumer: "custom-consumer.gpustack-9"}
+
+	consumer, ok := localSkipConsumer(config, id, "", markerNow())
+	if !ok || consumer != "custom-consumer.gpustack-9" {
+		t.Errorf("ok=%v consumer=%q; an mcp_unrestricted refs identity must skip and replay its consumer", ok, consumer)
+	}
+
+	config.LocalAuth.Refs = map[string]refEntry{"58": {Unrestricted: true}}
+	if _, ok := localSkipConsumer(config, id, "", markerNow()); ok {
+		t.Error("an inference-only refs entry skipped an authed_mcp route")
 	}
 }
 

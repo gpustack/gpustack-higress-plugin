@@ -8,8 +8,9 @@ import (
 )
 
 // flattenedConfig carries all four id lists, the shape the reconciler renders
-// inside `_rules_` entries selected by `_match_route_prefix_`. One key with the
-// unrestricted flag, so a resolved policy can be exercised through the skip.
+// inside `_rules_` entries selected by `_match_route_prefix_`. One key with
+// both scope bits, so either family's resolved policy can be exercised through
+// the skip.
 func flattenedConfig() PluginConfig {
 	config := markerTestConfig()
 	config.RouteMatchRegexes = []*regexp.Regexp{
@@ -21,7 +22,7 @@ func flattenedConfig() PluginConfig {
 	config.AuthedMcpServers = map[string]struct{}{"7": {}}
 	config.PublicMcpServers = map[string]struct{}{"8": {}}
 	config.LocalAuth.Keys = map[string]keyEntry{
-		"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, Unrestricted: true},
+		"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, Unrestricted: true, McpUnrestricted: true},
 	}
 	return config
 }

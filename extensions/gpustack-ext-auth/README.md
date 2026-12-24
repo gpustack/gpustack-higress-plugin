@@ -55,6 +55,7 @@ spec:
           digest: "s128$<salt>$<hash>"
           user_id: 7
           unrestricted: true # absent means false, i.e. ask the server
+          mcp_unrestricted: true # absent means false, i.e. ask the server
           priority: 20 # absent means none; ai-proxy translates it per backend
       refs:
         "58": { exp: null } # keyed by api_keys.id
@@ -122,9 +123,10 @@ spec:
 | Field | Meaning |
 | --- | --- |
 | `local_auth.enabled` | Master switch for local authentication. Off ⇒ every request forwards its credential to the server, as before. |
-| `local_auth.keys` | `access_key` → `{exp, digest, user_id, unrestricted, priority}`. Drives authentication, expiry and revocation. |
-| `local_auth.refs` | `api_keys.id` → `{exp, unrestricted, priority}`. Validity index only; cannot verify a credential, but gates and invalidates the verification cache. |
+| `local_auth.keys` | `access_key` → `{exp, digest, user_id, unrestricted, mcp_unrestricted, priority}`. Drives authentication, expiry and revocation. |
+| `local_auth.refs` | `api_keys.id` → `{exp, unrestricted, mcp_unrestricted, priority}`. Validity index only; cannot verify a credential, but gates and invalidates the verification cache. |
 | `local_auth.keys.*.unrestricted`, `local_auth.refs.*.unrestricted` | Same field on either table: the key adds nothing to its user's own reach, i.e. its scope admits inference and it names no `allowed_model_names`. Absent means false. Read only on an `authed` route. |
+| `local_auth.keys.*.mcp_unrestricted`, `local_auth.refs.*.mcp_unrestricted` | The MCP twin of `unrestricted`: the key's scope admits `mcp` (or `ALL`) and it names no `allowed_model_names`. Absent means false, i.e. ask the server. Read only on an `authed_mcp` route; the two bits are independent, so an inference-only key keeps its model skip and still pays a round trip on MCP. |
 | `local_auth.keys.*.priority`, `local_auth.refs.*.priority` | Inference request priority GPustack assigned to the key: an int (`-(2^31-1) ≤ p ≤ 2^31-1`), larger meaning more urgent, `0` the baseline and a negative value below it. Which values an operator may set is the server's to say; this is only what can be carried. Written to `x-gpustack-request-priority` for ai-proxy to translate. Absent, null, fractional or out of range means none, and the header is not written (the literal must be a plain integer: gjson would truncate `1.9` to `1`). Read live on every request from whichever table answers for the identity. |
 | `local_auth.request_priority_default` | The numeric value of the server's default request-priority class: what a caller that has no priority of its own runs at. Same range and same "absent, null, fractional or out of range means none" rule as a table entry's `priority`; an unreadable value is reported once per VM and otherwise ignored. Written to `x-gpustack-request-priority` for every request that would otherwise carry none: an entry without a `priority` (or with an unreadable one), a server response without the header, an anonymous caller on a `public` route. The server's own response header always outranks it. No effect while `local_auth.enabled` is false. |
 | `authz.endpoint` | `/token-auth` location. `service_name` and `path` are required. |
@@ -246,9 +248,15 @@ it does not require the header.
 carries no `x-higress-llm-model`: the route is selected by its unique
 `/mcp/<owner>/<slug>` path, so there is no header whose presence stands in for
 "the route was selected" and no model to bind the server's check to. Everything
-else is unchanged — resolved, non-anonymous, `unrestricted` — because on an
+else is unchanged — resolved, non-anonymous, `mcp_unrestricted` — because on an
 authed MCP route the server's own check is likewise scope and key restriction
 only.
+
+The bit is not `unrestricted`. That one is the inference scope, and a key whose
+scope is inference-only is unrestricted on a model route while still owing the
+server a verdict on MCP; reading the old bit for both families would let it
+bypass the new `mcp` scope. The two are independent: a key may carry either,
+both, or neither, and each family reads only its own.
 
 Two properties of MCP routes follow from the same missing header and are
 load-bearing:
@@ -447,10 +455,11 @@ rather than ride the next tick, because on a skipped route nothing else asks the
 server whether the key still qualifies.
 
 It costs exactly 20 bytes (`,"unrestricted":true`) on an entry that is otherwise
-105–122, so emit it only when true — but size the budget as though every entry
-carries it, because in a default deployment nearly every one does: a new API key
-has scope `["*"]` and no `allowed_model_names`, which is precisely the predicate.
-`KEY_ENTRY_BYTES` therefore has to move from 115 to 135. Under-sizing does not
+105–122, and `mcp_unrestricted` costs another 25, so emit each only when true —
+but size the budget as though every entry carries both, because in a default
+deployment nearly every one does: a new API key has scope `["*"]` and no
+`allowed_model_names`, which is precisely the predicate for both bits.
+`KEY_ENTRY_BYTES` therefore has to move from 115 to 160. Under-sizing does not
 merely publish fewer keys; it lets the CR outgrow the budget that keeps it under
 etcd's object limit, and a refused write freezes the tables — which stops
 revocations propagating.
@@ -524,9 +533,9 @@ has no other chance to say no.
 ### MCP routes (`authed_mcp`)
 
 An MCP route carries a `matchRules` entry like any model route, with
-`access_policy: authed_mcp` — the authed skip without the model header. One
-ingress name per entry: MCP routes have no fallback ingress, so the pairing
-model rules need does not apply.
+`access_policy: authed_mcp` — the authed skip without the model header, gated on
+the key's `mcp_unrestricted` bit. One ingress name per entry: MCP routes have no
+fallback ingress, so the pairing model rules need does not apply.
 
 The plugin infers no policy from the route family: an MCP server takes the
 local skip only when a rule declares `authed_mcp` (or `public`) for it, or its
@@ -633,9 +642,9 @@ and keep working, silently, at 2^64.
 Length matters because this table ships inside a WasmPlugin CR, and etcd caps an
 object at ~1.5 MiB: 60 characters instead of 104 is the difference between
 roughly 6000 and 8600 keys authenticating at the gateway rather than at the
-server. Both figures shrink by about 15% once entries carry `unrestricted`,
+server. Both figures shrink by about 20% once entries carry both scope flags,
 which does not change the comparison — the 44 bytes the truncation saves are
-still more than twice what the flag costs.
+still more than what the flags cost.
 
 A prefix rather than a config field is also what keeps a rollback safe. An older
 gateway reading a value it cannot name falls through to the server; one that
