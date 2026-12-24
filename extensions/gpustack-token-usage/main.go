@@ -137,6 +137,35 @@ const (
 	// fields of a streamed multipart request body.
 	MultipartScannerKey = "gpustack_multipart_scanner"
 
+	// McpMeteredKey marks a request confirmed as a billable MCP tools/call.
+	// Set in the header phase as a candidate and cleared in the body phase
+	// when the method turns out to be discovery, so the response side can
+	// tell a metered call from a tools/list or an initialize.
+	McpMeteredKey = "gpustack_mcp_metered"
+	// McpStartedAtKey is the request-entry timestamp of an MCP call, the
+	// counterpart of MetricsStartedAtKey on the model path.
+	McpStartedAtKey = "gpustack_mcp_started_at"
+	// McpServerIDKey is the MCP server id recovered from the route name.
+	McpServerIDKey = "gpustack_mcp_server_id"
+	// McpToolKey is the bare tool name from params.name.
+	McpToolKey = "gpustack_mcp_tool"
+	// McpSessionIDKey is the MCP session id, read from the request header and
+	// overridden by the response header when the upstream issues one.
+	McpSessionIDKey = "gpustack_mcp_session_id"
+	// McpInputBytesKey / McpOutputBytesKey are the request and response body
+	// sizes. Input is the body as forwarded (the hub router has already
+	// stripped the provider namespace); output is every chunk sent downstream.
+	McpInputBytesKey  = "gpustack_mcp_input_bytes"
+	McpOutputBytesKey = "gpustack_mcp_output_bytes"
+	// McpResponseBodyKey holds a bounded copy of the response, kept only long
+	// enough to read its JSON-RPC error and dropped at end of stream.
+	McpResponseBodyKey = "gpustack_mcp_response_body"
+	// McpBufferExceededKey latches when the response passed the buffer cap:
+	// the error flag is then unknown rather than guessed.
+	McpBufferExceededKey = "gpustack_mcp_buffer_exceeded"
+	// McpErrorKey records that the response carried a JSON-RPC error object.
+	McpErrorKey = "gpustack_mcp_error"
+
 	// ResponseContentEncodingKey holds the upstream response's
 	// content-encoding header (e.g. "gzip"), captured on the non-streaming
 	// path. We deliberately keep gzip on non-streaming responses (the plugin
@@ -317,6 +346,27 @@ type PluginConfig struct {
 	// ImageOnPathSuffix lists the image generation endpoints whose reports
 	// carry image_count / image_pixel_count (see image_usage.go).
 	ImageOnPathSuffix []string
+
+	// Mcp configures MCP tool-call usage reporting (see mcpUsageConfig). It
+	// is independent of the model path: an MCP request has no tokens and no
+	// model, and is metered per call instead.
+	Mcp mcpUsageConfig
+}
+
+// mcpUsageConfig is the `mcp` block: whether and where MCP tool calls are
+// reported, and how much of a response may be buffered to read its JSON-RPC
+// error.
+//
+// On by default with the paths GPUStack renders, so the gateway reports MCP
+// usage without an extra CR key. A deployment that serves no MCP can switch
+// it off, and one that moves the hub can move the prefix.
+type mcpUsageConfig struct {
+	Enabled      bool
+	PathPrefixes []string
+	// MaxResponseBodyBytes bounds the response buffered to detect a JSON-RPC
+	// error. Only the error flag is read from it; the bytes are discarded
+	// afterwards and never reported.
+	MaxResponseBodyBytes int
 }
 
 // tokenEstimationConfig is the `tokenEstimation` block: which vocabulary and
@@ -454,6 +504,25 @@ type ModelUsageMetrics struct {
 	// their configured attribute name. Absent headers contribute nothing;
 	// the map is omitted entirely when no dimension yielded a value.
 	Attributes map[string]string `json:"attributes,omitempty"`
+
+	// MCP tool-call usage (see mcpUsageConfig). Every field is absent on a
+	// model report, so the model payload is unchanged byte for byte.
+	//
+	// CallType is `mcp_tool`; the server defaults an absent value to `model`.
+	// McpServerID, ToolName, McpSessionID, InputBytes and OutputBytes are the
+	// §13 fields. ToolName is namespaced `provider___tool` so a hub call and a
+	// direct provider call land on one row shape. StatusCode carries the
+	// resolved outcome (200 or 500) rather than the raw HTTP status: a
+	// JSON-RPC error on an HTTP 200 is a failed call, and the server's
+	// two-valued status column is where that verdict belongs. McpError says
+	// explicitly that the failure came from the response body.
+	CallType     string `json:"call_type,omitempty"`
+	McpServerID  *int64 `json:"mcp_server_id,omitempty"`
+	ToolName     string `json:"tool_name,omitempty"`
+	McpSessionID string `json:"mcp_session_id,omitempty"`
+	InputBytes   *int64 `json:"input_bytes,omitempty"`
+	OutputBytes  *int64 `json:"output_bytes,omitempty"`
+	McpError     bool   `json:"mcp_error,omitempty"`
 }
 
 func matchPathSuffix(targetURI string, suffixes []string) bool {
@@ -626,11 +695,68 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 	// per-rule: this registers them at most once per plugin start, and a
 	// rule that reports nothing leaves them alone. A failed registration is
 	// returned too: without a queue every report would be dropped.
+	config.Mcp = parseMcpUsage(json.Get("mcp"))
 	if err := initReportDispatch(*config); err != nil {
 		return err
 	}
 
 	return nil
+}
+
+// defaultMcpResponseBodyBytes bounds the response buffered to read a
+// JSON-RPC error. A tool result is usually small; a larger one loses only
+// the error flag, never the byte counts.
+const defaultMcpResponseBodyBytes = 1024 * 1024
+
+// parseMcpUsage reads the `mcp` block. Absent keeps the defaults: enabled,
+// the `/mcp` prefix, and a 1 MiB error-detection buffer.
+func parseMcpUsage(block gjson.Result) mcpUsageConfig {
+	config := mcpUsageConfig{
+		Enabled:              true,
+		PathPrefixes:         []string{"/mcp"},
+		MaxResponseBodyBytes: defaultMcpResponseBodyBytes,
+	}
+	if !block.Exists() || block.Type == gjson.Null {
+		return config
+	}
+	if v := block.Get("enabled"); v.Exists() {
+		config.Enabled = v.Bool()
+	}
+	if v := block.Get("pathPrefixes"); v.IsArray() {
+		prefixes := make([]string, 0, len(v.Array()))
+		for _, entry := range v.Array() {
+			prefix := entry.String()
+			if !strings.HasPrefix(prefix, "/") {
+				proxywasm.LogDebugf("parseMcpUsage: %q is not a path prefix (must start with /), skipping", prefix)
+				continue
+			}
+			prefixes = append(prefixes, prefix)
+		}
+		if len(prefixes) > 0 {
+			config.PathPrefixes = prefixes
+		}
+	}
+	if v := block.Get("maxResponseBodyBytes"); v.Exists() {
+		if n := v.Int(); n > 0 {
+			config.MaxResponseBodyBytes = int(n)
+		}
+	}
+	return config
+}
+
+// matchesPath reports whether a request path is under one of the configured
+// MCP prefixes. The hub is `/mcp` and a provider is `/mcp/default/<slug>`, so
+// both an exact match and a segment boundary count; `/mcpp` does not.
+func (c mcpUsageConfig) matchesPath(path string) bool {
+	if !c.Enabled {
+		return false
+	}
+	for _, prefix := range c.PathPrefixes {
+		if path == prefix || strings.HasPrefix(path, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // warnf is proxywasm.LogWarnf behind a variable so parse-time warnings stay
@@ -808,6 +934,83 @@ func prepareStream(ctx wrapper.HttpContext, config PluginConfig) bool {
 	return needBody
 }
 
+// prepareMcpUsage decides whether this request is a candidate for MCP
+// tool-call usage and, when it is, captures what the report needs from the
+// request. The body is read to confirm the JSON-RPC method: only tools/call
+// is metered, and discovery (initialize, tools/list, server/discover, ping)
+// is not a billable call.
+//
+// Returns true when the request body must be buffered. A request without a
+// body cannot be a tools/call and is left untouched.
+func prepareMcpUsage(ctx wrapper.HttpContext, config PluginConfig) bool {
+	if !config.Mcp.Enabled || config.ReportClient == nil {
+		return false
+	}
+	path := requestPath(headerOrEmpty(":path"))
+	if !config.Mcp.matchesPath(path) {
+		return false
+	}
+	if !strings.EqualFold(ctx.Method(), "POST") {
+		return false
+	}
+	if !ctx.HasRequestBody() {
+		return false
+	}
+
+	// A candidate until the body says otherwise. McpMeteredKey is cleared in
+	// parseMcpRequestBody for every non-call, so the response side never
+	// counts a tools/list.
+	ctx.SetContext(McpMeteredKey, true)
+	ctx.SetContext(McpStartedAtKey, time.Now().UnixMilli())
+	if id := headerOrEmpty(requestIDHeader); id != "" {
+		ctx.SetContext(RequestIDKey, id)
+	}
+	if path != "" {
+		ctx.SetContext(RequestPathKey, path)
+	}
+	ctx.SetContext(RequestMethodKey, strings.ToUpper(ctx.Method()))
+	if session := headerOrEmpty("mcp-session-id"); session != "" {
+		ctx.SetContext(McpSessionIDKey, session)
+	}
+	if routeName, err := proxywasm.GetProperty([]string{"route_name"}); err == nil && len(routeName) > 0 {
+		if serverID, ok := mcpServerIDFromRouteName(string(routeName)); ok {
+			ctx.SetContext(McpServerIDKey, serverID)
+		}
+	}
+	return true
+}
+
+// parseMcpRequestBody reads the method and tool name. The tool is the bare
+// `params.name`; the namespace is added at report time from the path, which
+// is the one spelling the hub and a direct provider call share. A non-call
+// clears the candidate flag.
+func parseMcpRequestBody(ctx wrapper.HttpContext, body []byte) {
+	tool, ok := readMcpToolCall(body)
+	if !ok {
+		ctx.SetContext(McpMeteredKey, false)
+		return
+	}
+	ctx.SetContext(McpToolKey, tool)
+	ctx.SetContext(McpInputBytesKey, int64(len(body)))
+}
+
+// readMcpToolCall reports whether the body is a tools/call and the tool it
+// names. An empty name is still a call (and is reported with an empty
+// tool_name); a batch array is not, matching MCP's Streamable HTTP transport.
+func readMcpToolCall(body []byte) (string, bool) {
+	if !gjson.ValidBytes(body) {
+		return "", false
+	}
+	root := gjson.ParseBytes(body)
+	if !root.IsObject() {
+		return "", false
+	}
+	if root.Get("method").String() != "tools/call" {
+		return "", false
+	}
+	return root.Get("params.name").String(), true
+}
+
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Action {
 	// The rebuild thresholds are counted here, and this is also where a safe
 	// point becomes an actual request: the host only accepts the rebuild flag
@@ -834,7 +1037,8 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	streamNeedBody := !imageMetering && prepareStream(ctx, config)
 
 	// 3. Neither needs the body: skip body read.
-	if !metricsNeedBody && !streamNeedBody {
+	mcpNeedBody := prepareMcpUsage(ctx, config)
+	if !metricsNeedBody && !streamNeedBody && !mcpNeedBody {
 		ctx.DontReadRequestBody()
 		return types.ActionContinue
 	}
@@ -1133,6 +1337,9 @@ func extractRequestContentBytes(body []byte) int64 {
 
 func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte) types.Action {
 	proxywasm.LogDebug("processing request body")
+	if ctx.GetBoolContext(McpMeteredKey, false) {
+		parseMcpRequestBody(ctx, body)
+	}
 	headers, ok := ctx.GetContext(RequestHeadersKey).([][2]string)
 	if !ok {
 		proxywasm.LogWarn("failed to get headers from context, skip process body")
@@ -1145,6 +1352,11 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 }
 
 func onHttpResponseHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Action {
+	// MCP has no token usage to sniff: the response is observed only for its
+	// byte count and its JSON-RPC error. Everything below is the model path.
+	if ctx.GetBoolContext(McpMeteredKey, false) {
+		return prepareMcpResponse(ctx, config)
+	}
 	metricsTracking := ctx.GetBoolContext(MetricsTrackingKey, false)
 	processBody := ctx.GetBoolContext(ProcessBodyKey, false)
 	if !metricsTracking && !processBody {
@@ -1215,6 +1427,25 @@ func onHttpResponseHeaders(ctx wrapper.HttpContext, config PluginConfig) types.A
 	}
 	captureResponseContentEncoding(ctx)
 	return types.HeaderStopIteration
+}
+
+// prepareMcpResponse captures the response facts an MCP report needs. The
+// body is not buffered here: the streaming callback counts it chunk by chunk
+// and keeps a bounded copy for the JSON-RPC error, so a large tool result
+// costs its byte count and nothing else.
+func prepareMcpResponse(ctx wrapper.HttpContext, config PluginConfig) types.Action {
+	echoRequestID(ctx, config)
+	captureResponseStatusCode(ctx)
+	captureResponseContentEncoding(ctx)
+	if session, err := proxywasm.GetHttpResponseHeader("mcp-session-id"); err == nil && session != "" {
+		ctx.SetContext(McpSessionIDKey, session)
+	}
+	if !ctx.HasResponseBody() {
+		// A header-only response (a 204, or an upstream that reset) has no
+		// body callback, so the stream-done report reads zero bytes.
+		ctx.DontReadResponseBody()
+	}
+	return types.ActionContinue
 }
 
 // echoRequestID puts the reported request id on the response so a caller has
@@ -1374,6 +1605,9 @@ func reportedImageUsage(ctx wrapper.HttpContext, completed bool) (count, pixels 
 }
 
 func onStreamingResponseBody(ctx wrapper.HttpContext, config PluginConfig, data []byte, endOfStream bool) []byte {
+	if ctx.GetBoolContext(McpMeteredKey, false) {
+		return handleMcpResponseBody(ctx, config, data, endOfStream)
+	}
 	if scanner, ok := ctx.GetContext(ImageScannerKey).(*imageResponseScanner); ok {
 		// Observation only: the chunk is forwarded as received.
 		scanner.Feed(data)
@@ -1404,6 +1638,59 @@ func onStreamingResponseBody(ctx wrapper.HttpContext, config PluginConfig, data 
 		}
 	}
 	return result
+}
+
+// handleMcpResponseBody counts the response and keeps a bounded copy of it.
+// The copy exists only to read the JSON-RPC error at end of stream; it is
+// dropped there, and nothing from the body is ever reported. A response past
+// the cap is counted in full but its error flag is left unknown.
+func handleMcpResponseBody(ctx wrapper.HttpContext, config PluginConfig, data []byte, endOfStream bool) []byte {
+	total := int64Context(ctx, McpOutputBytesKey) + int64(len(data))
+	ctx.SetContext(McpOutputBytesKey, total)
+
+	if !ctx.GetBoolContext(McpBufferExceededKey, false) {
+		buf, _ := ctx.GetContext(McpResponseBodyKey).(*bytes.Buffer)
+		if buf == nil {
+			buf = &bytes.Buffer{}
+			ctx.SetContext(McpResponseBodyKey, buf)
+		}
+		if int64(buf.Len()+len(data)) > int64(config.Mcp.MaxResponseBodyBytes) {
+			ctx.SetContext(McpBufferExceededKey, true)
+			ctx.SetContext(McpResponseBodyKey, nil)
+			proxywasm.LogDebugf("handleMcpResponseBody: response exceeded %d bytes; JSON-RPC error not detected",
+				config.Mcp.MaxResponseBodyBytes)
+		} else {
+			buf.Write(data)
+		}
+	}
+
+	if !endOfStream {
+		return data
+	}
+	ctx.SetContext(ResponseCompletedKey, true)
+	if ctx.GetBoolContext(McpBufferExceededKey, false) {
+		return data
+	}
+	buf, _ := ctx.GetContext(McpResponseBodyKey).(*bytes.Buffer)
+	var body []byte
+	if buf != nil {
+		body = buf.Bytes()
+	}
+	if encoding := ctx.GetStringContext(ResponseContentEncodingKey, ""); encoding != "" {
+		decoded, err := decodeResponseBody(body, encoding, config.Mcp.MaxResponseBodyBytes)
+		if err != nil {
+			proxywasm.LogDebugf("handleMcpResponseBody: cannot decode the response (%s): %v; JSON-RPC error not detected", encoding, err)
+			return data
+		}
+		body = decoded
+	}
+	contentType, _ := proxywasm.GetHttpResponseHeader("content-type")
+	if mcpResponseHasError(body, contentType) {
+		ctx.SetContext(McpErrorKey, true)
+	}
+	// The copy has served its purpose; drop it before the report is built.
+	ctx.SetContext(McpResponseBodyKey, nil)
+	return data
 }
 
 // handleNonStreamingResponseBody accumulates raw response chunks and, at
@@ -1564,6 +1851,12 @@ func decodeResponseBody(body []byte, contentEncoding string, maxBytes int) ([]by
 // is idempotent via MetricsReportedKey so this is safe to call alongside
 // any earlier emission paths if they get reintroduced later.
 func onHttpStreamDone(ctx wrapper.HttpContext, config PluginConfig) {
+	// An MCP call is metered per call and has no token usage; the model
+	// report below must not also run for it.
+	if ctx.GetBoolContext(McpMeteredKey, false) {
+		reportMcpUsage(ctx, config)
+		return
+	}
 	if !ctx.GetBoolContext(MetricsTrackingKey, false) {
 		return
 	}

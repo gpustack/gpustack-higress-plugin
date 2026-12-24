@@ -98,6 +98,16 @@ requestIDResponseHeader: X-GPUStack-Request-Id
 # for usage — traffic is never blocked. Default: 10485760 (10 MiB).
 maxResponseBodyBytes: 10485760
 
+# Optional: MCP tool-call usage (see "MCP tool usage"). On by default with
+# the /mcp prefix, so an MCP deployment reports without an extra CR key.
+mcp:
+  enabled: true
+  pathPrefixes:
+    - "/mcp"
+  # Bounds the response buffered to detect a JSON-RPC error. Only the error
+  # flag is read from it; a larger response still reports its byte counts.
+  maxResponseBodyBytes: 1048576
+
 # Optional: the proxy's own token estimate, reported as estimated_input_token
 # / estimated_output_token. A real BPE count over OpenAI's o200k_base
 # vocabulary of the request text (messages / system / tools / input / prompt /
@@ -221,6 +231,38 @@ Reports for an image endpoint (`imageOnPathSuffix`: `/images/generations`, `/ima
 - *Response.* The body is **not buffered**. Each chunk is forwarded untouched and observed by a constant-memory JSON/SSE scanner that keeps container depth, the current key, and only the short scalars `data[].index` / `data[].finish_reason`, the top-level `type` and `error`, at most 32 bytes each; string contents such as base64 are skipped with `bytes.IndexByte` once past 32 bytes, never stored (a 20 MiB body scans in under 1 ms natively, see `BenchmarkScan20MiB*`). The only allocation that grows is the set of finished indexes, bounded at 4096 entries. A non-2xx body is not read at all.
 - *Compression.* An image request has `Accept-Encoding` stripped upstream, streamed or not, as streamed text requests do: the wrapper hands a plugin no compressed body, and only the body says how many images came back (fewer than `n` is a valid answer) or that a stream failed part way. The client loses response compression on these endpoints, which costs little on base64 of already-compressed PNG/JPEG data. An upstream that compresses anyway is metered at the requested `n`.
 
+## MCP tool usage
+
+An MCP `tools/call` is metered per call, not per token. The plugin reads the
+JSON-RPC body for `method` and `params.name`, then reports one
+`call_type=mcp_tool` row with the server, the tool, the outcome, the request
+and response byte counts and the session id. Discovery methods
+(`server/discover`, `initialize`, `tools/list`, `ping`) are not calls and
+produce no row.
+
+| Field | Meaning |
+| --- | --- |
+| `call_type` | `mcp_tool`. Absent on a model report; the server defaults it to `model`. |
+| `mcp_server_id` | The server id recovered from Envoy's `route_name` (`mcp-server-<id>`). |
+| `tool_name` | The namespaced `provider___tool` name, built from the path's slug and `params.name`, so a hub call and a direct provider call land on one row shape. |
+| `mcp_session_id` | `Mcp-Session-Id`, read from the request and overridden by the response header when the upstream issues one. |
+| `input_bytes` / `output_bytes` | Request body size as forwarded and the sum of every response chunk. The hub router has already stripped the provider namespace from the request body, so input is the rewritten size. |
+| `status_code` | The resolved outcome, `200` or `500`, matching the server's two-valued column. A JSON-RPC `error` on an HTTP 200 is a failed call and maps to `500`; without that, the call would file as a success. |
+| `mcp_error` | `true` when the response body carried a JSON-RPC `error`. Explicit, so a reader can tell a transport failure from a tool failure. |
+| `model` | The MCP server slug, or `mcp-server-<id>` when the path named no slug: a snapshot the server can resolve to the display name from `mcp_server_id`. |
+
+`user_id`, `access_key`, `organization_id`, `attributes`, `request_id`,
+`request_path` and `request_method` are reported exactly as on a model row.
+The token fields are present but zero: an MCP call has no token usage.
+
+Reporting is best-effort and shares the model path's bounded batch queue:
+reports are grouped into batches, retried a bounded number of times, and
+never block the response. A report that cannot be delivered is dropped, not
+retried forever. A response larger than `mcp.maxResponseBodyBytes` is still
+counted in `output_bytes`; only its `mcp_error` flag is left unknown. Only
+the method, the tool name and the error flag are read from the body — tool
+arguments and results are never stored or reported.
+
 ## Metrics Reporting
 
 When `endpoint` is configured, the plugin POSTs a JSON payload to the endpoint at the end of every response whose cluster name matches the GPUStack pattern. Requests that do not match are silently skipped.
@@ -308,6 +350,12 @@ User ID and access key are read from the `x-mse-consumer` request header, which 
 | `model_route_id` | when matched | Derived from the Envoy `route_name` property; formats `ai-route-route-<id>.internal` and `ai-route-route-<id>.fallback.internal` (suffix optional). |
 | `user_id` / `access_key` | when present | Parsed from the `x-mse-consumer` header. |
 | `organization_id` | when present | Verbatim string copy of the inbound request header named by `organizationIDHeader` (default `X-Organization-Id`). Omitted entirely when the header is absent or empty — the proxy never invents or defaults a value. |
+| `call_type` | MCP only | `mcp_tool`. Absent on a model report, which the server reads as `model`. |
+| `mcp_server_id` | MCP, when the route named one | The MCP server id from `route_name` (`mcp-server-<id>`). |
+| `tool_name` | MCP only | The namespaced `provider___tool` name, built from the path's slug and `params.name`. |
+| `mcp_session_id` | MCP, when one was seen | `Mcp-Session-Id`, from the request or the response. |
+| `input_bytes` / `output_bytes` | MCP only | Request and response body sizes in bytes. |
+| `mcp_error` | MCP failures only | `true` when the JSON-RPC response carried an `error` object. `status_code` is then `500`, since the transport may still have been a 200. |
 
 `input_cached_token` aggregates cached prompt tokens from OpenAI/vLLM (`usage.prompt_tokens_details.cached_tokens`) and Anthropic (`cache_read_input_tokens`); cache-creation tokens are excluded because they are new tokens being written, not a hit.
 
@@ -374,6 +422,7 @@ Calibrating the estimate: `tokenEstimation.ratio` is the one knob. On `completed
 - Multipart/form-data requests (TTS/STT, `images/edits`) are supported: `model` (plus `n`, `size`, `width`, `height` for image edits) is read from the form as it streams past, without buffering the upload, and the binary response body is not processed.
 - If the response carries `Content-Type: application/json` despite `stream: true` in the request (e.g. an error response), the plugin treats it as non-streaming.
 - **`imageOnPathSuffix`** selects the image endpoints whose reports carry `image_count` / `image_pixel_count`. Their response body is observed by a streaming scanner, never buffered.
+- **`mcp`** selects the MCP paths whose `tools/call` requests are reported with `call_type=mcp_tool`. On by default for `/mcp`; discovery methods are never reported. See [MCP tool usage](#mcp-tool-usage).
 - `tokenEstimation` (default on) adds `estimated_input_token` / `estimated_output_token` to every report whose request body is a recognised text shape. It is a real BPE count (`gpustack-generic-proxy-router/tokenizer`, shared with the lb plugin's `contextTokens` rule) — see Implementation Notes.
 
 
@@ -422,4 +471,4 @@ Collects token usage stats from AI API responses. Key non-obvious behaviors:
 - **An image request strips `Accept-Encoding`** (`captureImageRequest`), streamed or not, for the same reason streamed text requests do: a gzip'd body is invisible to the plugin, so `len(data)` and a mid-stream `error` could not be read. Image metering also **takes precedence over the text path** when a path is in both lists (`prepareStream` is skipped), since `prepareImageResponse` returns before the text response handling.
 - The SSE framing in the scanner treats `\r\n` as one line ending (`afterCR`); without it, the `\n` after a `\r` reads as a blank line and ends a multi-line event early.
 
-Config fields: `realIPToHeader`, `enableOnPathSuffix`, `imageOnPathSuffix`, `organizationIDHeader`, `requestIDResponseHeader`, `maxResponseBodyBytes`, `tokenEstimation.encoding` (null = off) / `.ratio`
+Config fields: `realIPToHeader`, `enableOnPathSuffix`, `imageOnPathSuffix`, `organizationIDHeader`, `requestIDResponseHeader`, `maxResponseBodyBytes`, `tokenEstimation.encoding` (null = off) / `.ratio`, `mcp.enabled`, `mcp.pathPrefixes`, `mcp.maxResponseBodyBytes`

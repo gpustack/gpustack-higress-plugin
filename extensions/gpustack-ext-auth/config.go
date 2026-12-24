@@ -141,6 +141,34 @@ func effectiveAccessPolicy(config PluginConfig, routeName string) string {
 	return routePolicyFromLists(config, routeName)
 }
 
+// resolveAccessPolicy is effectiveAccessPolicy plus the MCP hub. The hub is
+// one route with no server id, so its family is selected by path: `/mcp` is
+// `authed_mcp` when no rule or flattened list already named a policy.
+//
+// The hub has no slug and no per-server grants. Its authorization is the
+// caller's `mcp` scope alone, which is exactly what the authed_mcp local
+// skip checks (`mcp_unrestricted`); anything else goes to /token-auth, whose
+// MCP branch treats `/mcp` as scope-only.
+func resolveAccessPolicy(config PluginConfig, routeName, path string) string {
+	if policy := effectiveAccessPolicy(config, routeName); policy != "" {
+		return policy
+	}
+	if isMcpHubPath(path) {
+		return accessPolicyAuthedMcp
+	}
+	return ""
+}
+
+// isMcpHubPath reports whether a request path is the MCP hub: exactly
+// `/mcp`, with an optional trailing slash and no server slug. The query is
+// caller-private and does not change the route.
+func isMcpHubPath(path string) bool {
+	if i := strings.Index(path, "?"); i >= 0 {
+		path = path[:i]
+	}
+	return strings.TrimSuffix(path, "/") == "/mcp"
+}
+
 // routePolicyFromLists resolves a policy from the flattened id lists. The
 // route name selects the family and yields the id; a listed id grants its
 // policy, an unlisted one (or a name of neither family) yields none, so the
@@ -257,6 +285,25 @@ func (l LocalAuth) unrestricted(id identity, now time.Time) bool {
 	}
 	entry, ok := l.Refs[id.Ref]
 	return ok && !entry.expired(now) && entry.Unrestricted
+}
+
+// mcpUnrestricted reports whether the key behind this identity is still live
+// and adds no restriction to what its user may reach over MCP.
+//
+// Deliberately not `unrestricted`: that bit is the inference scope. A key
+// whose scope is inference-only is unrestricted on a model route and still
+// has to be asked about on an MCP route, so reading the old bit here would
+// let it bypass the new mcp scope. Absent still means "ask the server".
+func (l LocalAuth) mcpUnrestricted(id identity, now time.Time) bool {
+	if id.AccessKey != "" {
+		entry, ok := l.Keys[id.AccessKey]
+		return ok && !entry.expired(now) && entry.McpUnrestricted
+	}
+	if id.Ref == "" {
+		return false
+	}
+	entry, ok := l.Refs[id.Ref]
+	return ok && !entry.expired(now) && entry.McpUnrestricted
 }
 
 // priority reports the inference request priority configured for the key
@@ -551,11 +598,12 @@ func parseLocalAuth(raw gjson.Result, local *LocalAuth) error {
 				return false
 			}
 			keys[accessKey] = keyEntry{
-				Exp:          optionalUnixSeconds(entry.Get("exp")),
-				Digest:       digest,
-				UserID:       entry.Get("user_id").Int(),
-				Unrestricted: entry.Get("unrestricted").Bool(),
-				Priority:     optionalPriority(entry.Get("priority")),
+				Exp:             optionalUnixSeconds(entry.Get("exp")),
+				Digest:          digest,
+				UserID:          entry.Get("user_id").Int(),
+				Unrestricted:    entry.Get("unrestricted").Bool(),
+				McpUnrestricted: entry.Get("mcp_unrestricted").Bool(),
+				Priority:        optionalPriority(entry.Get("priority")),
 			}
 			return true
 		})
@@ -568,9 +616,10 @@ func parseLocalAuth(raw gjson.Result, local *LocalAuth) error {
 		refs := make(map[string]refEntry)
 		v.ForEach(func(k, entry gjson.Result) bool {
 			refs[k.String()] = refEntry{
-				Exp:          optionalUnixSeconds(entry.Get("exp")),
-				Unrestricted: entry.Get("unrestricted").Bool(),
-				Priority:     optionalPriority(entry.Get("priority")),
+				Exp:             optionalUnixSeconds(entry.Get("exp")),
+				Unrestricted:    entry.Get("unrestricted").Bool(),
+				McpUnrestricted: entry.Get("mcp_unrestricted").Bool(),
+				Priority:        optionalPriority(entry.Get("priority")),
 			}
 			return true
 		})

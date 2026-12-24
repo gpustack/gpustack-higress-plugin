@@ -1,0 +1,33 @@
+apiVersion: extensions.higress.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: gpustack-mcp-provider
+spec:
+  # The plugin runs only on the MCP server ingresses that carry a match rule.
+  # Every other route keeps its own filter chain.
+  defaultConfigDisable: true
+  failStrategy: FAIL_CLOSE
+  phase: UNSPECIFIED_PHASE
+  priority: 115
+  url: oci://<your-registry>/<your-org>/gpustack-mcp-provider:1.0.0
+  defaultConfig:
+    route_match_regexes:
+      - "^gpustack/mcp-server-"
+  matchRules:
+    - ingress:
+        - gpustack/mcp-server-7
+      config:
+        auth:
+          type: bearer
+          token: "<the server's stored upstream token>"
+        tools:
+          - name: weather
+            enabled: true
+            policy: authed
+          - name: admin
+            enabled: true
+            policy: allowed_principals
+            users: [7, 9]
+          - name: public
+            enabled: true
+            policy: public

@@ -216,7 +216,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	// the route name. effectiveAccessPolicy folds the two -- explicit rule
 	// policy first, then the lists -- so every branch below reads one policy,
 	// the way it reads one route name.
-	config.AccessPolicy = effectiveAccessPolicy(config, routeName)
+	config.AccessPolicy = resolveAccessPolicy(config, routeName, ctx.Path())
 
 	// The plugin rewrites headers that other filters may route on, and the
 	// authorization dispatch is async, so pin the route before either happens.
@@ -419,7 +419,8 @@ func matchesRoute(patterns []*regexp.Regexp, routeName string) bool {
 //
 // On an **authed_mcp** route the same two facts decide, minus the model
 // header: the route is selected by its path, not by a model name, so there is
-// no header to require -- see authedMcpSkipEligible.
+// no header to require. The scope half is the key's own `mcp_unrestricted`
+// bit rather than the inference bit -- see authedMcpSkipEligible.
 //
 // What stays on the server is `allowed_principals`, where the verdict turns on
 // per-principal grants the gateway holds no copy of, and any key that is not
@@ -505,12 +506,19 @@ func authedSkipEligible(config PluginConfig, id identity, model string, now time
 // verdict is already settled by what the gateway holds.
 //
 // The authed MCP policy is the authed policy without the model header
-// requirement. An MCP request carries no `x-higress-llm-model`: the route is
-// selected by its unique `/mcp/<owner>/<slug>` path, so there is no header
-// whose presence stands in for "the route was selected" and no model to bind
-// the server's check to. Everything else is unchanged -- the key must be
-// resolved, non-anonymous and unrestricted -- because on an authed MCP route
-// the server's own check is likewise scope and key restriction only.
+// requirement, and with its own scope bit. An MCP request carries no
+// `x-higress-llm-model`: the route is selected by its unique
+// `/mcp/<owner>/<slug>` path, so there is no header whose presence stands in
+// for "the route was selected" and no model to bind the server's check to.
+// Everything else is unchanged -- the key must be resolved, non-anonymous and
+// mcp-unrestricted -- because on an authed MCP route the server's own check is
+// likewise scope and key restriction only.
+//
+// The bit is `mcp_unrestricted`, not `unrestricted`: the two name different
+// scopes, and an inference-only key is unrestricted on a model route while
+// still needing the server's verdict here. A key whose entry carries only the
+// older bit therefore costs an MCP route a round trip, which is the safe
+// direction.
 //
 // Server lifecycle is deliberately not in this decision, because the gateway
 // holds no copy of it: a disabled or deleted MCP server is the reconciler's to
@@ -530,7 +538,7 @@ func authedMcpSkipEligible(config PluginConfig, id identity, now time.Time) bool
 	if id.State != identityResolved || id.Anonymous {
 		return false
 	}
-	return config.LocalAuth.unrestricted(id, now)
+	return config.LocalAuth.mcpUnrestricted(id, now)
 }
 
 // localConsumer renders the consumer for an identity the gateway named itself,

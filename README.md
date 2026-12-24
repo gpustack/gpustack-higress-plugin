@@ -18,6 +18,8 @@ pip install gpustack-higress-plugins
 
 - **gpustack-token-usage** - Collects and injects token usage statistics into AI API responses. For streaming responses: time to first token, time per output token, and tokens per second. For non-streaming responses: tokens per second only. Supports real client IP injection and path-based filtering.
 
+- **gpustack-mcp-provider** - The gateway half of MCP server management: injects the platform-stored upstream credential, enforces tool-level `enabled`/`policy` on `tools/call`, and filters a provider's `tools/list` down to what the caller may use. Deploy at `UNSPECIFIED/115`, after ai-proxy and before token-usage.
+
 - **gpustack-set-header-pre-route** - **Deprecated**: injected the route name and the routing target's service name into request headers as the last AUTHN hop. The `gpustack-lb` finisher now writes the same two headers (see below). Still packaged in this release for a staged rollout; scheduled for removal in the next version.
 
 - **gpustack-ip-acl** - Per-consumer source-IP blacklist/whitelist, mirroring the GPUStack Enterprise API key IP ACL semantics at the gateway. Rules are keyed by the Higress consumer identity (`x-mse-consumer`, injected by `gpustack-ext-auth`); `deniedCidrs` always take precedence over `allowedCidrs`, consumer keys support `*` wildcards, and invalid client IPs fail closed. Supports per-route overrides via Higress `matchRules`. Deploy at `AUTHN/350`, immediately after ext-auth.
@@ -41,8 +43,8 @@ AUTHN       900 model-router → 810 transformer (strips spoofed identity header
             → 360 gpustack-ext-auth (injects trusted x-mse-consumer; 401)
             → 350 gpustack-ip-acl (403)
             → 340-325 LB band (context → session-affinity / prefix / least-load → decision-service (328) → finisher; the finisher also publishes the route-target headers `X-GPUStack-Model-Instance` / route name, replacing the deprecated gpustack-set-header-pre-route at AUTHN/90)
-UNSPECIFIED 600 gpustack-rate-limit (429) → 400 gpustack-token-usage
-            → 100 ai-proxy → router
+UNSPECIFIED 600 gpustack-rate-limit (429) → 400 gpustack-token-usage (model + MCP usage)
+            → 115 gpustack-mcp-provider (credential, tool policy) → 100 ai-proxy → router
 ```
 
 When changing any plugin's position, re-check its ordering constraints (documented in each plugin's README) and verify the live filter chain via Envoy `config_dump` after rollout.
@@ -196,6 +198,7 @@ gpustack-higress-plugins/
 │   │   ├── main.go
 │   │   ├── go.mod
 │   │   └── VERSION
+│   ├── gpustack-mcp-provider/         # MCP credential + tool policy
 │   ├── gpustack-set-header-pre-route/
 │   ├── gpustack-ip-acl/             # Per-consumer IP blacklist/whitelist
 │   ├── gpustack-lb/                 # LB framework (context/finisher roles)

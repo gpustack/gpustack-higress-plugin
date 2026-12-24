@@ -8,14 +8,14 @@ import (
 )
 
 // authedMcpConfig is an authed_mcp route whose one key carries the
-// unrestricted flag, i.e. the shape the reconciler renders for a default
+// mcp_unrestricted flag, i.e. the shape the reconciler renders for a default
 // MCP server: one match rule declaring the policy, like any model route.
 func authedMcpConfig() PluginConfig {
 	config := markerTestConfig()
 	config.RouteMatchRegexes = []*regexp.Regexp{regexp.MustCompile(`^gpustack/mcp-server-`)}
 	config.AccessPolicy = accessPolicyAuthedMcp
 	config.LocalAuth.Keys = map[string]keyEntry{
-		"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, Unrestricted: true},
+		"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, McpUnrestricted: true},
 	}
 	return config
 }
@@ -51,7 +51,19 @@ func TestAuthedMcpDeclines(t *testing.T) {
 				return c
 			},
 			id:  unrestrictedTier1(),
-			why: "an unflagged key may name allowed_model_names or lack inference scope",
+			why: "an unflagged key may name allowed_model_names or lack the mcp scope",
+		},
+		{
+			name: "key carries only the inference bit",
+			config: func() PluginConfig {
+				c := authedMcpConfig()
+				c.LocalAuth.Keys = map[string]keyEntry{
+					"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, Unrestricted: true},
+				}
+				return c
+			},
+			id:  unrestrictedTier1(),
+			why: "unrestricted is the inference scope; an inference-only key must not bypass the mcp scope",
 		},
 		{
 			name: "key is gone from the table",
@@ -68,7 +80,7 @@ func TestAuthedMcpDeclines(t *testing.T) {
 			config: func() PluginConfig {
 				c := authedMcpConfig()
 				c.LocalAuth.Keys = map[string]keyEntry{
-					"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, Unrestricted: true, Exp: &expired},
+					"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, McpUnrestricted: true, Exp: &expired},
 				}
 				return c
 			},
@@ -118,6 +130,59 @@ func TestAuthedMcpDeclines(t *testing.T) {
 	}
 }
 
+// The two route families read two different bits on the same entry. An
+// inference-only key keeps its model-route skip and pays a round trip on MCP;
+// an mcp-only key is the mirror image. Reading one bit for both families would
+// let whichever scope a key lacks ride the skip granted for the other.
+func TestAuthedMcpAndModelRoutesReadDifferentBits(t *testing.T) {
+	// One key entry carrying only the mcp bit, seen under each family's policy.
+	mcpBit := authedMcpConfig()
+	mcpBitOnAModelRoute := authedMcpConfig()
+	mcpBitOnAModelRoute.AccessPolicy = accessPolicyAuthed
+
+	// One key entry carrying only the inference bit, likewise.
+	modelBit := authedMcpConfig()
+	modelBit.LocalAuth.Keys = map[string]keyEntry{
+		"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, Unrestricted: true},
+	}
+	modelBitOnAnMcpRoute := modelBit
+	modelBit.AccessPolicy = accessPolicyAuthed
+
+	if _, ok := localSkipConsumer(mcpBit, unrestrictedTier1(), "", markerNow()); !ok {
+		t.Error("an mcp_unrestricted key did not skip on an authed_mcp route")
+	}
+	if _, ok := localSkipConsumer(mcpBitOnAModelRoute, unrestrictedTier1(), "my-org/qwen3-8b", markerNow()); ok {
+		t.Error("an mcp_unrestricted key skipped a model route on the strength of the mcp bit")
+	}
+	if _, ok := localSkipConsumer(modelBit, unrestrictedTier1(), "my-org/qwen3-8b", markerNow()); !ok {
+		t.Error("an unrestricted key did not skip on an authed model route")
+	}
+	if _, ok := localSkipConsumer(modelBitOnAnMcpRoute, unrestrictedTier1(), "", markerNow()); ok {
+		t.Error("an inference-only key skipped an authed_mcp route on the strength of the model bit")
+	}
+}
+
+// A refs identity is named by a marker or a cache hit, both of which can land
+// on an MCP route's skip decision. The mcp bit therefore has to be readable
+// from refs as well, or a deployment with GATEWAY_AUTH_ALLOW_CUSTOM_KEYS off
+// would lose the skip entirely.
+func TestAuthedMcpReadsTheFlagFromRefs(t *testing.T) {
+	config := authedMcpConfig()
+	config.LocalAuth.Refs = map[string]refEntry{"58": {McpUnrestricted: true}}
+	id := identity{State: identityResolved, Source: sourceCache,
+		Ref: "58", Consumer: "custom-consumer.gpustack-9"}
+
+	consumer, ok := localSkipConsumer(config, id, "", markerNow())
+	if !ok || consumer != "custom-consumer.gpustack-9" {
+		t.Errorf("ok=%v consumer=%q; an mcp_unrestricted refs identity must skip and replay its consumer", ok, consumer)
+	}
+
+	config.LocalAuth.Refs = map[string]refEntry{"58": {Unrestricted: true}}
+	if _, ok := localSkipConsumer(config, id, "", markerNow()); ok {
+		t.Error("an inference-only refs entry skipped an authed_mcp route")
+	}
+}
+
 // The policy arrives the way every route policy does: on a rule. The global
 // block still drops a bare access_policy, and a rule declaring authed_mcp
 // parses to the constant the skip switch reads.
@@ -140,5 +205,125 @@ func TestAuthedMcpPolicyFromRule(t *testing.T) {
 	}
 	if rule.AccessPolicy != accessPolicyAuthedMcp {
 		t.Fatalf("rule policy = %q, want %q", rule.AccessPolicy, accessPolicyAuthedMcp)
+	}
+}
+
+// The hub has no server id, so its policy family is selected by path. An
+// explicit rule or a flattened list still wins, exactly as on a provider
+// route.
+func TestHubPathResolvesToAuthedMcp(t *testing.T) {
+	cases := []struct {
+		name      string
+		config    func() PluginConfig
+		routeName string
+		path      string
+		want      string
+	}{
+		{
+			name:      "hub path",
+			config:    authedMcpConfig,
+			routeName: "gpustack/mcp-server-hub",
+			path:      "/mcp",
+			want:      accessPolicyAuthedMcp,
+		},
+		{
+			name:      "hub path with a query",
+			config:    authedMcpConfig,
+			routeName: "gpustack/mcp-server-hub",
+			path:      "/mcp?protocol=2025-03-26",
+			want:      accessPolicyAuthedMcp,
+		},
+		{
+			name:      "hub path with a trailing slash",
+			config:    authedMcpConfig,
+			routeName: "gpustack/mcp-server-hub",
+			path:      "/mcp/",
+			want:      accessPolicyAuthedMcp,
+		},
+		{
+			name: "a provider path is not the hub",
+			config: func() PluginConfig {
+				c := authedMcpConfig()
+				c.AccessPolicy = ""
+				return c
+			},
+			routeName: "gpustack/mcp-server-99",
+			path:      "/mcp/default/weather",
+			want:      "",
+		},
+		{
+			name: "an explicit rule policy wins",
+			config: func() PluginConfig {
+				c := authedMcpConfig()
+				c.AccessPolicy = accessPolicyPublic
+				return c
+			},
+			routeName: "gpustack/mcp-server-hub",
+			path:      "/mcp",
+			want:      accessPolicyPublic,
+		},
+		{
+			name: "a flattened list policy wins",
+			config: func() PluginConfig {
+				c := authedMcpConfig()
+				c.AccessPolicy = ""
+				c.PublicMcpServers = map[string]struct{}{"hub": {}}
+				return c
+			},
+			routeName: "gpustack/mcp-server-hub",
+			path:      "/mcp",
+			want:      accessPolicyPublic,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveAccessPolicy(tc.config(), tc.routeName, tc.path); got != tc.want {
+				t.Errorf("resolveAccessPolicy(%q, %q) = %q, want %q", tc.routeName, tc.path, got, tc.want)
+			}
+		})
+	}
+}
+
+// The hub's local skip reads the mcp bit, never the inference bit: the hub
+// authorizes the caller's scope alone, and an inference-only key must still
+// reach /token-auth.
+func TestHubSkipUsesTheMcpBit(t *testing.T) {
+	hub := authedMcpConfig()
+	hub.AccessPolicy = resolveAccessPolicy(hub, "gpustack/mcp-server-hub", "/mcp")
+	if hub.AccessPolicy != accessPolicyAuthedMcp {
+		t.Fatalf("hub policy = %q, want %q", hub.AccessPolicy, accessPolicyAuthedMcp)
+	}
+	if _, ok := localSkipConsumer(hub, unrestrictedTier1(), "", markerNow()); !ok {
+		t.Error("an mcp_unrestricted key did not skip the hub's authorization call")
+	}
+
+	hub.LocalAuth.Keys = map[string]keyEntry{
+		"3192253c1f4a9b7e": {Digest: vectorDigest, UserID: 7, Unrestricted: true},
+	}
+	if _, ok := localSkipConsumer(hub, unrestrictedTier1(), "", markerNow()); ok {
+		t.Error("an inference-only key skipped the hub's authorization call")
+	}
+}
+
+func TestIsMcpHubPath(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"/mcp", true},
+		{"/mcp/", true},
+		{"/mcp?x=1", true},
+		{"/mcp/default/weather", false},
+		{"/mcp/default", false},
+		{"/mcpp", false},
+		{"/mcp-hub", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.path, func(t *testing.T) {
+			if got := isMcpHubPath(tc.path); got != tc.want {
+				t.Errorf("isMcpHubPath(%q) = %v, want %v", tc.path, got, tc.want)
+			}
+		})
 	}
 }

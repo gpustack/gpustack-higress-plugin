@@ -1,0 +1,195 @@
+# gpustack-mcp-provider
+
+The gateway half of GPUStack MCP server management. The control plane owns the
+policy and renders it into this plugin's CR; the plugin executes it on the
+request path and holds no policy data of its own.
+
+Three jobs, in order:
+
+1. **Tool-level policy** on `tools/call`: `enabled` plus the tool's
+   `policy` decide whether the caller may invoke the tool.
+2. **Upstream credential injection**: the platform-stored bearer, basic or
+   header credential replaces the caller's GPUStack credential.
+3. **`tools/list` filtering**: a provider's tool list is narrowed to what this
+   caller may use.
+
+It replaces the earlier `gpustack-mcp-header-transformer`, which could only
+inject the credential: tool policy needs the request body's `params.name`, so
+the credential and the verdict have to live in one plugin. A denied request
+never carries the upstream credential.
+
+## Position in the filter chain
+
+```text
+phase: UNSPECIFIED_PHASE
+priority: 115
+```
+
+UNSPECIFIED runs after AUTHN/AUTHZ, so `gpustack-ext-auth` (360) and
+`gpustack-generic-proxy-router` (900) have already authenticated the caller
+and, for a hub `tools/call`, rewritten the path to the provider route. Within
+UNSPECIFIED the request chain runs in descending priority: token-usage (400)
+→ mcp-provider (115) → ai-proxy (100). The credential is therefore in place
+before ai-proxy forwards the request. The response chain is the reverse:
+ai-proxy (100) → mcp-provider (115) → token-usage (400), so the usage plugin
+sees the request the provider answered.
+
+**Body copies.** An MCP `tools/call` body is buffered once by this plugin (up
+to `maxBodyBytes`, default 10 MiB), in addition to the router's copy and
+token-usage's MCP copy. That is three copies per worker VM, each under its own
+cap. A follow-up can publish method and tool from the router's filter state so
+the downstream plugins need not re-read the body; until then, budget for all
+three as described in AGENTS.md.
+
+## CR shape
+
+The control plane renders one WasmPlugin per gateway. `defaultConfigDisable`
+keeps it off every route without a match rule, and each MCP server ingress
+gets a rule carrying its own auth and tool table:
+
+```yaml
+apiVersion: extensions.higress.io/v1alpha1
+kind: WasmPlugin
+metadata:
+  name: gpustack-mcp-provider
+spec:
+  defaultConfigDisable: true
+  failStrategy: FAIL_CLOSE
+  phase: UNSPECIFIED_PHASE
+  priority: 115
+  defaultConfig:
+    route_match_regexes: ["^gpustack/mcp-server-"]
+  matchRules:
+    - ingress:
+        - gpustack/mcp-server-7
+      config:
+        auth:
+          type: bearer
+          token: "<stored upstream token>"
+        tools:
+          - name: weather
+            enabled: true
+            policy: authed
+          - name: admin
+            enabled: true
+            policy: allowed_principals
+            users: [7, 9]
+```
+
+`route_match_regexes` is the safety gate: the plugin acts only when Envoy's
+`route_name` matches one of the patterns. Empty matches nothing, so a missing
+or malformed config leaves the plugin inert. The MCP server id is recovered
+from the route name (`mcp-server-<id>`), which is a naming contract with the
+control plane.
+
+## Fields
+
+| Field | Meaning |
+| --- | --- |
+| `route_match_regexes` | Route names this plugin owns. Not anchored implicitly; write `^`. |
+| `maxBodyBytes` | Cap on the buffered request body read for the JSON-RPC method and tool name. Default 10 MiB. A larger body is rejected before the plugin runs. |
+| `auth.type` | `none`, `bearer`, `basic` or `headers`. An unknown type injects nothing. |
+| `auth.token` | Bearer token, sent as `Authorization: Bearer <token>`. |
+| `auth.username`, `auth.password` | Basic credential, sent as `Authorization: Basic base64(user:pass)`. An empty username is valid if the field is present. |
+| `auth.headers` | Header name to value, each set on the request. |
+| `tools[].name` | The upstream tool name, as the provider knows it. Required; duplicates are rejected. |
+| `tools[].enabled` | The control plane's enable switch. Absent means false: a new tool is not callable until approved. |
+| `tools[].policy` | `public` (anyone), `authed` (any authenticated caller, also the default when absent) or `allowed_principals` (only a user in `users`). An unknown policy is denied. |
+| `tools[].users` | Expanded user ids for `allowed_principals`. The server resolves groups and orgs into this list; the plugin never expands them. |
+
+## Tool policy
+
+The caller is the consumer `gpustack-ext-auth` already stamped:
+`<access_key>.gpustack-<user_id>`, or the bare `gpustack-<user_id>` when the
+caller has no access key. `none` is the anonymous consumer a public route
+produces. There is no separate user-id header on the wire today, so the
+consumer is the identity contract.
+
+| Tool state | Anonymous | Authenticated | Granted user |
+| --- | --- | --- | --- |
+| not in the CR, or `enabled: false` | denied | denied | denied |
+| `policy: public` | allowed | allowed | allowed |
+| `policy: authed` (or absent) | denied | allowed | allowed |
+| `policy: allowed_principals` | denied | denied | allowed |
+| unknown policy | denied | denied | denied |
+
+A denied `tools/call` is answered locally with HTTP 403 and a JSON-RPC error
+(`-32001`, `tool not allowed`) carrying the request id when the body had one.
+It never reaches the provider and never carries the upstream credential.
+
+## Credential injection
+
+The caller's `authorization`, `x-api-key` and `cookie` are stripped first, in
+every auth mode including `none`; then the configured upstream credential is
+added. Order matters: an auth of `none` must not forward the caller's
+GPUStack key to an external MCP server, and a `headers` auth naming
+`authorization` must replace the caller's value rather than coexist with it.
+
+Credentials come only from the CR. Nothing is built in, and an unknown auth
+type injects nothing: the upstream answers 401 rather than receiving a secret
+it was never meant to see.
+
+## tools/list filtering
+
+When the request body's method is `tools/list`, the plugin removes
+`accept-encoding` so the response is readable, buffers the response, and
+filters `result.tools` down to the tools the caller may use. Kept tools keep
+their raw bytes (schema included) and every other field is preserved. Both a
+JSON body and a `text/event-stream` body are filtered; for SSE, each event's
+data payload is rewritten and the event's other lines are kept.
+
+A response the plugin can read but cannot parse is forwarded unchanged. This
+is fail-open: a malformed `tools/list` is not a privilege escalation, since
+the call itself is still gated by the tool policy above.
+
+Filtering is armed by the **POST** body's `tools/list` method. MCP Streamable
+HTTP also lets the server deliver the JSON-RPC response on the standalone GET
+event stream (the POST then returns 202 with no body); a `tools/list` result
+that arrives there is **not filtered** by this build. Invocation is still gated
+by the tool policy, so this is disclosure of names and schemas, not an
+escalation. Filtering `result.tools` payloads in SSE events on owned routes is
+a follow-up.
+
+The 4 MiB response cap is an Envoy encoder buffer limit, not a passthrough
+switch: a response past it is not filtered, and the stream may fail with a
+500/reset instead of reaching the client unfiltered. Keep tool catalogs below
+it.
+
+## Metrics headers
+
+On every route the plugin owns, it drops any client-supplied copy and writes:
+
+| Header | Value |
+| --- | --- |
+| `x-gpustack-mcp-server` | The MCP server id, recovered from the route name. |
+| `x-gpustack-mcp-tool` | The tool name as the caller sent it (`tools/call` only). |
+| `x-gpustack-mcp-decision` | `allowed` or `denied` (`tools/call` only). |
+
+These are for the access log and `ai-statistics`. They are request headers, so
+the edge transformer is responsible for stripping them on routes this plugin
+does not own, and for removing them before the request leaves the gateway if
+the upstream should not see them.
+
+## Failure behaviour
+
+The plugin never blocks a request it cannot understand: an invalid JSON body
+is forwarded with the upstream credential applied, exactly as a pre-policy MCP
+route was. Everything the plugin can read but cannot attribute to a tool is
+denied instead, with a local JSON-RPC error and no upstream credential:
+
+- a JSON-RPC batch, or an object with no method (400, `-32600`; MCP's
+  Streamable HTTP transport does not batch, but a provider may still accept
+  one);
+- a body with a duplicate object key at any depth (400, `-32600`). gjson reads
+  the first value and a provider's JSON parser reads the last, so deciding the
+  policy on one and letting the provider act on the other is a bypass;
+- a compressed or otherwise unreadable body (415; the wrapper hands a plugin
+  no compressed body, so the tool name cannot be evaluated);
+- a non-JSON body (415).
+
+On every owned route the caller's credential is stripped in the header phase,
+before any body decision, so a request whose body the plugin cannot read never
+travels with the caller's GPUStack key.
+
+`failStrategy: FAIL_CLOSE` is recommended in the CR, so a plugin fault does not
+turn into an unauthenticated passthrough.

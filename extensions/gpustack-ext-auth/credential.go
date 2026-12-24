@@ -265,6 +265,18 @@ type keyEntry struct {
 	// turn every unrecognised key into an unrestricted one.
 	Unrestricted bool `json:"unrestricted"`
 
+	// McpUnrestricted is the MCP twin of Unrestricted: the key's scope admits
+	// MCP (or ALL) and it names no allowed_model_names. It is a separate bit
+	// because the two scopes are not the same permission: an inference-only
+	// key is unrestricted for model routes and must still be asked about on
+	// an MCP route. Read only by the authed_mcp skip -- see
+	// authedMcpSkipEligible.
+	//
+	// Absent means false, so a server that predates the field sends every
+	// authed MCP request to /token-auth: the same fail-open-to-the-server
+	// direction as Unrestricted, and never a wider skip.
+	McpUnrestricted bool `json:"mcp_unrestricted"`
+
 	// Priority is the inference request priority GPustack assigned to this
 	// key, nil when none is configured. Published for ai-proxy to translate
 	// into the backend's scheduling input (gpustack/gpustack#6739); the
@@ -301,6 +313,10 @@ type refEntry struct {
 	// resolved identities that may skip an authed route's authorization call,
 	// so the flag has to be readable from this table too.
 	Unrestricted bool `json:"unrestricted"`
+	// McpUnrestricted carries the same meaning as on keyEntry. Read by the
+	// authed_mcp skip for the same reason as Unrestricted: a marker or cache
+	// hit may name the caller on an MCP route.
+	McpUnrestricted bool `json:"mcp_unrestricted"`
 	// Priority carries the same meaning as on keyEntry. A refs identity is
 	// only ever named by a marker or a cache hit, and both of those are
 	// resolved identities whose priority ai-proxy must be able to learn, so
