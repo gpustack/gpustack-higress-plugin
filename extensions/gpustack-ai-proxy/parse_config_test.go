@@ -36,6 +36,20 @@ func TestParseGlobalAndOverrideConfig(t *testing.T) {
 			require.Error(t, err)
 		})
 
+		// GPUStack-local (gpustack/gpustack#6847): the deny sentinel rides the
+		// provider config next to modelMapping; absent keeps the deny off.
+		t.Run("parse_model_deny_sentinel", func(t *testing.T) {
+			var c config.PluginConfig
+			err := ParseGlobalConfigForTest(gjson.Parse(`{"provider":{"type":"openai","apiTokens":["x"],"modelMapping":{"gpt-4o":"gpt-4o","*":"not-found-model"},"modelDenySentinel":"not-found-model"}}`), &c)
+			require.NoError(t, err)
+			require.Equal(t, "not-found-model", c.GetProviderConfig().GetModelDenySentinel())
+
+			var unset config.PluginConfig
+			err = ParseGlobalConfigForTest(gjson.Parse(`{"provider":{"type":"openai","apiTokens":["x"]}}`), &unset)
+			require.NoError(t, err)
+			require.Equal(t, "", unset.GetProviderConfig().GetModelDenySentinel())
+		})
+
 		t.Run("parse_override_switches_active_provider", func(t *testing.T) {
 			globalJSON := `{"providers":[
 				{"id":"p1","type":"generic","genericHost":"http://127.0.0.1:8080","apiTokens":["t"]},
