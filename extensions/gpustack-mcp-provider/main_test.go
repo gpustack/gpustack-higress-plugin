@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -193,11 +194,75 @@ func TestBatchRequestIsDenied(t *testing.T) {
 			t.Fatalf("request body action = %v; want Pause", a)
 		}
 		response := host.GetLocalResponse()
-		if response == nil || response.StatusCode != 403 {
-			t.Fatalf("local response = %+v; want 403", response)
+		if response == nil || response.StatusCode != 400 {
+			t.Fatalf("local response = %+v; want 400", response)
 		}
 		mustNotHaveHeader(t, host.GetRequestHeaders(), "authorization")
 	})
+}
+
+// A duplicate object key is a parser differential: gjson would read the first
+// value while the provider reads the last, so the body is refused before any
+// tool policy is evaluated.
+func TestDuplicateKeysAreDenied(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		bodies := []string{
+			`{"jsonrpc":"2.0","id":1,"method":"ping","method":"tools/call","params":{"name":"secret"}}`,
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup","name":"secret"}}`,
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup"},"params":{"name":"secret"}}`,
+		}
+		for i, body := range bodies {
+			t.Run(fmt.Sprintf("body %d", i), func(t *testing.T) {
+				host := newHost(t, hostConfigJSON)
+				host.CallOnHttpRequestHeaders([][2]string{
+					{":authority", "gateway"},
+					{":method", "POST"},
+					{":path", "/mcp/default/weather"},
+					{"content-type", "application/json"},
+					{"authorization", "Bearer gpustack_client"},
+					{"x-mse-consumer", "key.gpustack-7"},
+				})
+				if a := host.CallOnHttpRequestBody([]byte(body)); a != types.ActionPause {
+					t.Fatalf("request body action = %v; want Pause", a)
+				}
+				response := host.GetLocalResponse()
+				if response == nil || response.StatusCode != 400 {
+					t.Fatalf("local response = %+v; want 400", response)
+				}
+				if !strings.Contains(string(response.Data), "duplicate object keys") {
+					t.Errorf("denial body = %q", response.Data)
+				}
+				mustNotHaveHeader(t, host.GetRequestHeaders(), "authorization")
+			})
+		}
+	})
+}
+
+func TestHasDuplicateKeys(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{"no duplicates", `{"a":1,"b":{"c":2,"d":3}}`, false},
+		{"duplicate top level", `{"a":1,"a":2}`, true},
+		{"duplicate nested", `{"a":{"b":1,"b":2}}`, true},
+		{"duplicate in array element", `[{"a":1,"a":2}]`, true},
+		{"same key in sibling objects", `{"a":{"x":1},"b":{"x":2}}`, false},
+		{"array of objects with the same key", `[{"a":1},{"a":2}]`, false},
+		{"string value equals a key", `{"a":"a","b":"b"}`, false},
+		{"escaped duplicate", `{"a":1,"\u0061":2}`, true},
+		{"duplicate method", `{"method":"ping","method":"tools/call"}`, true},
+		{"invalid json", `{not json}`, false},
+		{"empty", ``, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasDuplicateKeys([]byte(tc.body)); got != tc.want {
+				t.Errorf("hasDuplicateKeys(%q) = %v, want %v", tc.body, got, tc.want)
+			}
+		})
+	}
 }
 
 // A compressed body never reaches the body callback: the wrapper disables

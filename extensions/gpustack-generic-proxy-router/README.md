@@ -267,6 +267,10 @@ The namespace splits on the first `___`: the provider slug is a DNS label and
 cannot contain it, while an upstream tool name can. The rewrite edits only
 `params.name`; `arguments` and every other field are preserved.
 
+A body with duplicate object keys is refused downstream by `gpustack-mcp-provider`,
+so rewriting the first `params.name` cannot be used to smuggle a second one past
+the tool policy.
+
 The provider path prefix is fixed to the default org, matching the ingress
 GPUStack renders. The hub request's query string is carried over.
 

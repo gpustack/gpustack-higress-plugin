@@ -15,9 +15,11 @@
 package main
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -59,6 +61,7 @@ const (
 	anonymousConsumer = "none"
 
 	detailToolDenied      = "gpustack-mcp-provider.tool_denied"
+	detailInvalidRequest  = "gpustack-mcp-provider.invalid_request"
 	detailUnsupportedBody = "gpustack-mcp-provider.unsupported_body"
 
 	mcpServerIngressPrefix = "mcp-server-"
@@ -291,7 +294,6 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	stripClientCredentials()
 
 	contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
-	encoding, _ := proxywasm.GetHttpRequestHeader("content-encoding")
 	if !ctx.HasRequestBody() {
 		// No body to read: a GET event stream. The credential is applied now
 		// and no tool verdict is possible.
@@ -299,14 +301,13 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		ctx.DontReadRequestBody()
 		return types.ActionContinue
 	}
-	if baseMediaType(contentType) != "application/json" || ctx.IsBinaryRequestBody() ||
-		(encoding != "" && !strings.EqualFold(encoding, "identity")) {
+	if baseMediaType(contentType) != "application/json" || ctx.IsBinaryRequestBody() {
 		// A body this plugin cannot read as JSON-RPC cannot be evaluated
 		// against the tool policy. Deny it rather than forward a credential
-		// past an unevaluated policy. This covers a compressed JSON body
-		// (the wrapper hands a plugin no compressed body), a non-JSON content
-		// type, and a non-identity content-encoding the wrapper would have
-		// buffered but this plugin cannot decompress.
+		// past an unevaluated policy. The wrapper treats any non-empty
+		// content-encoding as a binary body and never hands it to the plugin,
+		// so this covers a compressed JSON body and a non-JSON content type
+		// alike.
 		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "denied")
 		sendJSONRPCError(http.StatusUnsupportedMediaType, detailUnsupportedBody,
 			-32600, "unsupported request body", nil)
@@ -323,6 +324,20 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 
 func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte) types.Action {
 	caller, _ := ctx.GetContext(ctxKeyMcpCaller).(mcpCaller)
+
+	// A duplicate object key is a parser differential: gjson reads the first
+	// value, while the provider's JSON parser (Python, JavaScript, Go's
+	// encoding/json) reads the last. Deciding the tool policy on the first and
+	// letting the provider act on the second is a complete bypass, so the
+	// body is refused before any policy evaluation. Legitimate MCP clients do
+	// not send duplicate keys.
+	if hasDuplicateKeys(body) {
+		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "denied")
+		sendJSONRPCError(http.StatusBadRequest, detailInvalidRequest,
+			-32600, "duplicate object keys are not supported", body)
+		return types.ActionPause
+	}
+
 	method, tool, isMessage := readRPCRequest(body)
 
 	if isMessage && method == "" {
@@ -333,7 +348,8 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 		// accept one; an unevaluated batch is exactly the bypass this
 		// plugin exists to close.
 		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "denied")
-		sendToolDenied(body)
+		sendJSONRPCError(http.StatusBadRequest, detailInvalidRequest,
+			-32600, "batch requests are not supported", body)
 		return types.ActionPause
 	}
 	if isMessage && method == "tools/call" {
@@ -376,6 +392,77 @@ func readRPCRequest(body []byte) (method, tool string, isMessage bool) {
 		return "", "", false
 	}
 	return gjson.GetBytes(body, "method").String(), gjson.GetBytes(body, "params.name").String(), true
+}
+
+// hasDuplicateKeys reports whether a JSON document repeats an object key at
+// any depth. It walks encoding/json's token stream and keeps one key set per
+// open object, so a repeated key is caught even when the two values have
+// different types, and even inside an array element. Invalid JSON returns
+// false: the caller's existing fail-open path handles bodies it cannot parse.
+//
+// The token stream is what makes this reliable. Decoding into a map would
+// already have applied Go's last-key-wins rule and lost the duplicate, which
+// is the same ambiguity this function exists to refuse.
+func hasDuplicateKeys(body []byte) bool {
+	type frame struct {
+		keys      map[string]struct{}
+		expectKey bool
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	var stack []*frame
+	for {
+		token, err := decoder.Token()
+		if err == io.EOF {
+			return false
+		}
+		if err != nil {
+			return false
+		}
+		switch token.(type) {
+		case json.Delim:
+			switch token {
+			case json.Delim('{'):
+				stack = append(stack, &frame{keys: make(map[string]struct{}), expectKey: true})
+			case json.Delim('}'):
+				if len(stack) == 0 {
+					return false
+				}
+				stack = stack[:len(stack)-1]
+				if len(stack) > 0 {
+					stack[len(stack)-1].expectKey = true
+				}
+			case json.Delim('['):
+				stack = append(stack, &frame{})
+			case json.Delim(']'):
+				if len(stack) == 0 {
+					return false
+				}
+				stack = stack[:len(stack)-1]
+				if len(stack) > 0 {
+					stack[len(stack)-1].expectKey = true
+				}
+			}
+		case string:
+			if len(stack) == 0 {
+				continue
+			}
+			top := stack[len(stack)-1]
+			if top.keys != nil && top.expectKey {
+				if _, dup := top.keys[token.(string)]; dup {
+					return true
+				}
+				top.keys[token.(string)] = struct{}{}
+				top.expectKey = false
+			} else {
+				top.expectKey = true
+			}
+		default:
+			if len(stack) > 0 {
+				stack[len(stack)-1].expectKey = true
+			}
+		}
+	}
 }
 
 // applyUpstreamAuth strips the caller's credential and adds the configured
@@ -440,7 +527,7 @@ func sendJSONRPCError(status uint32, detail string, code int, message string, bo
 	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		encoded = []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"internal error"}}`)
+		encoded = []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":null,"error":{"code":%d,"message":%q}}`, code, message))
 	}
 	_ = proxywasm.SendHttpResponseWithDetail(
 		status,

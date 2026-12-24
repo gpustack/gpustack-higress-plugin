@@ -177,8 +177,12 @@ is forwarded with the upstream credential applied, exactly as a pre-policy MCP
 route was. Everything the plugin can read but cannot attribute to a tool is
 denied instead, with a local JSON-RPC error and no upstream credential:
 
-- a JSON-RPC batch, or an object with no method (403; MCP's Streamable HTTP
-  transport does not batch, but a provider may still accept one);
+- a JSON-RPC batch, or an object with no method (400, `-32600`; MCP's
+  Streamable HTTP transport does not batch, but a provider may still accept
+  one);
+- a body with a duplicate object key at any depth (400, `-32600`). gjson reads
+  the first value and a provider's JSON parser reads the last, so deciding the
+  policy on one and letting the provider act on the other is a bypass;
 - a compressed or otherwise unreadable body (415; the wrapper hands a plugin
   no compressed body, so the tool name cannot be evaluated);
 - a non-JSON body (415).
