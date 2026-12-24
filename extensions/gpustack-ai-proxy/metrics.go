@@ -1,6 +1,7 @@
 // GPUStack-local file: no upstream counterpart in the Higress ai-proxy plugin.
-// Minimal Envoy counter plumbing, currently used only by the tool/tool_calls
-// pairing check. See gpustack/gpustack#6210.
+// Minimal Envoy counter plumbing, used by the tool/tool_calls pairing check
+// (gpustack/gpustack#6210) and the modelMapping deny sentinel
+// (gpustack/gpustack#6847).
 
 package main
 
@@ -18,6 +19,11 @@ const (
 	// but forwarded" counter because there is no such mode: toolCallValidation
 	// is off or strict, so every violation the walk sees becomes a 400.
 	metricNameToolCallPairingRejected = "gpustack_ai_proxy_tool_call_pairing_rejected_total"
+
+	// metricNameModelDenied counts requests denied by the modelMapping deny
+	// sentinel. Like the pairing counter there is no "detected but forwarded"
+	// mode: a sentinel match is always a local 404.
+	metricNameModelDenied = "gpustack_ai_proxy_model_denied_total"
 
 	// metricNoneLabel keeps a stat name well-formed when a label value is
 	// unavailable (no route name on a direct-response path, no consumer on an
@@ -133,5 +139,20 @@ func emitToolCallPairingRejected(rule toolPairingRule) {
 		metricNoneLabel,
 		metricNameToolCallPairingRejected,
 		[2]string{"rule", string(rule)},
+	))
+}
+
+// emitModelDenied records one sentinel deny. The label discipline is the same
+// as emitToolCallPairingRejected: route_name / cluster_name are bounded by the
+// Envoy route table; the request-controlled model and consumer go on the WARN
+// log line, never into the stat name. No extra label -- the route and cluster
+// already identify which provider's sentinel fired.
+func emitModelDenied() {
+	incrCounter(aiStatName(
+		readEnvoyProperty("route_name"),
+		readEnvoyProperty("cluster_name"),
+		metricNoneLabel,
+		metricNoneLabel,
+		metricNameModelDenied,
 	))
 }

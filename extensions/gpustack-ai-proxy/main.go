@@ -413,6 +413,17 @@ func onHttpRequestBody(ctx wrapper.HttpContext, pluginConfig config.PluginConfig
 		body = newBody
 		action, err := handler.OnRequestBody(ctx, apiName, body)
 		if err == nil {
+			// GPUStack-local (gpustack/gpustack#6847 phase 2): the mapping deny
+			// check sits here, after every provider transform succeeded, so the
+			// final model it reads is the authoritative post-mapping name from
+			// any of the three mapping sites -- and before anything is forwarded
+			// upstream. `body` is still the pre-transform body, so the reply
+			// names the model the client sent, not the sentinel. A deny sends
+			// the local 404 itself; ActionPause is the flush discipline (see
+			// enforceModelDeny / model_deny.go).
+			if enforceModelDeny(ctx, pluginConfig, body) {
+				return types.ActionPause
+			}
 			return action
 		}
 		log.Errorf("[onHttpRequestBody] failed to process request body, apiName=%s, err=%v", apiName, err)

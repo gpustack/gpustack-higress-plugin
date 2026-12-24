@@ -463,6 +463,12 @@ type ProviderConfig struct {
 	// @Title zh-CN 模型名称映射表
 	// @Description zh-CN 用于将请求中的模型名称映射为目标AI服务商支持的模型名称。支持通过“*”来配置全局映射
 	modelMapping map[string]string `required:"false" yaml:"modelMapping" json:"modelMapping"`
+	// GPUStack-local: when the mapped (final) model name equals this sentinel,
+	// the request is denied with a local 404 instead of being forwarded to the
+	// provider. Written by the server as the wildcard target of modelMapping
+	// for external providers whose declared models are the exact entries;
+	// unset (the default) keeps the deny off entirely. See model_deny.go.
+	modelDenySentinel string `required:"false" yaml:"modelDenySentinel" json:"modelDenySentinel"`
 	// @Title zh-CN 对外接口协议
 	// @Description zh-CN 通过本插件对外提供的AI服务接口协议。默认值为“openai”，即OpenAI的接口协议。如需保留原有接口协议，可配置为“original"
 	protocol string `required:"false" yaml:"protocol" json:"protocol"`
@@ -672,6 +678,7 @@ func (c *ProviderConfig) FromJson(json gjson.Result) {
 	for k, v := range json.Get("modelMapping").Map() {
 		c.modelMapping[k] = v.String()
 	}
+	c.modelDenySentinel = json.Get("modelDenySentinel").String()
 	c.protocol = json.Get("protocol").String()
 	if c.protocol == "" {
 		c.protocol = protocolOpenAI
@@ -1038,6 +1045,12 @@ func (c *ProviderConfig) GetPromoteThinkingOnEmpty() bool {
 // provider takes no priority.
 func (c *ProviderConfig) GetRequestPriorityDirection() PriorityDirection {
 	return c.requestPriorityDirection()
+}
+
+// GetModelDenySentinel is the configured deny sentinel, "" when the deny is
+// off (the default; self-hosted entries never set it).
+func (c *ProviderConfig) GetModelDenySentinel() string {
+	return c.modelDenySentinel
 }
 
 // GetRequestPriorityWarning is non-empty when the configured requestPriority
@@ -1599,6 +1612,16 @@ func stripClaudeInternalMessageFields(body []byte, preserveMessageReasoningConte
 func HasQueuedLocalReply(ctx wrapper.HttpContext) bool {
 	v, _ := ctx.GetContext(ctxKeyQueuedLocalReply).(bool)
 	return v
+}
+
+// GetFinalRequestModel returns the model name after the provider's model
+// mapping has run, "" when no mapping recorded one (protocol original, a
+// bodyless request, or a transform that bypasses the mapping sites). Every
+// mapping site -- mapModel, defaultTransformRequestBody and its multipart
+// sibling -- records the result here, so this is the one name the deny check
+// in main.go compares against the sentinel.
+func GetFinalRequestModel(ctx wrapper.HttpContext) string {
+	return ctx.GetStringContext(ctxKeyFinalRequestModel, "")
 }
 
 func (c *ProviderConfig) handleRequestHeaders(provider Provider, ctx wrapper.HttpContext, apiName ApiName) {
