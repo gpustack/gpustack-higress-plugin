@@ -1614,12 +1614,14 @@ func HasQueuedLocalReply(ctx wrapper.HttpContext) bool {
 	return v
 }
 
-// GetFinalRequestModel returns the model name after the provider's model
-// mapping has run, "" when no mapping recorded one (protocol original, a
-// bodyless request, or a transform that bypasses the mapping sites). Every
-// mapping site -- mapModel, defaultTransformRequestBody and its multipart
-// sibling -- records the result here, so this is the one name the deny check
-// in main.go compares against the sentinel.
+// GetFinalRequestModel returns the model name the provider recorded as final,
+// "" when none was recorded (protocol original, a bodyless request, or a
+// transform that bypasses the mapping sites). Every mapping site -- mapModel,
+// defaultTransformRequestBody and its multipart sibling -- records the
+// post-mapping result here, so this is the one name the deny check in main.go
+// compares against the sentinel. Exception: deepl records the RAW request
+// model (it never applies modelMapping), so a sentinel on a deepl entry only
+// fires on a literal sentinel-name request -- see README divergence 17.
 func GetFinalRequestModel(ctx wrapper.HttpContext) string {
 	return ctx.GetStringContext(ctxKeyFinalRequestModel, "")
 }

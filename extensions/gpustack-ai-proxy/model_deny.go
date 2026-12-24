@@ -52,8 +52,10 @@ func modelDenyDecision(sentinel, finalModel string) bool {
 // the CLIENT-requested model -- never the sentinel, which is an internal
 // mapping artifact the caller must not see. Built with sjson so a model name
 // carrying quotes or backslashes is escaped rather than hand-formatted into
-// the JSON (same shape as toolPairingErrorBody). A bodyless-model request that
-// the wildcard still mapped to the sentinel gets the unnamed wording.
+// the JSON (same shape as toolPairingErrorBody). A request whose model member
+// is not `model` -- a bodyless-model request the wildcard still mapped to the
+// sentinel, or a multipart / kling `model_name` request -- gets the unnamed
+// wording, since gjson reads `model` here.
 func modelDenyErrorBody(requestedModel string) []byte {
 	message := fmt.Sprintf("The model `%s` does not exist or you do not have access to it.", requestedModel)
 	if requestedModel == "" {
@@ -75,10 +77,14 @@ func modelDenyErrorBody(requestedModel string) []byte {
 // the filter chain with types.ActionPause).
 //
 // It runs AFTER the provider's OnRequestBody succeeded, so the final model is
-// the authoritative post-mapping name from any of the three mapping sites
-// (mapModel, defaultTransformRequestBody, its multipart sibling). The requested
-// name for the message comes from the pre-transform body -- what the client
-// sent, before the mapping replaced it.
+// the name the provider recorded -- the post-mapping name for every type that
+// applies modelMapping, via any of the three mapping sites (mapModel,
+// defaultTransformRequestBody, its multipart sibling); deepl records the raw
+// unmapped name, the documented exception (README divergence 17). The requested
+// name for the message comes from the body as it entered the provider
+// transform: customSettings and stream-options normalization already ran, so
+// an operator's customSettings model override is what gets named -- never the
+// sentinel the mapping produced.
 //
 // Ordering note, same as enforceToolCallPairing: everything that can wait runs
 // after SendHttpResponseWithDetail; the one host call before it is the consumer

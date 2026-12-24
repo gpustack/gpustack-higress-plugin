@@ -415,11 +415,14 @@ func onHttpRequestBody(ctx wrapper.HttpContext, pluginConfig config.PluginConfig
 		if err == nil {
 			// GPUStack-local (gpustack/gpustack#6847 phase 2): the mapping deny
 			// check sits here, after every provider transform succeeded, so the
-			// final model it reads is the authoritative post-mapping name from
-			// any of the three mapping sites -- and before anything is forwarded
-			// upstream. `body` is still the pre-transform body, so the reply
-			// names the model the client sent, not the sentinel. A deny sends
-			// the local 404 itself; ActionPause is the flush discipline (see
+			// final model it reads is the name the provider recorded -- the
+			// post-mapping name for every type that applies modelMapping (deepl
+			// records the raw name; README divergence 17) -- and before anything
+			// is forwarded upstream. `body` is the body as it entered the
+			// provider transform (customSettings / stream-options normalization
+			// already applied), so the reply names the model as received after
+			// operator overrides, never the sentinel. A deny sends the local
+			// 404 itself; ActionPause is the flush discipline (see
 			// enforceModelDeny / model_deny.go).
 			if enforceModelDeny(ctx, pluginConfig, body) {
 				return types.ActionPause
