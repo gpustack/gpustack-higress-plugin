@@ -111,6 +111,7 @@ that equals no header (see `designs/request-tagging-and-route-rules.md`).
 | `videoRegexes` | []object | No | - | Self-routing video job IDs. Each entry is `{regex, path}`; `regex` must name the capture groups `target` and `origin`, `path` is the upstream path template. Presence enables the video branch. See [Self-routing video job IDs](#self-routing-video-job-ids). |
 | `videoIdRewriteOnRouteNamePrefix` | []string | with `videoRegexes` | - | The response `id` is wrapped only when Envoy's `route_name` (namespace stripped) starts with one of these; the digits that follow are the route id. |
 | `tokenEstimation` | object \| null | No | **on** with the defaults below | Request measurement for gpustack-lb's `contextTokens` / `hasImage` group conditions. On by default; `null` turns it off. Keys: `encoding` (`o200k_base`; `null` = off), `ratio` (`1.0`), `maxBodyBytes` (unset), `bufferPathDriven` (`false`). See [Request measurement](#request-measurement-tokenestimation-130). |
+| `mcp` | object | No | `enabled: true`, `hubPath: /mcp`, `providerPathPrefix: /mcp/default/` | MCP hub method routing. `server/discover`, `initialize`, `tools/list` and `ping` stay on the hub; a `tools/call` named `<slug>___<tool>` is rewritten to the bare tool and to `/mcp/default/<slug>`. See [MCP hub method routing](#mcp-hub-method-routing). |
 
 Default `enableOnPathSuffix`:
 
@@ -248,6 +249,37 @@ A full deployable example lives in [`example.yaml`](./example.yaml).
   semantics). If `addProviderHeader` is set AND the value contains `/`, it
   is split: provider → `addProviderHeader`, model half → `modelToHeader`
   and body `modelKey`.
+
+### MCP hub method routing
+
+The MCP hub is one endpoint, `/mcp`, served by the control plane: it answers
+discovery from the tool catalog in the database, while a tool call has to
+reach the provider that owns the tool. This plugin reads the JSON-RPC body of
+a `POST` to that exact path and routes by `method`:
+
+| Request | Action |
+| --- | --- |
+| `server/discover`, `initialize`, `tools/list`, `ping` | Forwarded unchanged; the hub route serves them. |
+| `tools/call` with `params.name = "<slug>___<tool>"` | `params.name` becomes `<tool>`, `:path` becomes `/mcp/default/<slug>`, and Envoy re-matches the provider ingress. |
+| Anything else | Forwarded unchanged. Invalid JSON, a batch array, a missing method or an unnamespaced name is the hub's to answer. |
+
+The namespace splits on the first `___`: the provider slug is a DNS label and
+cannot contain it, while an upstream tool name can. The rewrite edits only
+`params.name`; `arguments` and every other field are preserved.
+
+The provider path prefix is fixed to the default org, matching the ingress
+GPUStack renders. The hub request's query string is carried over.
+
+FAIL_OPEN throughout: a body this build cannot read is forwarded on its
+original route, never swallowed. The branch is on by default and can be
+moved or switched off with the `mcp` block:
+
+```yaml
+mcp:
+  enabled: true
+  hubPath: /mcp
+  providerPathPrefix: /mcp/default/
+```
 
 ### General
 
