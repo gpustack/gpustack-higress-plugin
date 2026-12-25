@@ -723,6 +723,12 @@ reach another until the server returns. The blanket form additionally admits
 callers carrying no credential at all, which on an internet-facing gateway turns
 an outage into an open inference proxy.
 
+An `authed_mcp` route is never allowed through by either flag. The server is
+the only holder of the provider and tool policy, and a tool call acts with the
+caller's authority on data the gateway cannot see, so an outage refuses the
+call instead of skipping that check. The flags keep their meaning on model
+routes.
+
 Skipped requests are unaffected: they never call the server. An authed route
 whose callers all hold unrestricted keys therefore rides out an outage with no
 flag set at all, which is the availability `failure_mode_allow_authenticated`

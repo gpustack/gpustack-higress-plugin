@@ -104,7 +104,8 @@ type PluginConfig struct {
 	// the behaviour GPUStack has today, since it has never set the upstream flag
 	// either. On an internet-facing gateway this turns an outage into an open
 	// inference proxy, so prefer FailureModeAllowAuthenticated unless that is
-	// genuinely what is wanted.
+	// genuinely what is wanted. Neither flag applies to an authed_mcp route,
+	// which always fails closed.
 	FailureModeAllow bool
 
 	// FailureModeAllowAuthenticated is the narrow form: allow the request only
@@ -114,6 +115,9 @@ type PluginConfig struct {
 	//
 	// Authorization is still skipped for the duration, so a key valid for one
 	// model can reach another until the server returns.
+	//
+	// An authed_mcp route ignores it: the server holds the provider and tool
+	// policy, so an outage refuses the call instead of skipping that check.
 	FailureModeAllowAuthenticated bool
 }
 
