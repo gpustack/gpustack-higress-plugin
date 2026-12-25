@@ -223,21 +223,21 @@ func TestHubPathResolvesToAuthedMcp(t *testing.T) {
 			name:      "hub path",
 			config:    authedMcpConfig,
 			routeName: "gpustack/mcp-server-hub",
-			path:      "/mcp",
+			path:      "/mcp-hub",
 			want:      accessPolicyAuthedMcp,
 		},
 		{
 			name:      "hub path with a query",
 			config:    authedMcpConfig,
 			routeName: "gpustack/mcp-server-hub",
-			path:      "/mcp?protocol=2025-03-26",
+			path:      "/mcp-hub?protocol=2025-03-26",
 			want:      accessPolicyAuthedMcp,
 		},
 		{
 			name:      "hub path with a trailing slash",
 			config:    authedMcpConfig,
 			routeName: "gpustack/mcp-server-hub",
-			path:      "/mcp/",
+			path:      "/mcp-hub/",
 			want:      accessPolicyAuthedMcp,
 		},
 		{
@@ -259,7 +259,7 @@ func TestHubPathResolvesToAuthedMcp(t *testing.T) {
 				return c
 			},
 			routeName: "gpustack/mcp-server-hub",
-			path:      "/mcp",
+			path:      "/mcp-hub",
 			want:      accessPolicyPublic,
 		},
 		{
@@ -271,7 +271,7 @@ func TestHubPathResolvesToAuthedMcp(t *testing.T) {
 				return c
 			},
 			routeName: "gpustack/mcp-server-hub",
-			path:      "/mcp",
+			path:      "/mcp-hub",
 			want:      accessPolicyPublic,
 		},
 	}
@@ -289,7 +289,7 @@ func TestHubPathResolvesToAuthedMcp(t *testing.T) {
 // reach /token-auth.
 func TestHubSkipUsesTheMcpBit(t *testing.T) {
 	hub := authedMcpConfig()
-	hub.AccessPolicy = resolveAccessPolicy(hub, "gpustack/mcp-server-hub", "/mcp")
+	hub.AccessPolicy = resolveAccessPolicy(hub, "gpustack/mcp-server-hub", "/mcp-hub")
 	if hub.AccessPolicy != accessPolicyAuthedMcp {
 		t.Fatalf("hub policy = %q, want %q", hub.AccessPolicy, accessPolicyAuthedMcp)
 	}
@@ -310,13 +310,16 @@ func TestIsMcpHubPath(t *testing.T) {
 		path string
 		want bool
 	}{
-		{"/mcp", true},
-		{"/mcp/", true},
-		{"/mcp?x=1", true},
+		{"/mcp-hub", true},
+		{"/mcp-hub/", true},
+		{"/mcp-hub?x=1", true},
+		{"/mcp", false},
+		{"/mcp/", false},
+		{"/mcp?x=1", false},
 		{"/mcp/default/weather", false},
 		{"/mcp/default", false},
 		{"/mcpp", false},
-		{"/mcp-hub", false},
+		{"/mcp-hubx", false},
 		{"", false},
 	}
 	for _, tc := range cases {

@@ -142,13 +142,13 @@ func effectiveAccessPolicy(config PluginConfig, routeName string) string {
 }
 
 // resolveAccessPolicy is effectiveAccessPolicy plus the MCP hub. The hub is
-// one route with no server id, so its family is selected by path: `/mcp` is
-// `authed_mcp` when no rule or flattened list already named a policy.
+// one route with no server id, so its family is selected by path: `/mcp-hub`
+// is `authed_mcp` when no rule or flattened list already named a policy.
 //
 // The hub has no slug and no per-server grants. Its authorization is the
 // caller's `mcp` scope alone, which is exactly what the authed_mcp local
 // skip checks (`mcp_unrestricted`); anything else goes to /token-auth, whose
-// MCP branch treats `/mcp` as scope-only.
+// MCP branch treats `/mcp-hub` as scope-only.
 func resolveAccessPolicy(config PluginConfig, routeName, path string) string {
 	if policy := effectiveAccessPolicy(config, routeName); policy != "" {
 		return policy
@@ -160,13 +160,13 @@ func resolveAccessPolicy(config PluginConfig, routeName, path string) string {
 }
 
 // isMcpHubPath reports whether a request path is the MCP hub: exactly
-// `/mcp`, with an optional trailing slash and no server slug. The query is
-// caller-private and does not change the route.
+// `/mcp-hub`, with an optional trailing slash and no server slug. The query
+// is caller-private and does not change the route.
 func isMcpHubPath(path string) bool {
 	if i := strings.Index(path, "?"); i >= 0 {
 		path = path[:i]
 	}
-	return strings.TrimSuffix(path, "/") == "/mcp"
+	return strings.TrimSuffix(path, "/") == "/mcp-hub"
 }
 
 // routePolicyFromLists resolves a policy from the flattened id lists. The

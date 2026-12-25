@@ -94,6 +94,9 @@ func TestValidMcpSlug(t *testing.T) {
 		{"7weather", false},
 		{"-weather", false},
 		{"weather_", false},
+		// The built-in assistant's catalog slug is deliberately outside the
+		// public server grammar, so its hub calls stay on the hub.
+		{"gpustack_helper", false},
 		{"../weather", false},
 		{"", false},
 		{strings.Repeat("a", 63), true},
