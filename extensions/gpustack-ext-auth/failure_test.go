@@ -113,6 +113,39 @@ func TestBlanketFailureModeCoversUnresolvedCallers(t *testing.T) {
 	}
 }
 
+// An authed_mcp route never rides an outage through: the server holds the
+// provider and tool policy, and a tool call acts with the caller's authority.
+// Both flags are ignored on that route family.
+func TestAuthedMcpRoutesNeverFailOpen(t *testing.T) {
+	for _, config := range []PluginConfig{
+		{FailureModeAllowAuthenticated: true},
+		{FailureModeAllow: true},
+		{FailureModeAllow: true, FailureModeAllowAuthenticated: true},
+	} {
+		config.AccessPolicy = accessPolicyAuthedMcp
+		for _, statusCode := range []int{
+			http.StatusInternalServerError,
+			http.StatusServiceUnavailable,
+		} {
+			if failureModeAllows(config, resolvedCaller, statusCode) {
+				t.Errorf("authed_mcp with %+v allowed status %d", config, statusCode)
+			}
+		}
+	}
+}
+
+// The model route keeps the documented availability trade: the narrow form
+// still lets a caller the plugin named through while the server is down.
+func TestModelRoutesKeepTheAuthenticatedFailOpen(t *testing.T) {
+	config := PluginConfig{
+		AccessPolicy:                  accessPolicyAuthed,
+		FailureModeAllowAuthenticated: true,
+	}
+	if !failureModeAllows(config, resolvedCaller, http.StatusServiceUnavailable) {
+		t.Error("an authed model route must keep failure_mode_allow_authenticated")
+	}
+}
+
 func TestFailureModeFlagsParse(t *testing.T) {
 	var config PluginConfig
 	if err := parseGlobalConfig(gjson.Parse(`{"failure_mode_allow_authenticated": true}`), &config); err != nil {

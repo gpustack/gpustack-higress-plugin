@@ -1235,8 +1235,17 @@ func isMarkerHeader(config PluginConfig, name string) bool {
 // the authenticated form allows callers the plugin named itself, which keeps an
 // outage from interrupting legitimate traffic; the blanket form allows everyone,
 // including requests carrying no credential at all.
+//
+// An authed_mcp route is the exception: it never fails open, whatever the
+// flags say. A tool call can act with the caller's authority on data the
+// gateway cannot see, and the server is the only holder of the provider and
+// tool policy, so an outage must refuse the call rather than guess. Model
+// inference keeps the availability trade the flags describe.
 func failureModeAllows(config PluginConfig, id identity, statusCode int) bool {
 	if statusCode < http.StatusInternalServerError {
+		return false
+	}
+	if config.AccessPolicy == accessPolicyAuthedMcp {
 		return false
 	}
 	if config.FailureModeAllow {
