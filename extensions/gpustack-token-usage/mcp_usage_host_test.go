@@ -18,6 +18,7 @@ type mcpExchange struct {
 	body        []byte
 	respHeaders [][2]string
 	resp        []byte
+	contentType string
 }
 
 // runMcpExchange drives one MCP tools/call to stream done and returns its
@@ -54,7 +55,11 @@ func runMcpExchange(t *testing.T, x mcpExchange) (gjson.Result, bool) {
 	})
 	host.CallOnHttpRequestBody(x.body)
 
-	respHeaders := append([][2]string{{":status", "200"}, {"content-type", "application/json"}}, x.respHeaders...)
+	contentType := x.contentType
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	respHeaders := append([][2]string{{":status", "200"}, {"content-type", contentType}}, x.respHeaders...)
 	host.CallOnHttpResponseHeaders(respHeaders)
 	host.CallOnHttpStreamingResponseBody(x.resp, true)
 	host.CompleteHttp()
@@ -143,6 +148,67 @@ func TestMcpToolCallRPCErrorIsFailure(t *testing.T) {
 		}
 		if !report.Get("completed").Bool() {
 			t.Error("completed = false; the response did reach its end")
+		}
+	})
+}
+
+// A tool reports its own failure with result.isError rather than a JSON-RPC
+// error. Both response shapes have to count as a failed call.
+func TestMcpToolCallResultIsErrorIsFailure(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup"}}`)
+		resp := []byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"boom"}],"isError":true}}`)
+		report, ok := runMcpExchange(t, mcpExchange{body: body, resp: resp})
+		if !ok {
+			t.Fatal("no usage report for a failed tools/call")
+		}
+		if got := report.Get("status_code").Int(); got != 500 {
+			t.Errorf("status_code = %d, want 500 for isError=true", got)
+		}
+		if !report.Get("mcp_error").Bool() {
+			t.Error("mcp_error = false, want true")
+		}
+	})
+}
+
+// Streamable HTTP may answer with an event stream instead of one JSON body.
+// The isError flag has to be read from the event payload as well.
+func TestMcpToolCallResultIsErrorInSSEIsFailure(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup"}}`)
+		resp := []byte("event: message\n" +
+			`data: {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"boom"}],"isError":true}}` + "\n\n")
+		report, ok := runMcpExchange(t, mcpExchange{
+			body:        body,
+			resp:        resp,
+			contentType: "text/event-stream",
+		})
+		if !ok {
+			t.Fatal("no usage report for a failed SSE tools/call")
+		}
+		if got := report.Get("status_code").Int(); got != 500 {
+			t.Errorf("status_code = %d, want 500 for isError=true", got)
+		}
+		if !report.Get("mcp_error").Bool() {
+			t.Error("mcp_error = false, want true")
+		}
+	})
+}
+
+// An explicit false is a successful call, not an absent flag.
+func TestMcpToolCallResultIsErrorFalseIsSuccess(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup"}}`)
+		resp := []byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"ok"}],"isError":false}}`)
+		report, ok := runMcpExchange(t, mcpExchange{body: body, resp: resp})
+		if !ok {
+			t.Fatal("no usage report for a successful tools/call")
+		}
+		if got := report.Get("status_code").Int(); got != 200 {
+			t.Errorf("status_code = %d, want 200 for isError=false", got)
+		}
+		if report.Get("mcp_error").Exists() {
+			t.Error("mcp_error present on a successful call")
 		}
 	})
 }

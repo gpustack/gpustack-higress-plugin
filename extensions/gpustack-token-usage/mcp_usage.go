@@ -203,7 +203,12 @@ func jsonHasRPCError(body []byte) bool {
 
 func rpcErrorIn(message gjson.Result) bool {
 	err := message.Get("error")
-	return err.Exists() && err.Type != gjson.Null
+	if err.Exists() && err.Type != gjson.Null {
+		return true
+	}
+	// A tool reports its own failure inside result.isError rather than as a
+	// JSON-RPC error; the call still failed.
+	return message.Get("result.isError").Bool()
 }
 
 // sseHasRPCError checks every event's data payload. Lines are joined with

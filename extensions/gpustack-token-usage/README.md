@@ -247,8 +247,8 @@ produce no row.
 | `tool_name` | The namespaced `provider___tool` name, built from the path's slug and `params.name`, so a hub call and a direct provider call land on one row shape. |
 | `mcp_session_id` | `Mcp-Session-Id`, read from the request and overridden by the response header when the upstream issues one. |
 | `input_bytes` / `output_bytes` | Request body size as forwarded and the sum of every response chunk. The hub router has already stripped the provider namespace from the request body, so input is the rewritten size. |
-| `status_code` | The resolved outcome, `200` or `500`, matching the server's two-valued column. A JSON-RPC `error` on an HTTP 200 is a failed call and maps to `500`; without that, the call would file as a success. |
-| `mcp_error` | `true` when the response body carried a JSON-RPC `error`. Explicit, so a reader can tell a transport failure from a tool failure. |
+| `status_code` | The resolved outcome, `200` or `500`, matching the server's two-valued column. A JSON-RPC `error` or a `result.isError: true` on an HTTP 200 is a failed call and maps to `500`; without that, the call would file as a success. |
+| `mcp_error` | `true` when the response body carried a JSON-RPC `error` or a tool result with `isError: true`. Explicit, so a reader can tell a transport failure from a tool failure. |
 | `model` | The MCP server slug, or `mcp-server-<id>` when the path named no slug: a snapshot the server can resolve to the display name from `mcp_server_id`. |
 
 `user_id`, `access_key`, `organization_id`, `attributes`, `request_id`,
@@ -355,7 +355,7 @@ User ID and access key are read from the `x-mse-consumer` request header, which 
 | `tool_name` | MCP only | The namespaced `provider___tool` name, built from the path's slug and `params.name`. |
 | `mcp_session_id` | MCP, when one was seen | `Mcp-Session-Id`, from the request or the response. |
 | `input_bytes` / `output_bytes` | MCP only | Request and response body sizes in bytes. |
-| `mcp_error` | MCP failures only | `true` when the JSON-RPC response carried an `error` object. `status_code` is then `500`, since the transport may still have been a 200. |
+| `mcp_error` | MCP failures only | `true` when the JSON-RPC response carried an `error` object or a tool result with `isError: true`. `status_code` is then `500`, since the transport may still have been a 200. |
 
 `input_cached_token` aggregates cached prompt tokens from OpenAI/vLLM (`usage.prompt_tokens_details.cached_tokens`) and Anthropic (`cache_read_input_tokens`); cache-creation tokens are excluded because they are new tokens being written, not a hit.
 
