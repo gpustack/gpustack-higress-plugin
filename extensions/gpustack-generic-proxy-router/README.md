@@ -111,7 +111,7 @@ that equals no header (see `designs/request-tagging-and-route-rules.md`).
 | `videoRegexes` | []object | No | - | Self-routing video job IDs. Each entry is `{regex, path}`; `regex` must name the capture groups `target` and `origin`, `path` is the upstream path template. Presence enables the video branch. See [Self-routing video job IDs](#self-routing-video-job-ids). |
 | `videoIdRewriteOnRouteNamePrefix` | []string | with `videoRegexes` | - | The response `id` is wrapped only when Envoy's `route_name` (namespace stripped) starts with one of these; the digits that follow are the route id. |
 | `tokenEstimation` | object \| null | No | **on** with the defaults below | Request measurement for gpustack-lb's `contextTokens` / `hasImage` group conditions. On by default; `null` turns it off. Keys: `encoding` (`o200k_base`; `null` = off), `ratio` (`1.0`), `maxBodyBytes` (unset), `bufferPathDriven` (`false`). See [Request measurement](#request-measurement-tokenestimation-130). |
-| `mcp` | object | No | `enabled: true`, `hubPath: /mcp`, `providerPathPrefix: /mcp/default/` | MCP hub method routing. `server/discover`, `initialize`, `tools/list` and `ping` stay on the hub; a `tools/call` named `<slug>___<tool>` is rewritten to the bare tool and to `/mcp/default/<slug>`. See [MCP hub method routing](#mcp-hub-method-routing). |
+| `mcp` | object | No | `enabled: true`, `hubPath: /mcp-hub`, `providerPathPrefix: /mcp/default/` | MCP hub method routing. `server/discover`, `initialize`, `tools/list` and `ping` stay on the hub; a `tools/call` named `<slug>___<tool>` is rewritten to the bare tool and to `/mcp/default/<slug>`. See [MCP hub method routing](#mcp-hub-method-routing). |
 
 Default `enableOnPathSuffix`:
 
@@ -252,7 +252,7 @@ A full deployable example lives in [`example.yaml`](./example.yaml).
 
 ### MCP hub method routing
 
-The MCP hub is one endpoint, `/mcp`, served by the control plane: it answers
+The MCP hub is one endpoint, `/mcp-hub`, served by the control plane: it answers
 discovery from the tool catalog in the database, while a tool call has to
 reach the provider that owns the tool. This plugin reads the JSON-RPC body of
 a `POST` to that exact path and routes by `method`:
@@ -281,7 +281,7 @@ moved or switched off with the `mcp` block:
 ```yaml
 mcp:
   enabled: true
-  hubPath: /mcp
+  hubPath: /mcp-hub
   providerPathPrefix: /mcp/default/
 ```
 

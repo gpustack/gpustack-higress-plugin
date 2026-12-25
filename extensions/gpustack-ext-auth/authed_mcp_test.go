@@ -208,47 +208,56 @@ func TestAuthedMcpPolicyFromRule(t *testing.T) {
 	}
 }
 
-// The hub has no server id, so its policy family is selected by path. An
-// explicit rule or a flattened list still wins, exactly as on a provider
-// route.
+// hubAuthedConfig lists the hub under the pseudo id its ingress implies. The
+// reconciler renders the id the same way it renders a provider's, so the
+// plugin has no path special case to exercise.
+func hubAuthedConfig() PluginConfig {
+	config := authedMcpConfig()
+	config.AccessPolicy = ""
+	config.AuthedMcpServers = map[string]struct{}{"hub-mcp": {}}
+	return config
+}
+
+// The hub has no server row, so the reconciler carries it in the flattened
+// list under the id its route name yields. An explicit rule or the other list
+// still wins, exactly as on a provider route.
 func TestHubPathResolvesToAuthedMcp(t *testing.T) {
 	cases := []struct {
 		name      string
 		config    func() PluginConfig
 		routeName string
-		path      string
 		want      string
 	}{
 		{
-			name:      "hub path",
-			config:    authedMcpConfig,
-			routeName: "gpustack/mcp-server-hub",
-			path:      "/mcp-hub",
+			name:      "the hub pseudo id is listed",
+			config:    hubAuthedConfig,
+			routeName: "gpustack/mcp-server-hub-mcp",
 			want:      accessPolicyAuthedMcp,
 		},
 		{
-			name:      "hub path with a query",
-			config:    authedMcpConfig,
-			routeName: "gpustack/mcp-server-hub",
-			path:      "/mcp-hub?protocol=2025-03-26",
+			name:      "the bare route name resolves too",
+			config:    hubAuthedConfig,
+			routeName: "mcp-server-hub-mcp",
 			want:      accessPolicyAuthedMcp,
 		},
 		{
-			name:      "hub path with a trailing slash",
-			config:    authedMcpConfig,
-			routeName: "gpustack/mcp-server-hub",
-			path:      "/mcp-hub/",
-			want:      accessPolicyAuthedMcp,
+			name: "an unlisted hub asks the server",
+			config: func() PluginConfig {
+				config := authedMcpConfig()
+				config.AccessPolicy = ""
+				return config
+			},
+			routeName: "gpustack/mcp-server-hub-mcp",
+			want:      "",
 		},
 		{
-			name: "a provider path is not the hub",
+			name: "a provider id is unaffected",
 			config: func() PluginConfig {
 				c := authedMcpConfig()
 				c.AccessPolicy = ""
 				return c
 			},
 			routeName: "gpustack/mcp-server-99",
-			path:      "/mcp/default/weather",
 			want:      "",
 		},
 		{
@@ -258,8 +267,7 @@ func TestHubPathResolvesToAuthedMcp(t *testing.T) {
 				c.AccessPolicy = accessPolicyPublic
 				return c
 			},
-			routeName: "gpustack/mcp-server-hub",
-			path:      "/mcp-hub",
+			routeName: "gpustack/mcp-server-hub-mcp",
 			want:      accessPolicyPublic,
 		},
 		{
@@ -267,18 +275,27 @@ func TestHubPathResolvesToAuthedMcp(t *testing.T) {
 			config: func() PluginConfig {
 				c := authedMcpConfig()
 				c.AccessPolicy = ""
-				c.PublicMcpServers = map[string]struct{}{"hub": {}}
+				c.PublicMcpServers = map[string]struct{}{"hub-mcp": {}}
 				return c
 			},
-			routeName: "gpustack/mcp-server-hub",
-			path:      "/mcp-hub",
+			routeName: "gpustack/mcp-server-hub-mcp",
 			want:      accessPolicyPublic,
+		},
+		{
+			name: "a conflicting membership asks the server",
+			config: func() PluginConfig {
+				config := hubAuthedConfig()
+				config.PublicMcpServers = map[string]struct{}{"hub-mcp": {}}
+				return config
+			},
+			routeName: "gpustack/mcp-server-hub-mcp",
+			want:      "",
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := resolveAccessPolicy(tc.config(), tc.routeName, tc.path); got != tc.want {
-				t.Errorf("resolveAccessPolicy(%q, %q) = %q, want %q", tc.routeName, tc.path, got, tc.want)
+			if got := resolveAccessPolicy(tc.config(), tc.routeName); got != tc.want {
+				t.Errorf("resolveAccessPolicy(%q) = %q, want %q", tc.routeName, got, tc.want)
 			}
 		})
 	}
@@ -289,7 +306,9 @@ func TestHubPathResolvesToAuthedMcp(t *testing.T) {
 // reach /token-auth.
 func TestHubSkipUsesTheMcpBit(t *testing.T) {
 	hub := authedMcpConfig()
-	hub.AccessPolicy = resolveAccessPolicy(hub, "gpustack/mcp-server-hub", "/mcp-hub")
+	hub.AccessPolicy = ""
+	hub.AuthedMcpServers = map[string]struct{}{"hub-mcp": {}}
+	hub.AccessPolicy = resolveAccessPolicy(hub, "gpustack/mcp-server-hub-mcp")
 	if hub.AccessPolicy != accessPolicyAuthedMcp {
 		t.Fatalf("hub policy = %q, want %q", hub.AccessPolicy, accessPolicyAuthedMcp)
 	}
@@ -302,31 +321,5 @@ func TestHubSkipUsesTheMcpBit(t *testing.T) {
 	}
 	if _, ok := localSkipConsumer(hub, unrestrictedTier1(), "", markerNow()); ok {
 		t.Error("an inference-only key skipped the hub's authorization call")
-	}
-}
-
-func TestIsMcpHubPath(t *testing.T) {
-	cases := []struct {
-		path string
-		want bool
-	}{
-		{"/mcp-hub", true},
-		{"/mcp-hub/", true},
-		{"/mcp-hub?x=1", true},
-		{"/mcp", false},
-		{"/mcp/", false},
-		{"/mcp?x=1", false},
-		{"/mcp/default/weather", false},
-		{"/mcp/default", false},
-		{"/mcpp", false},
-		{"/mcp-hubx", false},
-		{"", false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.path, func(t *testing.T) {
-			if got := isMcpHubPath(tc.path); got != tc.want {
-				t.Errorf("isMcpHubPath(%q) = %v, want %v", tc.path, got, tc.want)
-			}
-		})
 	}
 }

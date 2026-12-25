@@ -27,11 +27,12 @@ const (
 	defaultModelKey     = "model"
 	autoModelPrefix     = "higress/auto"
 	defaultMaxBodyBytes = 100 * 1024 * 1024 // 100 MiB
-	// The MCP hub default path. Current GPUStack renders the mcp block
-	// explicitly (hubPath "/mcp-hub"), so this default only governs a
-	// deployment whose CR predates the block; a tools/call is sent back to
-	// the provider route under the fixed default org.
-	defaultMcpHubPath            = "/mcp"
+	// The MCP hub default path. GPUStack serves the hub at /mcp-hub and
+	// renders the same value into the plugin CR, so this default agrees with
+	// the server; it still governs a deployment whose CR predates the mcp
+	// block, sending a tools/call back to the provider route under the fixed
+	// default org.
+	defaultMcpHubPath            = "/mcp-hub"
 	defaultMcpProviderPathPrefix = "/mcp/default/"
 	mcpToolNamespaceSeparator    = "___"
 
@@ -109,9 +110,9 @@ type PluginConfig struct {
 }
 
 // mcpConfig configures the MCP hub method router. The hub is one endpoint
-// (hubPath, currently "/mcp-hub" in GPUStack) that answers discovery from the
-// control plane's own tool catalog; only tools/call has to leave it, for the
-// provider that owns the tool.
+// (hubPath, /mcp-hub unless the CR overrides it) that answers discovery from
+// the control plane's own tool catalog; only tools/call has to leave it, for
+// the provider that owns the tool.
 //
 // Defaults are on with the paths GPUStack renders, so the router needs no
 // extra CR key to route MCP. The block exists so a deployment can move the
