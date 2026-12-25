@@ -1158,11 +1158,12 @@ func decodeHeaderValue(v string) string {
 	if utf8.ValidString(v) {
 		return v
 	}
-	runes := make([]rune, len(v))
+	var sb strings.Builder
+	sb.Grow(len(v) * 2)
 	for i := 0; i < len(v); i++ {
-		runes[i] = rune(v[i])
+		sb.WriteRune(rune(v[i]))
 	}
-	return string(runes)
+	return sb.String()
 }
 
 // applyAttributionHeaders fills m.Attributes from the configured
