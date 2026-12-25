@@ -118,11 +118,12 @@ func TestMcpHubPath(t *testing.T) {
 		path string
 		want bool
 	}{
-		{"/mcp", true},
-		{"/mcp/", true},
+		{"/mcp-hub", true},
+		{"/mcp-hub/", true},
 		{"/mcp/default/weather", false},
 		{"/mcp/default", false},
 		{"/mcpp", false},
+		{"/mcp-hubx", false},
 		{"/v1/chat/completions", false},
 		{"", false},
 	}
@@ -137,7 +138,7 @@ func TestMcpHubPath(t *testing.T) {
 
 	t.Run("disabled", func(t *testing.T) {
 		config := mcpConfig{enabled: false, hubPath: defaultMcpHubPath}
-		if config.isHubPath("/mcp") {
+		if config.isHubPath("/mcp-hub") {
 			t.Error("a disabled MCP block must not claim the hub path")
 		}
 	})
@@ -151,7 +152,7 @@ func TestParseMcpConfig(t *testing.T) {
 		if err := parseConfig(gjson.Parse(`{}`), &config); err != nil {
 			t.Fatalf("parseConfig: %v", err)
 		}
-		if !config.mcp.enabled || config.mcp.hubPath != "/mcp" || config.mcp.providerPathPrefix != "/mcp/default/" {
+		if !config.mcp.enabled || config.mcp.hubPath != "/mcp-hub" || config.mcp.providerPathPrefix != "/mcp/default/" {
 			t.Errorf("mcp defaults = %+v", config.mcp)
 		}
 	})
@@ -206,8 +207,8 @@ func TestMcpProviderPath(t *testing.T) {
 		t.Fatalf("parseConfig: %v", err)
 	}
 	cases := []struct{ hubPath, want string }{
-		{"/mcp", "/mcp/default/weather"},
-		{"/mcp?protocol=2025-03-26", "/mcp/default/weather?protocol=2025-03-26"},
+		{"/mcp-hub", "/mcp/default/weather"},
+		{"/mcp-hub?protocol=2025-03-26", "/mcp/default/weather?protocol=2025-03-26"},
 	}
 	for _, tc := range cases {
 		if got := mcpProviderPath(config, "weather", tc.hubPath); got != tc.want {

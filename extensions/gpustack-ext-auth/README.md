@@ -44,8 +44,8 @@ spec:
   defaultConfig:
     route_match_regexes:
       - "^<namespace>/ai-route-route-"
-      # Also covers the hub ingress (mcp-server-hub); its policy is
-      # selected by the /mcp path, not by a server id.
+      # Also covers the hub ingress (mcp-server-hub-mcp); it is listed
+      # in authed_mcp_servers under the pseudo id hub-mcp.
       - "^<namespace>/mcp-server-"
 
     local_auth:
@@ -146,7 +146,7 @@ spec:
 | `route_match_regexes` | Route names this plugin owns. Empty or absent matches nothing. Not anchored implicitly. |
 | `matchRules[].config.access_policy` | The route's own policy: `public`, `authed` or `authed_mcp` act locally. Any other value, and absence, mean "authorize at the server". An explicit value here wins over the flattened id lists. |
 | `public_routes`, `authed_routes` | Flattened whitelists of model route ids (strings or numbers). A route `ai-route-route-<id>.internal` (or `.fallback.internal`) runs under the named policy when its id is listed and no rule declares `access_policy`. Unlisted ids authorize at the server. See [Flattened route policies](#flattened-route-policies-id-lists). |
-| `authed_mcp_servers`, `public_mcp_servers` | The same for MCP server ids: a route `mcp-server-<id>` runs under `authed_mcp` or `public` when listed. An empty or null id is rejected at parse time. The hub `/mcp` is not listed; its policy is selected by path (see [MCP routes](#mcp-routes-authed_mcp)). |
+| `authed_mcp_servers`, `public_mcp_servers` | The same for MCP server ids: a route `mcp-server-<id>` runs under `authed_mcp` or `public` when listed. The hub has no server row; its ingress `mcp-server-hub-mcp` yields the pseudo id `hub-mcp`, which the reconciler lists like a server's. An empty or null id is rejected at parse time. |
 
 `local_auth`, `authz`, `auth_cache`, `upstream_request` may all be overridden per
 rule; a rule inherits whatever it does not redeclare. Redeclaring `keys` /
@@ -254,13 +254,14 @@ else is unchanged — resolved, non-anonymous, `mcp_unrestricted` — because on
 authed MCP route the server's own check is likewise scope and key restriction
 only.
 
-The family also covers the hub, `/mcp`, which has no server slug and therefore
-no id to list. The plugin resolves the hub's policy from the request path
-(`resolveAccessPolicy`): a rule or flattened list still wins, and otherwise
-`/mcp` is `authed_mcp`. Its local skip reads the same `mcp_unrestricted` bit,
-never `unrestricted`; without it the request goes to `/token-auth`, whose MCP
-branch checks only the caller's `mcp` scope for `/mcp` and looks up no
-per-server grants.
+The family also covers the hub, which has no server slug and therefore no
+server row to list. The reconciler names it with the pseudo id its ingress
+implies (`mcp-server-hub-mcp` -> `hub-mcp`) and carries that id in
+`authed_mcp_servers`, so the plugin resolves it from the route name exactly
+like a provider. Its local skip reads the same `mcp_unrestricted` bit, never
+`unrestricted`; without it the request goes to `/token-auth`, whose MCP branch
+checks only the caller's `mcp` scope for the hub and looks up no per-server
+grants.
 
 The bit is not `unrestricted`. That one is the inference scope, and a key whose
 scope is inference-only is unrestricted on a model route while still owing the
@@ -576,18 +577,20 @@ Everything else is the existing rule contract, unchanged:
 - A rule dropped by the CR budget is the same absence: the route loses only
   its skip, exactly like a model route past the budget.
 
-#### Hub route (`/mcp`)
+#### Hub route
 
-The hub is the one MCP route with no server slug and therefore no id to put in
-`authed_mcp_servers`. Its policy is selected by path: when no rule or flattened
-list names one, an exact `/mcp` (query and trailing slash ignored) resolves to
-`authed_mcp`, and the local skip reads `mcp_unrestricted` exactly as on a
-provider route. An inference-only key therefore still reaches `/token-auth`,
-where the MCP branch checks only the caller's `mcp` scope for `/mcp` and looks
-up no per-server grants. The hub's own route name must still be covered by
-`route_match_regexes` (the `mcp-server-` prefix covers an ingress named
-`mcp-server-hub`); the path selects the policy, the route gate still decides
-whether the plugin acts at all.
+The hub is the one MCP route with no server row. Its ingress is named
+`mcp-server-hub-mcp`, so the id the plugin recovers from the route name is
+`hub-mcp`; the reconciler lists that id in `authed_mcp_servers`, and does so
+even when no provider server is skippable. The policy is therefore carried by
+the same flattened list as every other MCP route, with no path special case:
+an explicit rule or the other list still wins. The local skip reads
+`mcp_unrestricted` exactly as on a provider route, so an inference-only key
+still reaches `/token-auth`, where the MCP branch checks only the caller's
+`mcp` scope and looks up no per-server grants. The hub's own route name must
+still be covered by `route_match_regexes` (the `mcp-server-` prefix covers an
+ingress named `mcp-server-hub-mcp`); the route gate decides whether the plugin
+acts at all.
 
 ### Flattened route policies (id lists)
 
