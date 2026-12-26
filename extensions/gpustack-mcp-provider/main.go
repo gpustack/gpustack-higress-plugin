@@ -476,8 +476,8 @@ func readRPCRequest(body []byte) (method, tool string, isMessage, hasID bool) {
 	if !parsed.IsObject() {
 		return "", "", false, false
 	}
-	return gjson.GetBytes(body, "method").String(), gjson.GetBytes(body, "params.name").String(),
-		true, gjson.GetBytes(body, "id").Exists()
+	return parsed.Get("method").String(), parsed.Get("params.name").String(),
+		true, parsed.Get("id").Exists()
 }
 
 // hasDuplicateKeys reports whether a JSON document repeats an object key at
