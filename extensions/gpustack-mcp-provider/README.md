@@ -4,19 +4,46 @@ The gateway half of GPUStack MCP server management. The control plane owns the
 policy and renders it into this plugin's CR; the plugin executes it on the
 request path and holds no policy data of its own.
 
-Three jobs, in order:
+Four jobs, in order:
 
-1. **Tool-level policy** on `tools/call`: `enabled` plus the tool's
+1. **Method allowlist**: only `initialize`, `server/discover`, `tools/list`,
+   `tools/call` and `ping` proceed; any other JSON-RPC method is refused with
+   a local error.
+2. **Tool-level policy** on `tools/call`: `enabled` plus the tool's
    `policy` decide whether the caller may invoke the tool.
-2. **Upstream credential injection**: the platform-stored bearer, basic or
+3. **Upstream credential injection**: the platform-stored bearer, basic or
    header credential replaces the caller's GPUStack credential.
-3. **`tools/list` filtering**: a provider's tool list is narrowed to what this
+4. **`tools/list` filtering**: a provider's tool list is narrowed to what this
    caller may use.
 
 It replaces the earlier `gpustack-mcp-header-transformer`, which could only
 inject the credential: tool policy needs the request body's `params.name`, so
 the credential and the verdict have to live in one plugin. A denied request
 never carries the upstream credential.
+
+## Route families
+
+The plugin owns two route families, both under the `mcp-server-` route-name
+prefix:
+
+| Family | Ingress | State | Credential |
+| --- | --- | --- | --- |
+| Provider | `mcp-server-<id>` | Stateful: `Mcp-Session-Id` passes through in both directions, GET is the standalone SSE notification stream, DELETE terminates the session. | The caller's credential is stripped; the server's platform-stored upstream credential is attached. |
+| Hub | `mcp-server-hub-mcp` | Stateless: a session id is dropped, and non-POST verbs get 405 with `Allow: POST`. | The caller's credential is preserved for the control plane to authenticate; there is no upstream credential. |
+
+The hub is the control plane's aggregate endpoint. It answers discovery from
+the caller's governed catalog; the generic-proxy-router rewrites an external
+provider's hub `tools/call` to that provider's route before this plugin sees
+it. The hub route has no server row, so it runs on the CR's global config: no
+auth block and no tool table. That is why the caller's credential is preserved
+there (the hub authenticates it itself) and why its `tools/list` response is
+not filtered (the hub already narrows it to the caller). A hub `tools/call` is
+forwarded without the gateway's tool-table check, because that table is empty
+for the hub; the control-plane hub applies its own per-caller gate
+(`mcp_hub.py:98-155`), including to the built-in assistant's
+`gpustack_helper___*` tools. An external provider's call is rewritten to the
+provider ingress first, so it re-matches that route and gets the provider's
+tool policy; it does not reach the hub's exemption.
 
 ## Position in the filter chain
 
@@ -117,6 +144,34 @@ A denied `tools/call` is answered locally with HTTP 403 and a JSON-RPC error
 (`-32001`, `tool not allowed`) carrying the request id when the body had one.
 It never reaches the provider and never carries the upstream credential.
 
+## Method allowlist
+
+A JSON-RPC request (a message with an `id`) may use exactly these methods:
+
+| Method | Purpose |
+| --- | --- |
+| `initialize` | Handshake start. |
+| `server/discover` | Discovery. |
+| `tools/list` | Tool listing; filtered below on provider routes. |
+| `tools/call` | Tool invocation; provider tool policy above. On the hub, forwarded to the control plane's own gate. |
+| `ping` | Liveness. |
+
+Any other method is answered locally with HTTP 403 and a JSON-RPC error
+(`-32601`) whose message names the rejected method and the full allowed set.
+The refusal happens before the upstream credential is applied, so a denied
+method never reaches the provider and never carries a credential. MCP's
+`resources/*` and `prompts/*` capabilities are deliberately outside the set:
+the control plane's tool-level grants do not cover them and they are not
+metered.
+
+A **notification** (a message with no `id`) is part of the session lifecycle,
+not a capability call. `notifications/initialized` and
+`notifications/cancelled` are forwarded on both route families so the MCP
+handshake and cancellation work; JSON-RPC forbids a response to a
+notification, so the plugin never answers one locally. Other id-less messages
+are still judged by the allowlist and the tool policy: an id-less
+`tools/call` is policy-checked, and an id-less `resources/read` is denied.
+
 ## Credential injection
 
 The caller's `authorization`, `x-api-key` and `cookie` are stripped first, in
@@ -129,14 +184,43 @@ Credentials come only from the CR. Nothing is built in, and an unknown auth
 type injects nothing: the upstream answers 401 rather than receiving a secret
 it was never meant to see.
 
+The hub route is the exception: it is the control plane and authenticates the
+caller itself, so the caller's credential is preserved and nothing is
+injected.
+
+## Sessions
+
+Provider routes are stateful passthrough. The client's `Mcp-Session-Id`
+request header travels to the provider unchanged, and the provider's
+`Mcp-Session-Id` response header travels back to the client unchanged;
+nothing in this plugin reads it for routing or auth. GET is the standalone
+SSE notification stream: the request carries the same upstream credential as
+POST, the response is not buffered, and the session id is forwarded both
+ways. DELETE terminates the session and the provider's status is preserved
+(200 on success, 404 for an unknown or terminated session, 405 when the
+provider does not offer termination).
+
+The hub is stateless. It never issues a session id, so an initialize response
+carries none; a stray request session id is dropped before the request
+reaches the control plane, and a stray response session id is removed before
+it reaches the client. Non-POST verbs are answered with 405 and
+`Allow: POST`: the hub offers no standalone GET stream and no DELETE
+termination. OPTIONS is the exception: it is left for the CORS filter, which
+runs earlier in AUTHZ when CORS is enabled, so a preflight is never answered
+with 405 by this plugin.
+
 ## tools/list filtering
 
-When the request body's method is `tools/list`, the plugin removes
-`accept-encoding` so the response is readable, buffers the response, and
-filters `result.tools` down to the tools the caller may use. Kept tools keep
-their raw bytes (schema included) and every other field is preserved. Both a
-JSON body and a `text/event-stream` body are filtered; for SSE, each event's
-data payload is rewritten and the event's other lines are kept.
+On provider routes, when the request body's method is `tools/list`, the plugin
+removes `accept-encoding` so the response is readable, buffers the response,
+and filters `result.tools` down to the tools the caller may use. Kept tools
+keep their raw bytes (schema included) and every other field is preserved.
+Both a JSON body and a `text/event-stream` body are filtered; for SSE, each
+event's data payload is rewritten and the event's other lines are kept.
+
+The hub route is not filtered: the hub answers discovery from the caller's
+governed catalog, and filtering its response with the hub route's empty tool
+table would empty it.
 
 A response the plugin can read but cannot parse is forwarded unchanged. This
 is fail-open: a malformed `tools/list` is not a privilege escalation, since
@@ -163,7 +247,7 @@ On every route the plugin owns, it drops any client-supplied copy and writes:
 | --- | --- |
 | `x-gpustack-mcp-server` | The MCP server id, recovered from the route name. |
 | `x-gpustack-mcp-tool` | The tool name as the caller sent it (`tools/call` only). |
-| `x-gpustack-mcp-decision` | `allowed` or `denied` (`tools/call` only). |
+| `x-gpustack-mcp-decision` | `allowed` or `denied` (`tools/call` only). On the hub it is left unset, because the control-plane hub makes the per-caller decision. |
 
 These are for the access log and `ai-statistics`. They are request headers, so
 the edge transformer is responsible for stripping them on routes this plugin
@@ -174,9 +258,14 @@ the upstream should not see them.
 
 The plugin never blocks a request it cannot understand: an invalid JSON body
 is forwarded with the upstream credential applied, exactly as a pre-policy MCP
-route was. Everything the plugin can read but cannot attribute to a tool is
-denied instead, with a local JSON-RPC error and no upstream credential:
+route was. Everything the plugin can read but cannot attribute to an allowed
+method and tool is denied instead, with a local error and no upstream
+credential:
 
+- a JSON-RPC method outside the allowlist (403, `-32601`; the message names
+  the rejected method and the allowed set);
+- a non-POST verb on the hub route except OPTIONS (405, `Allow: POST`; the hub
+  has no GET stream and no DELETE termination);
 - a JSON-RPC batch, or an object with no method (400, `-32600`; MCP's
   Streamable HTTP transport does not batch, but a provider may still accept
   one);
@@ -187,9 +276,11 @@ denied instead, with a local JSON-RPC error and no upstream credential:
   no compressed body, so the tool name cannot be evaluated);
 - a non-JSON body (415).
 
-On every owned route the caller's credential is stripped in the header phase,
-before any body decision, so a request whose body the plugin cannot read never
-travels with the caller's GPUStack key.
+On every provider route the caller's credential is stripped in the header
+phase, before any body decision, so a request whose body the plugin cannot
+read never travels with the caller's GPUStack key. The hub route is the
+exception: it is the control plane and needs the caller's credential to
+authenticate the request itself.
 
 `failStrategy: FAIL_CLOSE` is recommended in the CR, so a plugin fault does not
 turn into an unauthenticated passthrough.

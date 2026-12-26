@@ -22,13 +22,20 @@ const hostConfigJSON = `{
 }`
 
 func newHost(t *testing.T, config string) wasmtest.TestHost {
+	return newHostAt(t, config, "gpustack/mcp-server-7")
+}
+
+// newHostAt is newHost for a specific route name. The hub has its own ingress
+// (`mcp-server-hub-mcp`), and the plugin's behavior depends on which family
+// the route belongs to.
+func newHostAt(t *testing.T, config, routeName string) wasmtest.TestHost {
 	t.Helper()
 	host, status := wasmtest.NewTestHost([]byte(config))
 	if status != types.OnPluginStartStatusOK {
 		t.Fatalf("plugin start: %v", status)
 	}
 	t.Cleanup(host.Reset)
-	if err := host.SetRouteName("gpustack/mcp-server-7"); err != nil {
+	if err := host.SetRouteName(routeName); err != nil {
 		t.Fatal(err)
 	}
 	host.InitHttp()
