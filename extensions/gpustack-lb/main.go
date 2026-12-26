@@ -97,11 +97,6 @@ func onHttpStreamingRequestBody(ctx wrapper.HttpContext, _ Config, chunk []byte,
 	return chunk
 }
 
-func onHttpResponseHeaders(ctx wrapper.HttpContext, _ Config) types.Action {
-	uploadDone(ctx)
-	return types.ActionContinue
-}
-
 func onHttpStreamDone(ctx wrapper.HttpContext, config Config) {
 	// Only the finisher holds the selection result, and only it writes shared
 	// state.

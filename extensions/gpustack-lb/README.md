@@ -1017,6 +1017,15 @@ through Higress's built-in tag extractor, so no bootstrap change is needed.
   Whoever reads them must not take a missing deployment behind another gateway
   for one without requests, unless its routes have LB enabled.
 
+## A deployment that is starting
+
+A deployment without replicas may be published as one candidate named
+`model-<id>-0`, which leads back to the GPUStack Server. The Server starts the
+deployment and holds the request. When it answers 503 instead, the request is
+re-selected like after any other failure. A response that a backup then gives
+carries `X-GPUStack-Fallback-Model` with the backup's model name. No other
+response carries it.
+
 ## Recovery: cooldown plus a load penalty, not half-open
 
 When the cooldown expires the candidate goes straight back, and **the first real

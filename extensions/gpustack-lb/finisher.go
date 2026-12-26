@@ -232,6 +232,9 @@ func finalizeSelection(ctx wrapper.HttpContext, config Config, ordered []Candida
 	// breaks the cycle). An ordinary request header, same trust caveat as
 	// x-higress-fallback-from: strip it at the listener if clients must
 	// not influence the exclusion set.
+	if ctx.GetBoolContext(ctxKeyIsFallback, false) {
+		noteColdFallback(ctx, c, triedClusters())
+	}
 	recordTriedCluster(triedKey(*c))
 
 	// Publish the decision for the hops that cannot read Envoy properties
