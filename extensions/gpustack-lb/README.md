@@ -958,6 +958,65 @@ comes back (engine OOM / deadlock / still loading, or a worker proxy that
 accepts the connection but cannot reach the engine). Nothing appears in flags or
 in `code_details`, and the route timeout is 0s. This is a known blind spot.
 
+## Demand metrics
+
+The finisher reports what autoscaling and instance draining need, as Envoy
+stats on `/stats/prometheus`. The subject arrives as the label `ai_cluster`
+through Higress's built-in tag extractor, so no bootstrap change is needed.
+
+| Metric | Type | `ai_cluster` | Meaning |
+| --- | --- | --- | --- |
+| `gpustack_upstream_model_lb_origin_inflight` | gauge | `model-<id>` | Unfinished requests first sent to this deployment |
+| `gpustack_upstream_model_lb_fallback_inflight` | gauge | `model-<id>` | Unfinished requests it serves for another deployment |
+| `gpustack_upstream_model_lb_fallback_started` | counter | `model-<id>` | Requests it was given for another deployment |
+| `gpustack_upstream_model_lb_origin_started` | counter | `model-<id>` | Requests admitted for this deployment |
+| `gpustack_upstream_model_lb_origin_rejected` | counter | `model-<id>` | Requests answered with the cap rejection |
+| `gpustack_upstream_model_lb_uploading_inflight` | gauge | `model-<id>` | Requests an instance of it was chosen for while their body still arrives |
+| `gpustack_upstream_model_lb_upstream_inflight` | gauge | service name | Unfinished requests on the entry of a deployment (`model-<id>-0`) or on another gateway |
+| `gpustack_upstream_model_lb_upstream_started` | counter | service name | Requests sent to such a service |
+| `gpustack_upstream_model_lb_tracking` | gauge | `all` | Present while this gateway reports the metrics above |
+
+- **Worker threads and replicas.** A stat is one atomic value per Envoy
+  process, shared by all worker threads. Each gateway replica exports its own,
+  so a query has to `sum` over the replicas.
+- **Instances.** No metric here is named after an instance. Envoy never frees a stat
+  that a plugin defined, and instances get new ids all the time. Envoy's own
+  `envoy_cluster_upstream_rq_active`, `envoy_cluster_upstream_rq_pending_active` and
+  `envoy_cluster_upstream_rq_total` count them by `cluster_name`
+  (`outbound|80||model-<id>-<instance>.static`) and go away with the cluster. They
+  begin when a request is sent on. On a generic-proxy route an instance is chosen
+  before that, while the body is uploaded; `lb_uploading_inflight` counts those.
+- **Streams.** A request counts until its stream is done, including SSE, an
+  upstream failure and a client that disconnects.
+- **Fallback.** Every internal-redirect pass keeps counting for the deployment
+  of the first pass, recorded in `x-gpustack-lb-origin`. That header belongs to
+  the gateway, which has to take it off what clients send. gpustack does so with
+  the EnvoyFilter `gpustack-internal-headers`. The plugin checks that the value is
+  `model-<id>` (an id of 1 to 19 digits, no leading zero), since every other value
+  would become a stat that Envoy never frees.
+- **Only work is demand.** GET, HEAD and OPTIONS requests poll a job or probe an
+  endpoint. They count for the instance that has to finish them, and not for
+  the deployment, which they must not keep from being idle. A refused one does
+  not count either.
+- **Only a lack of capacity is a rejection.** `lb_origin_rejected` counts the cap
+  rejection (429 unless `reject.capStatus` says otherwise). Requests refused for
+  their key, address or path (401, 403, 400, 404) end in an earlier filter and
+  appear in no metric.
+- **A quota is checked later.** `gpustack-rate-limit` runs after this plugin, so a
+  request it refuses is no rejection here, but it is in `lb_origin_started`.
+- **Absent is not zero.** A stat does not exist before its first update. Read
+  a missing deployment as zero only while `lb_tracking` is present.
+- **A crashed VM** never runs its streams' done hook, so what it held stays in
+  the gauge until that gateway process restarts. The error is one-sided: it
+  overstates demand.
+- `candidates[].modelId` (decimal string, optional) names the deployment where
+  the service name does not, that is, behind another cluster's gateway.
+- **Another cluster needs LB.** A route without a candidate set has no `modelId`,
+  and the service name of another cluster's gateway names no deployment. Such a
+  request appears in none of these metrics, although `lb_tracking` is present.
+  Whoever reads them must not take a missing deployment behind another gateway
+  for one without requests, unless its routes have LB enabled.
+
 ## Recovery: cooldown plus a load penalty, not half-open
 
 When the cooldown expires the candidate goes straight back, and **the first real

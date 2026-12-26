@@ -74,7 +74,11 @@ func finisherOnHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 			cluster, have := routeTargetCluster()
 			writeRouteTargetHeaders(config, cluster, have)
 		}
-		ctx.DontReadRequestBody()
+		// Requests on routes without LB are demand like any other.
+		if raw, err := proxywasm.GetProperty([]string{"cluster_name"}); err == nil {
+			trackDemand(ctx, "", string(raw))
+		}
+		passBody(ctx)
 		return types.ActionContinue
 	}
 
@@ -196,10 +200,16 @@ func reserveOrder(set CandidateSet, pick *Candidate, totals []float64, reqID str
 // the old soft-cap behaviour, rather than take the route down over a cache
 // blip).
 func finalizeSelection(ctx wrapper.HttpContext, config Config, ordered []Candidate, pick int, token string) types.Action {
+	if len(ordered) == 0 {
+		// Nothing to route to: answer like an empty candidate set.
+		_ = proxywasm.RemoveHttpRequestHeader(targetClusterHeader)
+		return reject(ctx, config)
+	}
 	var c *Candidate
 	switch {
 	case pick == reserveExhausted:
 		_ = proxywasm.RemoveHttpRequestHeader(targetClusterHeader)
+		countRejection(ctx, &ordered[0])
 		return rejectCap(ctx, config)
 	case pick == reserveFailOpen:
 		c = &ordered[0]
@@ -229,6 +239,7 @@ func finalizeSelection(ctx wrapper.HttpContext, config Config, ordered []Candida
 	// the value just written to x-higress-target-cluster, so the two headers
 	// cannot disagree.
 	writeRouteTargetHeaders(config, c.Cluster, true)
+	trackDemand(ctx, c.ModelID, c.Cluster)
 
 	// The token identifies this request's in-flight entry; the store hands it
 	// back at onHttpStreamDone so exactly this entry is released. An empty
@@ -244,13 +255,14 @@ func finalizeSelection(ctx wrapper.HttpContext, config Config, ordered []Candida
 	// cluster_header, so no header means no cluster: the decision must never
 	// return early.
 	if !needsRewrite(ctx, config, c) {
-		ctx.DontReadRequestBody()
+		passBody(ctx)
 		return types.ActionContinue
 	}
 
 	contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
 	ctx.SetContext(ctxKeyContentType, contentType)
 	proxywasm.RemoveHttpRequestHeader("content-length")
+	ctx.BufferRequestBody()
 	ctx.SetRequestBodyBufferLimit(config.maxBodyBytes)
 	return types.HeaderStopIteration
 }
@@ -317,6 +329,7 @@ func needsRewrite(ctx wrapper.HttpContext, config Config, pick *Candidate) bool 
 }
 
 func finisherOnBody(ctx wrapper.HttpContext, config Config, body []byte) types.Action {
+	uploadDone(ctx)
 	pick, ok := ctx.GetContext(ctxKeyChosen).(chosen)
 	if !ok || pick.modelName == "" || len(body) == 0 {
 		return types.ActionContinue
@@ -333,6 +346,7 @@ func finisherOnBody(ctx wrapper.HttpContext, config Config, body []byte) types.A
 // passive health marking. They go to the store as one record, which lets the
 // redis backend settle both in a single round-trip.
 func finisherOnStreamDone(ctx wrapper.HttpContext, config Config) {
+	releaseDemand(ctx)
 	pick, ok := ctx.GetContext(ctxKeyChosen).(chosen)
 	if !ok {
 		return

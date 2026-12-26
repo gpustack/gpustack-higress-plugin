@@ -867,6 +867,15 @@ func parseLB(j gjson.Result, config *Config) error {
 			return fmt.Errorf("candidates[].kind %q must be %q or %q",
 				kind, KindInstance, KindProvider)
 		}
+		// Only a label on metrics (see demand.go), so absent is fine; a
+		// malformed one would file the demand under a deployment nobody reads.
+		var modelID string
+		if m := c.Get("modelId"); m.Exists() && m.Type != gjson.Null {
+			if m.Type != gjson.String || !modelIDPattern.MatchString(m.String()) {
+				return fmt.Errorf("candidates[].modelId must be a decimal string, got %s (cluster %q)", m.Raw, cluster)
+			}
+			modelID = m.String()
+		}
 		// 0 means unlimited, so this field cannot lean on a positivity check the
 		// way maxBodyBytes does -- every other way of being wrong has to be
 		// rejected explicitly. The filter tests `maxRun > 0`, so anything that
@@ -931,6 +940,7 @@ func parseLB(j gjson.Result, config *Config) error {
 			Candidate: Candidate{
 				Cluster:  cluster,
 				TargetID: targetID,
+				ModelID:  modelID,
 				Kind:     kind,
 				Fallback: fallback,
 			},

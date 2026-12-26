@@ -211,6 +211,7 @@ func handleLegacyMode(ctx wrapper.HttpContext, config Config) types.Action {
 	// handleLBMode).
 	ctx.DisableReroute()
 	proxywasm.RemoveHttpRequestHeader("content-length")
+	ctx.BufferRequestBody()
 	ctx.SetRequestBodyBufferLimit(config.maxBodyBytes)
 	ctx.SetContext(ctxKeyCtxContentType, contentType)
 
