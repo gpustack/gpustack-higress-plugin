@@ -879,7 +879,13 @@ func baseMediaType(contentType string) string {
 
 // prepareMetrics checks whether this request should be tracked for metrics reporting.
 // Returns true if the request body must be read to extract the model name.
+// A request without a body names no model, so there is nothing to report. It must
+// not be held for a body either, whatever its content-type says: Envoy never calls
+// the body callback for it, and nothing else would let it go on.
 func prepareMetrics(ctx wrapper.HttpContext) bool {
+	if !ctx.HasRequestBody() {
+		return false
+	}
 	contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
 	mt := baseMediaType(contentType)
 	if mt != "application/json" && mt != "multipart/form-data" {
@@ -923,6 +929,9 @@ func prepareMetrics(ctx wrapper.HttpContext) bool {
 // injection) is needed. Returns true if the request body must be read.
 // Anthropic-style /messages endpoints include usage by default and skip injection.
 func prepareStream(ctx wrapper.HttpContext, config PluginConfig) bool {
+	if !ctx.HasRequestBody() {
+		return false // see prepareMetrics
+	}
 	contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
 	if baseMediaType(contentType) != "application/json" {
 		return false
