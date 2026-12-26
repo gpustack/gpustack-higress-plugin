@@ -47,6 +47,7 @@ const (
 	headerMCPServer   = "x-gpustack-mcp-server"
 	headerMCPTool     = "x-gpustack-mcp-tool"
 	headerMCPDecision = "x-gpustack-mcp-decision"
+	headerMCPSession  = "mcp-session-id"
 
 	// Credentials that must never reach the upstream MCP server: the caller's
 	// GPUStack key, a cookie session, or an x-api-key. Stripped before the
@@ -57,15 +58,32 @@ const (
 
 	ctxKeyMcpCaller = "gpustack_mcp_caller"
 	ctxKeyToolsList = "gpustack_mcp_tools_list"
+	ctxKeyMcpHub    = "gpustack_mcp_hub"
 
 	anonymousConsumer = "none"
 
-	detailToolDenied      = "gpustack-mcp-provider.tool_denied"
-	detailInvalidRequest  = "gpustack-mcp-provider.invalid_request"
-	detailUnsupportedBody = "gpustack-mcp-provider.unsupported_body"
+	detailToolDenied       = "gpustack-mcp-provider.tool_denied"
+	detailMethodDenied     = "gpustack-mcp-provider.method_denied"
+	detailInvalidRequest   = "gpustack-mcp-provider.invalid_request"
+	detailMethodNotAllowed = "gpustack-mcp-provider.method_not_allowed"
+	detailUnsupportedBody  = "gpustack-mcp-provider.unsupported_body"
 
 	mcpServerIngressPrefix = "mcp-server-"
+	mcpHubIngressPrefix    = "mcp-server-hub-"
 )
+
+// allowedRPCMethods is the closed set of JSON-RPC methods a caller may
+// request. MCP's surface is wider than the tool grants the control plane can
+// express: resources/* and prompts/* have no per-user policy here and are not
+// metered, so a request outside this set is refused before the upstream
+// credential is applied. The order is the order the denial message lists.
+var allowedRPCMethods = []string{
+	"initialize",
+	"server/discover",
+	"tools/list",
+	"tools/call",
+	"ping",
+}
 
 // defaultMaxBodyBytes bounds the request body the plugin buffers to read the
 // JSON-RPC method and tool name. It is deliberately far below the router's
@@ -286,18 +304,43 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPServer, strconv.FormatInt(serverID, 10))
 	}
 
-	// Strip the caller's credential in the header phase, before any body
-	// decision. wasm-go disables body reading for a compressed or binary
-	// body, and the body callback is where injection and the tool verdict
-	// live; without this, such a request would travel with the caller's
-	// GPUStack key intact.
-	stripClientCredentials()
+	hub := isMcpHubRoute(routeName)
+	if hub {
+		// The hub is the control plane and authenticates the caller itself, so
+		// the caller's credential must survive; there is no platform upstream
+		// credential for the hub. A session id has no meaning on this
+		// stateless route and is dropped so a stray value cannot be used for
+		// routing or auth.
+		ctx.SetContext(ctxKeyMcpHub, true)
+		_ = proxywasm.RemoveHttpRequestHeader(headerMCPSession)
+		// POST is the only verb that reaches the method allowlist. OPTIONS is
+		// left for the CORS filter, which runs earlier in AUTHZ when CORS is
+		// enabled; without that exemption a preflight would never reach it.
+		// Every other verb has no meaning on the stateless hub and is refused.
+		if method := requestMethod(); method != "POST" && method != "OPTIONS" {
+			// Nothing is forwarded, so the refusal carries no credential of
+			// either kind.
+			stripClientCredentials()
+			sendMethodNotAllowed(method)
+			return types.ActionPause
+		}
+	} else {
+		// Strip the caller's credential in the header phase, before any body
+		// decision. wasm-go disables body reading for a compressed or binary
+		// body, and the body callback is where injection and the tool verdict
+		// live; without this, such a request would travel with the caller's
+		// GPUStack key intact.
+		stripClientCredentials()
+	}
 
 	contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
 	if !ctx.HasRequestBody() {
-		// No body to read: a GET event stream. The credential is applied now
-		// and no tool verdict is possible.
-		applyUpstreamAuth(config)
+		// No body to read: a GET event stream or a session DELETE. On a
+		// provider route the credential is applied now and no tool verdict is
+		// possible; on the hub there is no credential to apply.
+		if !hub {
+			applyUpstreamAuth(config)
+		}
 		ctx.DontReadRequestBody()
 		return types.ActionContinue
 	}
@@ -324,6 +367,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 
 func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte) types.Action {
 	caller, _ := ctx.GetContext(ctxKeyMcpCaller).(mcpCaller)
+	hub := ctx.GetBoolContext(ctxKeyMcpHub, false)
 
 	// A duplicate object key is a parser differential: gjson reads the first
 	// value, while the provider's JSON parser (Python, JavaScript, Go's
@@ -338,7 +382,7 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 		return types.ActionPause
 	}
 
-	method, tool, isMessage := readRPCRequest(body)
+	method, tool, isMessage, hasID := readRPCRequest(body)
 
 	if isMessage && method == "" {
 		// A JSON-RPC batch, or an object with no method. No single tool can
@@ -352,8 +396,40 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 			-32600, "batch requests are not supported", body)
 		return types.ActionPause
 	}
+
+	// A lifecycle notification (a JSON-RPC message with no id) is not a
+	// capability call. MCP's handshake sends notifications/initialized right
+	// after initialize, and JSON-RPC forbids a response to a notification, so
+	// refusing it would break clients on both route families. Other id-less
+	// messages are still judged by the allowlist and the tool policy below:
+	// an id-less tools/call is still a capability call and must not slip past
+	// the tool policy.
+	if isMessage && !hasID && strings.HasPrefix(method, "notifications/") {
+		if !hub {
+			applyUpstreamAuth(config)
+		}
+		return types.ActionContinue
+	}
+
+	if isMessage && !methodAllowed(method) {
+		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "denied")
+		proxywasm.LogInfof("%s: method %q denied (route policy)", pluginName, method)
+		sendMethodDenied(body, method)
+		return types.ActionPause
+	}
+
 	if isMessage && method == "tools/call" {
 		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPTool, tool)
+		if hub {
+			// The hub is the control plane and applies its own per-caller
+			// gate (mcp_hub.py:98-155). The hub route's global config has no
+			// tool table because the hub has no server row, so a gateway
+			// check would deny every hub call, including the built-in
+			// gpustack_helper___* tools. Forward the call and let the hub's
+			// own response be the verdict. The gateway makes no tool decision
+			// here, so the decision header is left unset.
+			return types.ActionContinue
+		}
 		if !config.toolAllowed(tool, caller) {
 			_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "denied")
 			proxywasm.LogInfof("%s: tools/call %q denied (route policy)", pluginName, tool)
@@ -361,37 +437,47 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 			return types.ActionPause
 		}
 		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "allowed")
-		applyUpstreamAuth(config)
+		if !hub {
+			applyUpstreamAuth(config)
+		}
 		return types.ActionContinue
 	}
 	if isMessage && method == "tools/list" {
-		// The response is filtered below, so ask the upstream for an
-		// identity-encoded body we can read.
-		ctx.SetContext(ctxKeyToolsList, true)
-		_ = proxywasm.RemoveHttpRequestHeader("accept-encoding")
+		// The hub answers discovery from the caller's governed catalog, so
+		// filtering its response with the hub route's empty tool table would
+		// empty it. Provider routes are filtered below.
+		if !hub {
+			ctx.SetContext(ctxKeyToolsList, true)
+			_ = proxywasm.RemoveHttpRequestHeader("accept-encoding")
+		}
 	}
-	applyUpstreamAuth(config)
+	if !hub {
+		applyUpstreamAuth(config)
+	}
 	return types.ActionContinue
 }
 
-// readRPCRequest reads the JSON-RPC method and params.name. A body that is a
-// JSON array is reported as a message with an empty method: JSON-RPC batches
-// are not part of MCP's Streamable HTTP transport, and a batch could carry a
-// tools/call the gateway cannot attribute, so the caller denies it rather
-// than forwarding credentials for it. An object with no method is reported
-// the same way and denied for the same reason.
-func readRPCRequest(body []byte) (method, tool string, isMessage bool) {
+// readRPCRequest reads the JSON-RPC method, params.name and whether the
+// message carried an id. A body that is a JSON array is reported as a message
+// with an empty method: JSON-RPC batches are not part of MCP's Streamable
+// HTTP transport, and a batch could carry a tools/call the gateway cannot
+// attribute, so the caller denies it rather than forwarding credentials for
+// it. An object with no method is reported the same way and denied for the
+// same reason. hasID is false for a notification, which is a message without
+// an id member; `id: null` still counts as an id because the member exists.
+func readRPCRequest(body []byte) (method, tool string, isMessage, hasID bool) {
 	if !gjson.ValidBytes(body) {
-		return "", "", false
+		return "", "", false, false
 	}
 	parsed := gjson.ParseBytes(body)
 	if parsed.IsArray() {
-		return "", "", true
+		return "", "", true, false
 	}
 	if !parsed.IsObject() {
-		return "", "", false
+		return "", "", false, false
 	}
-	return gjson.GetBytes(body, "method").String(), gjson.GetBytes(body, "params.name").String(), true
+	return gjson.GetBytes(body, "method").String(), gjson.GetBytes(body, "params.name").String(),
+		true, gjson.GetBytes(body, "id").Exists()
 }
 
 // hasDuplicateKeys reports whether a JSON document repeats an object key at
@@ -507,6 +593,50 @@ func sendToolDenied(body []byte) {
 	sendJSONRPCError(http.StatusForbidden, detailToolDenied, -32001, "tool not allowed", body)
 }
 
+// sendMethodDenied answers a JSON-RPC method outside the allowlist locally.
+// The message names the rejected method and the full allowed set, so a client
+// integrator can correct the call without reading the gateway's logs.
+func sendMethodDenied(body []byte, method string) {
+	sendJSONRPCError(http.StatusForbidden, detailMethodDenied, -32601,
+		fmt.Sprintf("method %q is not allowed; allowed methods: %s", method, strings.Join(allowedRPCMethods, ", ")),
+		body)
+}
+
+// methodAllowed reports whether a JSON-RPC method is in the closed set.
+func methodAllowed(method string) bool {
+	for _, allowed := range allowedRPCMethods {
+		if method == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// sendMethodNotAllowed answers a non-POST request on the hub route. The hub
+// is stateless and offers no standalone GET stream or DELETE termination, so
+// there is nothing for those verbs to do; the spec permits 405 here. The body
+// and the Allow header both name POST as the only accepted verb.
+func sendMethodNotAllowed(method string) {
+	payload, err := json.Marshal(map[string]interface{}{
+		"error":           "method not allowed",
+		"allowed_methods": []string{"POST"},
+		"received":        method,
+	})
+	if err != nil {
+		payload = []byte(`{"error":"method not allowed","allowed_methods":["POST"]}`)
+	}
+	_ = proxywasm.SendHttpResponseWithDetail(
+		http.StatusMethodNotAllowed,
+		detailMethodNotAllowed,
+		[][2]string{
+			{"content-type", "application/json"},
+			{"allow", "POST"},
+		},
+		payload,
+		-1,
+	)
+}
+
 // sendJSONRPCError is the one local-reply shape: a JSON-RPC error object with
 // the request id when the body carried one, so a client can correlate the
 // refusal with its call.
@@ -539,6 +669,11 @@ func sendJSONRPCError(status uint32, detail string, code int, message string, bo
 }
 
 func onHttpResponseHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Action {
+	if ctx.GetBoolContext(ctxKeyMcpHub, false) {
+		// The hub is stateless: even if the control plane ever emitted a
+		// session id, it must not reach the client and imply a session.
+		_ = proxywasm.RemoveHttpResponseHeader(headerMCPSession)
+	}
 	if !ctx.GetBoolContext(ctxKeyToolsList, false) || !ctx.HasResponseBody() {
 		ctx.DontReadResponseBody()
 		return types.ActionContinue
@@ -618,6 +753,22 @@ func requestHeader(name string) string {
 	return strings.TrimSpace(value)
 }
 
+// requestMethod returns the request's HTTP method, upper-cased. An absent
+// method header is not POST, which is the fail-closed direction for the hub's
+// verb gate.
+func requestMethod() string {
+	return strings.ToUpper(requestHeader(":method"))
+}
+
+// routeLeaf strips the namespace prefix Higress puts on a route name when the
+// ingress lives outside the gateway's own namespace.
+func routeLeaf(routeName string) string {
+	if i := strings.LastIndex(routeName, "/"); i >= 0 {
+		return routeName[i+1:]
+	}
+	return routeName
+}
+
 func baseMediaType(contentType string) string {
 	if i := strings.Index(contentType, ";"); i >= 0 {
 		contentType = contentType[:i]
@@ -633,10 +784,7 @@ func is2xx(status string) bool {
 // mcpServerIDFromRouteName recovers the server id from the ingress name the
 // control plane renders (`mcp-server-<id>`, optionally under a namespace).
 func mcpServerIDFromRouteName(routeName string) (int64, bool) {
-	name := routeName
-	if i := strings.LastIndex(name, "/"); i >= 0 {
-		name = name[i+1:]
-	}
+	name := routeLeaf(routeName)
 	id, ok := strings.CutPrefix(name, mcpServerIngressPrefix)
 	if !ok {
 		return 0, false
@@ -646,4 +794,12 @@ func mcpServerIDFromRouteName(routeName string) (int64, bool) {
 		return 0, false
 	}
 	return n, true
+}
+
+// isMcpHubRoute reports whether the route is the aggregate MCP hub. The
+// control plane names its ingress `mcp-server-hub-mcp`, inside the
+// `mcp-server-` prefix the route gate already covers; the hub has no server
+// row and therefore no per-ingress rule, so it runs on the global config.
+func isMcpHubRoute(routeName string) bool {
+	return strings.HasPrefix(routeLeaf(routeName), mcpHubIngressPrefix)
 }
