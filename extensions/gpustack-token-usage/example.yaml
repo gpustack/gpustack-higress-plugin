@@ -16,6 +16,10 @@ spec:
     # both contexts.
     header_add:
       x-gpustack-internal-token: change-me
+    # Optional: headers for the entry of a deployment without running instances,
+    # and for nothing else.
+    # entry_header_add:
+    #   x-gpustack-entry-token: entry-secret
     # Optional: extend the built-in cluster_name FQDN matchers.
     # additionalClusterNameRegexps:
     #   - "^my-internal-svc(\\.|$)"

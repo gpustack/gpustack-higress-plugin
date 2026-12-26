@@ -33,12 +33,17 @@ import (
 // header_add trust headers are only injected into the upstream request when
 // the FQDN matches one of these (or one of the user-supplied
 // additionalClusterNameRegexps) so trusted headers never flow to third-party
-// upstreams reached via the proxy.
+// upstreams reached via the proxy. The entry of a deployment gets
+// entry_header_add instead of header_add (see entryClusterName).
 var defaultClusterNameRegexps = []string{
 	`^gpustack(-|\.|$)`,
 	`^model-\d+-\d+(\.|$)`,
 	`^provider-\d+(\.|$)`,
 }
+
+// entryClusterName is the entry of a deployment without running instances, where
+// requests wait for one. It has the instance id 0; those of engines start at 1.
+var entryClusterName = regexp.MustCompile(`^model-\d+-0\.(static|dns)$`)
 
 const (
 	pluginName = "gpustack-token-usage"
@@ -256,6 +261,12 @@ const (
 	// absent rather than 0 on the wire.
 	ResponseStatusCodeKey = "gpustack_response_status_code"
 
+	// LocalFailureKey holds the status the client got when the gateway itself
+	// answered in place of the upstream, with anything but a 2xx. Its error
+	// body passes the body callback up to its end like any other, so without
+	// this the report would call the request completed.
+	LocalFailureKey = "gpustack_local_failure"
+
 	// ImageMeteringKey is set for a tracked request to an image endpoint
 	// (ImageOnPathSuffix); its report carries image_count /
 	// image_pixel_count.
@@ -321,7 +332,11 @@ type PluginConfig struct {
 	//   2. Attached to every metrics-report POST sent to Endpoint — the
 	//      report endpoint also lives on the GPUStack backend and validates
 	//      the same token. Sharing one config keeps the secret single-sourced.
-	HeaderAdd            map[string]string
+	HeaderAdd map[string]string
+	// EntryHeaderAdd goes on requests to the entry of a deployment (see
+	// entryClusterName) and nowhere else, and is what opens it. HeaderAdd is
+	// not on these requests.
+	EntryHeaderAdd       map[string]string
 	ReportClient         wrapper.HttpClient
 	RealIPHeader         string
 	ClusterNameMatchers  []*regexp.Regexp
@@ -429,14 +444,14 @@ type ModelUsageMetrics struct {
 	EstimatedOutputToken *int64 `json:"estimated_output_token,omitempty"`
 	StartedAt            int64  `json:"started_at"`
 	CompletedAt          int64  `json:"completed_at"`
-	// StatusCode is the HTTP status the upstream sent (200, 429, 500, ...). It
+	// StatusCode is the HTTP status the upstream sent (200, 429, 500, ...), or
+	// the one the gateway answered with in its place (503, 504). It
 	// is the one field that tells a failed request from another:
 	// completed=false covers a client cancel, an upstream 429 and an upstream
-	// 5xx alike, and only the code says which. Absent when the upstream never
-	// answered: an Envoy-synthesised 503/504 for a reset-before-headers or a
-	// timeout is not the upstream's code and is not captured
-	// (captureResponseStatusCode), so the server stores NULL rather than a
-	// code that reads as an upstream HTTP error. Plugin-raised local replies
+	// 5xx alike, and only the code says which. An Envoy-synthesised 503/504 for a
+	// reset-before-headers or a timeout always comes with completed=false,
+	// while an upstream's own 503 that reached its end has completed=true.
+	// Absent when no response headers were seen. Plugin-raised local replies
 	// (rate-limit 429, ext-auth 401/403) are never reported at all.
 	// The value is the status as seen at this filter's position on the
 	// encoder chain, i.e. after gpustack-ai-proxy has remapped a provider
@@ -612,6 +627,10 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 	config.HeaderAdd = make(map[string]string)
 	for k, v := range json.Get("header_add").Map() {
 		config.HeaderAdd[k] = v.String()
+	}
+	config.EntryHeaderAdd = make(map[string]string)
+	for k, v := range json.Get("entry_header_add").Map() {
+		config.EntryHeaderAdd[k] = v.String()
 	}
 
 	config.RealIPHeader = json.Get("realIPHeader").String()
@@ -813,9 +832,15 @@ func matchesAnyCluster(fqdn string, matchers []*regexp.Regexp) bool {
 // injectTrustHeaders writes realIPHeader and the configured header_add map
 // into the request — but only when the upstream cluster's FQDN matches the
 // configured trust-cluster regexps. For non-matching clusters (e.g. third-
-// party LLM providers) this is a no-op so the gateway-issued trust token
+// party LLM providers) nothing is written so the gateway-issued trust token
 // never leaks. Headers are Replaced (not Added) so a client-supplied value
 // cannot co-exist with the gateway-injected one.
+//
+// A request to the entry of a deployment gets entry_header_add instead of
+// header_add. The added headers are written anew on every pass: the names of
+// both maps are first removed from the request, whatever its upstream is,
+// because an internal redirect, such as the fallback of ai-proxy, starts with
+// the headers of the previous pass.
 //
 // Requires that cluster_name has already been resolved by a preceding filter
 // when this runs in the request-headers phase. In Higress, model-router /
@@ -826,21 +851,31 @@ func matchesAnyCluster(fqdn string, matchers []*regexp.Regexp) bool {
 // no headers are written, so the trust token cannot leak via a misordered
 // filter chain.
 func injectTrustHeaders(config PluginConfig) {
-	if config.RealIPHeader == "" && len(config.HeaderAdd) == 0 {
+	if config.RealIPHeader == "" && len(config.HeaderAdd) == 0 && len(config.EntryHeaderAdd) == 0 {
 		return
+	}
+	for _, names := range []map[string]string{config.HeaderAdd, config.EntryHeaderAdd} {
+		for k := range names {
+			if err := proxywasm.RemoveHttpRequestHeader(k); err != nil {
+				proxywasm.LogWarnf("injectTrustHeaders: failed to remove header %s: %v", k, err)
+			}
+		}
 	}
 	raw, err := proxywasm.GetProperty([]string{"cluster_name"})
 	if err != nil || len(raw) == 0 {
 		proxywasm.LogDebugf("injectTrustHeaders: cluster_name unavailable: %v", err)
 		return
 	}
-	if !matchesAnyCluster(extractClusterFQDN(string(raw)), config.ClusterNameMatchers) {
+	fqdn, headers := extractClusterFQDN(string(raw)), config.HeaderAdd
+	if entryClusterName.MatchString(fqdn) {
+		headers = config.EntryHeaderAdd
+	} else if !matchesAnyCluster(fqdn, config.ClusterNameMatchers) {
 		return
 	}
 	if config.RealIPHeader != "" {
 		writeRealIPHeader(config.RealIPHeader)
 	}
-	for k, v := range config.HeaderAdd {
+	for k, v := range headers {
 		if err := proxywasm.ReplaceHttpRequestHeader(k, v); err != nil {
 			proxywasm.LogWarnf("injectTrustHeaders: failed to replace header %s: %v", k, err)
 		}
@@ -873,7 +908,13 @@ func baseMediaType(contentType string) string {
 
 // prepareMetrics checks whether this request should be tracked for metrics reporting.
 // Returns true if the request body must be read to extract the model name.
+// A request without a body names no model, so there is nothing to report. It must
+// not be held for a body either, whatever its content-type says: Envoy never calls
+// the body callback for it, and nothing else would let it go on.
 func prepareMetrics(ctx wrapper.HttpContext) bool {
+	if !ctx.HasRequestBody() {
+		return false
+	}
 	contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
 	mt := baseMediaType(contentType)
 	if mt != "application/json" && mt != "multipart/form-data" {
@@ -917,6 +958,9 @@ func prepareMetrics(ctx wrapper.HttpContext) bool {
 // injection) is needed. Returns true if the request body must be read.
 // Anthropic-style /messages endpoints include usage by default and skip injection.
 func prepareStream(ctx wrapper.HttpContext, config PluginConfig) bool {
+	if !ctx.HasRequestBody() {
+		return false // see prepareMetrics
+	}
 	contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
 	if baseMediaType(contentType) != "application/json" {
 		return false
@@ -1481,17 +1525,28 @@ func echoRequestID(ctx wrapper.HttpContext, config PluginConfig) {
 // Capturing that code would file a transport failure as an upstream HTTP
 // error. response.code_details is "via_upstream" only for a response the
 // upstream sent, which is the discriminator every other plugin here uses
-// (wrapper.IsResponseFromUpstream). For such a row status_code is absent,
-// so "absent + completed=false" reads as "no upstream response", not as
-// "upstream said 503".
+// (wrapper.IsResponseFromUpstream). What the gateway answered instead is kept
+// apart in LocalFailureKey: the row then carries that status with
+// completed=false, while an upstream's own 503 reached its end.
 func captureResponseStatusCode(ctx wrapper.HttpContext) {
 	status, err := proxywasm.GetHttpResponseHeader(":status")
 	if err != nil {
 		return
 	}
-	if code, ok := upstreamStatusCode(wrapper.IsResponseFromUpstream(), status); ok {
+	fromUpstream := wrapper.IsResponseFromUpstream()
+	if code, ok := upstreamStatusCode(fromUpstream, status); ok {
 		ctx.SetContext(ResponseStatusCodeKey, code)
+	} else if code, ok := localFailure(fromUpstream, status); ok {
+		ctx.SetContext(LocalFailureKey, code)
 	}
+}
+
+// localFailure tells whether the gateway answered the request itself and
+// refused or failed it. A plugin may also answer with a 2xx of its own; the
+// client was served then.
+func localFailure(fromUpstream bool, status string) (int, bool) {
+	code, ok := parseStatusCode(status)
+	return code, ok && !fromUpstream && code/100 != 2
 }
 
 // upstreamStatusCode is the pure decision behind captureResponseStatusCode:
@@ -2576,6 +2631,10 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 	// finish). Set by onStreamingResponseBody when endOfStream=true and by
 	// the response-headers fast path on 2xx upstream status.
 	completed := ctx.GetBoolContext(ResponseCompletedKey, false)
+	statusCode := optionalInt(ctx.GetContext(ResponseStatusCodeKey))
+	if failed := optionalInt(ctx.GetContext(LocalFailureKey)); failed != nil {
+		completed, statusCode = false, failed
+	}
 	metrics := ModelUsageMetrics{
 		Model:               model,
 		InputToken:          resolveInputToken(usage),
@@ -2588,7 +2647,7 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 		RequestContentBytes: contentBytes,
 		StartedAt:           startedAt,
 		CompletedAt:         time.Now().UnixMilli(),
-		StatusCode:          optionalInt(ctx.GetContext(ResponseStatusCodeKey)),
+		StatusCode:          statusCode,
 		TTFTMillis:          optionalInt64(ctx.GetContext(TimeToFirstTokenDuration)),
 		RequestID:           optionalString(ctx.GetStringContext(RequestIDKey, "")),
 		RequestPath:         optionalString(ctx.GetStringContext(RequestPathKey, "")),

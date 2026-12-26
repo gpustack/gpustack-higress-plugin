@@ -33,6 +33,7 @@ package main
 import (
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
 	"github.com/higress-group/wasm-go/pkg/wrapper"
+	"github.com/tidwall/gjson"
 )
 
 const pluginName = "gpustack-lb"
@@ -46,15 +47,31 @@ func init() {
 		// inherit the **deployment-level** knobs from defaultConfig (mode,
 		// health windows, reject body, body params). Topology is not
 		// inherited -- see parseOverrideConfig for the reasoning.
-		wrapper.ParseOverrideConfig(parseConfig, parseOverrideConfig),
+		wrapper.ParseOverrideConfig(startConfig, parseOverrideConfig),
 		wrapper.ProcessRequestHeaders(onHttpRequestHeaders),
 		wrapper.ProcessRequestBody(onHttpRequestBody),
+		// Takes the body wherever BufferRequestBody was not called.
+		wrapper.ProcessStreamingRequestBody(onHttpStreamingRequestBody),
+		wrapper.ProcessResponseHeaders(onHttpResponseHeaders),
 		wrapper.ProcessStreamDone(onHttpStreamDone),
 		// WithRebuildAfterRequests is deliberately not set: requests inside the
 		// rebuild window get a 503, and both roles on this chain sit on the LB
 		// decision path. The other reason is that the round-robin cursor lives
 		// in per-VM memory, so a rebuild would reset it.
 	)
+}
+
+// startConfig parses the deployment-level config and announces a finisher that
+// reports demand (see demand.go). Apart from parseConfig because a metric
+// needs a running host and the parser's tests have none.
+func startConfig(json gjson.Result, config *Config) error {
+	if err := parseConfig(json, config); err != nil {
+		return err
+	}
+	if config.mode == modeFinisher {
+		announceTracking()
+	}
+	return nil
 }
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config Config) types.Action {
@@ -69,6 +86,15 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config Config, body []byte) type
 		return finisherOnBody(ctx, config, body)
 	}
 	return contextOnBody(ctx, config, body)
+}
+
+// onHttpStreamingRequestBody sees the chunks of an upload the finisher follows, and
+// changes none. See passBody.
+func onHttpStreamingRequestBody(ctx wrapper.HttpContext, _ Config, chunk []byte, isLast bool) []byte {
+	if isLast {
+		uploadDone(ctx)
+	}
+	return chunk
 }
 
 func onHttpStreamDone(ctx wrapper.HttpContext, config Config) {
