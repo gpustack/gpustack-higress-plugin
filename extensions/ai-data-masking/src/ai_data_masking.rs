@@ -653,7 +653,55 @@ mod tests {
     // proxy-wasm hostcalls only exist inside the wasm host; stub the ones
     // referenced by logging paths so unit tests can link and run natively
     #[no_mangle]
-    pub extern "C" fn proxy_log(_level: u32, _msg: *const u8, _size: usize) {}
+    pub extern "C" fn proxy_log(_level: u32, _msg: *const u8, _size: usize) -> u32 {
+        0
+    }
+
+    // Every request the tests ask about says it is JSON.
+    #[no_mangle]
+    pub extern "C" fn proxy_get_header_map_value(
+        _map: u32,
+        _key: *const u8,
+        _key_size: usize,
+        value: *mut *mut u8,
+        value_size: *mut usize,
+    ) -> u32 {
+        let bytes = Box::leak(b"application/json".to_vec().into_boxed_slice());
+        unsafe {
+            *value = bytes.as_mut_ptr();
+            *value_size = bytes.len();
+        }
+        0
+    }
+
+    #[no_mangle]
+    pub extern "C" fn proxy_remove_header_map_value(_: u32, _: *const u8, _: usize) -> u32 {
+        0
+    }
+
+    #[no_mangle]
+    pub extern "C" fn proxy_replace_header_map_value(
+        _map: u32,
+        _key: *const u8,
+        _key_size: usize,
+        _value: *const u8,
+        _value_size: usize,
+    ) -> u32 {
+        0
+    }
+
+    #[test]
+    fn a_request_without_a_body_is_not_held() {
+        let mut masking = masking_with_deny_words(&["secret"]);
+        assert!(matches!(
+            masking.on_http_request_headers(4, true),
+            HeaderAction::Continue
+        ));
+        assert!(matches!(
+            masking.on_http_request_headers(4, false),
+            HeaderAction::StopIteration
+        ));
+    }
 
     fn masking_with_deny_words(words: &[&str]) -> AiDataMasking {
         let config = AiDataMaskingConfig {
@@ -827,9 +875,12 @@ impl HttpContext for AiDataMasking {
     fn on_http_request_headers(
         &mut self,
         _num_headers: usize,
-        _end_of_stream: bool,
+        end_of_stream: bool,
     ) -> HeaderAction {
-        if has_request_body() {
+        // has_request_body only looks at the headers, and clients send a
+        // content-type without a body too. Envoy never calls the body callback
+        // for those, so holding one would hold it forever.
+        if !end_of_stream && has_request_body() {
             self.set_http_request_header("Content-Length", None);
             HeaderAction::StopIteration
         } else {
