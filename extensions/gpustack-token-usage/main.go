@@ -256,6 +256,12 @@ const (
 	// absent rather than 0 on the wire.
 	ResponseStatusCodeKey = "gpustack_response_status_code"
 
+	// LocalFailureKey holds the status the client got when the gateway itself
+	// answered in place of the upstream, with anything but a 2xx. Its error
+	// body passes the body callback up to its end like any other, so without
+	// this the report would call the request completed.
+	LocalFailureKey = "gpustack_local_failure"
+
 	// ImageMeteringKey is set for a tracked request to an image endpoint
 	// (ImageOnPathSuffix); its report carries image_count /
 	// image_pixel_count.
@@ -429,14 +435,14 @@ type ModelUsageMetrics struct {
 	EstimatedOutputToken *int64 `json:"estimated_output_token,omitempty"`
 	StartedAt            int64  `json:"started_at"`
 	CompletedAt          int64  `json:"completed_at"`
-	// StatusCode is the HTTP status the upstream sent (200, 429, 500, ...). It
+	// StatusCode is the HTTP status the upstream sent (200, 429, 500, ...), or
+	// the one the gateway answered with in its place (503, 504). It
 	// is the one field that tells a failed request from another:
 	// completed=false covers a client cancel, an upstream 429 and an upstream
-	// 5xx alike, and only the code says which. Absent when the upstream never
-	// answered: an Envoy-synthesised 503/504 for a reset-before-headers or a
-	// timeout is not the upstream's code and is not captured
-	// (captureResponseStatusCode), so the server stores NULL rather than a
-	// code that reads as an upstream HTTP error. Plugin-raised local replies
+	// 5xx alike, and only the code says which. An Envoy-synthesised 503/504 for a
+	// reset-before-headers or a timeout always comes with completed=false,
+	// while an upstream's own 503 that reached its end has completed=true.
+	// Absent when no response headers were seen. Plugin-raised local replies
 	// (rate-limit 429, ext-auth 401/403) are never reported at all.
 	// The value is the status as seen at this filter's position on the
 	// encoder chain, i.e. after gpustack-ai-proxy has remapped a provider
@@ -1481,17 +1487,28 @@ func echoRequestID(ctx wrapper.HttpContext, config PluginConfig) {
 // Capturing that code would file a transport failure as an upstream HTTP
 // error. response.code_details is "via_upstream" only for a response the
 // upstream sent, which is the discriminator every other plugin here uses
-// (wrapper.IsResponseFromUpstream). For such a row status_code is absent,
-// so "absent + completed=false" reads as "no upstream response", not as
-// "upstream said 503".
+// (wrapper.IsResponseFromUpstream). What the gateway answered instead is kept
+// apart in LocalFailureKey: the row then carries that status with
+// completed=false, while an upstream's own 503 reached its end.
 func captureResponseStatusCode(ctx wrapper.HttpContext) {
 	status, err := proxywasm.GetHttpResponseHeader(":status")
 	if err != nil {
 		return
 	}
-	if code, ok := upstreamStatusCode(wrapper.IsResponseFromUpstream(), status); ok {
+	fromUpstream := wrapper.IsResponseFromUpstream()
+	if code, ok := upstreamStatusCode(fromUpstream, status); ok {
 		ctx.SetContext(ResponseStatusCodeKey, code)
+	} else if code, ok := localFailure(fromUpstream, status); ok {
+		ctx.SetContext(LocalFailureKey, code)
 	}
+}
+
+// localFailure tells whether the gateway answered the request itself and
+// refused or failed it. A plugin may also answer with a 2xx of its own; the
+// client was served then.
+func localFailure(fromUpstream bool, status string) (int, bool) {
+	code, ok := parseStatusCode(status)
+	return code, ok && !fromUpstream && code/100 != 2
 }
 
 // upstreamStatusCode is the pure decision behind captureResponseStatusCode:
@@ -2576,6 +2593,10 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 	// finish). Set by onStreamingResponseBody when endOfStream=true and by
 	// the response-headers fast path on 2xx upstream status.
 	completed := ctx.GetBoolContext(ResponseCompletedKey, false)
+	statusCode := optionalInt(ctx.GetContext(ResponseStatusCodeKey))
+	if failed := optionalInt(ctx.GetContext(LocalFailureKey)); failed != nil {
+		completed, statusCode = false, failed
+	}
 	metrics := ModelUsageMetrics{
 		Model:               model,
 		InputToken:          resolveInputToken(usage),
@@ -2588,7 +2609,7 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 		RequestContentBytes: contentBytes,
 		StartedAt:           startedAt,
 		CompletedAt:         time.Now().UnixMilli(),
-		StatusCode:          optionalInt(ctx.GetContext(ResponseStatusCodeKey)),
+		StatusCode:          statusCode,
 		TTFTMillis:          optionalInt64(ctx.GetContext(TimeToFirstTokenDuration)),
 		RequestID:           optionalString(ctx.GetStringContext(RequestIDKey, "")),
 		RequestPath:         optionalString(ctx.GetStringContext(RequestPathKey, "")),
