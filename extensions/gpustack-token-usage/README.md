@@ -54,6 +54,12 @@ realIPHeader: x-gpustack-real-ip
 header_add:
   x-gpustack-internal-token: "shared-secret"
 
+# Optional: static headers for requests to the entry of a deployment without
+# running instances (`model-<id>-0`), and for nothing else. `header_add` is not
+# on these requests.
+entry_header_add:
+  x-gpustack-entry-token: "entry-secret"
+
 # Optional: extra regular expressions matched against the cluster_name FQDN.
 # Added to the built-in defaults; does not replace them.
 additionalClusterNameRegexps:
@@ -149,7 +155,13 @@ The plugin reads the `cluster_name` property (Envoy form `outbound|<port>|<subse
 | `^model-\d+-\d+(\.\|$)`       | GPUStack model instances (`model-<id>-<instance>[.suffix]`)          |
 | `^provider-\d+(\.\|$)`        | GPUStack providers (`provider-<id>[.suffix]`)                        |
 
-Headers are injected **only** when the FQDN matches one of these patterns or one of the `additionalClusterNameRegexps`. Every other upstream is passed through untouched — the trust token never leaks to third-party LLM providers reached via the proxy.
+Headers are injected **only** when the FQDN matches one of these patterns or one of the `additionalClusterNameRegexps`. Every other upstream gets none of them — the trust token never leaks to third-party LLM providers reached via the proxy.
+
+### The entry of a deployment
+
+A deployment without running instances has an entry (`model-<id>-0.static` or `.dns`) where requests wait for an instance to start. Whoever gets in there is not asked for an API key again, so the entry has a secret of its own: requests to it get the headers of `entry_header_add` instead of those of `header_add`, and no other request gets them.
+
+The names in `header_add` and `entry_header_add` belong to the gateway. The plugin writes these headers anew on every pass: it removes the names from the request first, whatever the upstream is, and then adds those meant for that upstream. This also holds when `ai-proxy` falls back through an internal redirect, which starts with the headers of the pass before it. Do not use a name there that clients send for their own purposes, such as `authorization`.
 
 ### Threat model
 

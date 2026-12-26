@@ -33,12 +33,17 @@ import (
 // header_add trust headers are only injected into the upstream request when
 // the FQDN matches one of these (or one of the user-supplied
 // additionalClusterNameRegexps) so trusted headers never flow to third-party
-// upstreams reached via the proxy.
+// upstreams reached via the proxy. The entry of a deployment gets
+// entry_header_add instead of header_add (see entryClusterName).
 var defaultClusterNameRegexps = []string{
 	`^gpustack(-|\.|$)`,
 	`^model-\d+-\d+(\.|$)`,
 	`^provider-\d+(\.|$)`,
 }
+
+// entryClusterName is the entry of a deployment without running instances, where
+// requests wait for one. It has the instance id 0; those of engines start at 1.
+var entryClusterName = regexp.MustCompile(`^model-\d+-0\.(static|dns)$`)
 
 const (
 	pluginName = "gpustack-token-usage"
@@ -327,7 +332,11 @@ type PluginConfig struct {
 	//   2. Attached to every metrics-report POST sent to Endpoint — the
 	//      report endpoint also lives on the GPUStack backend and validates
 	//      the same token. Sharing one config keeps the secret single-sourced.
-	HeaderAdd            map[string]string
+	HeaderAdd map[string]string
+	// EntryHeaderAdd goes on requests to the entry of a deployment (see
+	// entryClusterName) and nowhere else, and is what opens it. HeaderAdd is
+	// not on these requests.
+	EntryHeaderAdd       map[string]string
 	ReportClient         wrapper.HttpClient
 	RealIPHeader         string
 	ClusterNameMatchers  []*regexp.Regexp
@@ -619,6 +628,10 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 	for k, v := range json.Get("header_add").Map() {
 		config.HeaderAdd[k] = v.String()
 	}
+	config.EntryHeaderAdd = make(map[string]string)
+	for k, v := range json.Get("entry_header_add").Map() {
+		config.EntryHeaderAdd[k] = v.String()
+	}
 
 	config.RealIPHeader = json.Get("realIPHeader").String()
 
@@ -819,9 +832,15 @@ func matchesAnyCluster(fqdn string, matchers []*regexp.Regexp) bool {
 // injectTrustHeaders writes realIPHeader and the configured header_add map
 // into the request — but only when the upstream cluster's FQDN matches the
 // configured trust-cluster regexps. For non-matching clusters (e.g. third-
-// party LLM providers) this is a no-op so the gateway-issued trust token
+// party LLM providers) nothing is written so the gateway-issued trust token
 // never leaks. Headers are Replaced (not Added) so a client-supplied value
 // cannot co-exist with the gateway-injected one.
+//
+// A request to the entry of a deployment gets entry_header_add instead of
+// header_add. The added headers are written anew on every pass: the names of
+// both maps are first removed from the request, whatever its upstream is,
+// because an internal redirect, such as the fallback of ai-proxy, starts with
+// the headers of the previous pass.
 //
 // Requires that cluster_name has already been resolved by a preceding filter
 // when this runs in the request-headers phase. In Higress, model-router /
@@ -832,21 +851,31 @@ func matchesAnyCluster(fqdn string, matchers []*regexp.Regexp) bool {
 // no headers are written, so the trust token cannot leak via a misordered
 // filter chain.
 func injectTrustHeaders(config PluginConfig) {
-	if config.RealIPHeader == "" && len(config.HeaderAdd) == 0 {
+	if config.RealIPHeader == "" && len(config.HeaderAdd) == 0 && len(config.EntryHeaderAdd) == 0 {
 		return
+	}
+	for _, names := range []map[string]string{config.HeaderAdd, config.EntryHeaderAdd} {
+		for k := range names {
+			if err := proxywasm.RemoveHttpRequestHeader(k); err != nil {
+				proxywasm.LogWarnf("injectTrustHeaders: failed to remove header %s: %v", k, err)
+			}
+		}
 	}
 	raw, err := proxywasm.GetProperty([]string{"cluster_name"})
 	if err != nil || len(raw) == 0 {
 		proxywasm.LogDebugf("injectTrustHeaders: cluster_name unavailable: %v", err)
 		return
 	}
-	if !matchesAnyCluster(extractClusterFQDN(string(raw)), config.ClusterNameMatchers) {
+	fqdn, headers := extractClusterFQDN(string(raw)), config.HeaderAdd
+	if entryClusterName.MatchString(fqdn) {
+		headers = config.EntryHeaderAdd
+	} else if !matchesAnyCluster(fqdn, config.ClusterNameMatchers) {
 		return
 	}
 	if config.RealIPHeader != "" {
 		writeRealIPHeader(config.RealIPHeader)
 	}
-	for k, v := range config.HeaderAdd {
+	for k, v := range headers {
 		if err := proxywasm.ReplaceHttpRequestHeader(k, v); err != nil {
 			proxywasm.LogWarnf("injectTrustHeaders: failed to replace header %s: %v", k, err)
 		}
