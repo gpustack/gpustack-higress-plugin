@@ -176,6 +176,12 @@ type Candidate struct {
 	// mapping table -- see Key.
 	TargetID string `json:"targetId,omitempty"`
 
+	// ModelID is the deployment this candidate serves, when the publisher says
+	// so. The service name carries it for a plain instance, but not for a
+	// deployment reached through another cluster's gateway. It names the
+	// deployment in metrics and takes no part in selection or in Key.
+	ModelID string `json:"modelId,omitempty"`
+
 	Kind string `json:"kind"`
 
 	// MaxRunningRequests is this candidate's concurrency cap, published so the
