@@ -36,11 +36,11 @@ func TestParseStatusCode(t *testing.T) {
 }
 
 func TestUpstreamStatusCode(t *testing.T) {
-	// Regression: an upstream reset before headers / a response timeout makes
-	// Envoy synthesise a 503/504 local reply after the connection was opened,
-	// so upstream.address is set and the row IS reported. That code is not
-	// the upstream's and must not be captured -- absent + completed=false is
-	// the "no upstream response" signal, 503 would read as an upstream error.
+	// An upstream reset before headers / a response timeout makes Envoy
+	// synthesise a 503/504 local reply after the connection was opened, so
+	// upstream.address is set and the row IS reported. That code is not the
+	// upstream's: it is kept apart (localFailure), because the request must
+	// then not be reported as completed.
 	for _, status := range []string{"503", "504", "200"} {
 		if code, ok := upstreamStatusCode(false, status); ok || code != 0 {
 			t.Errorf("local reply %q must not be captured, got %d, %v", status, code, ok)
