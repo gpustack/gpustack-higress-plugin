@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm"
@@ -1145,6 +1146,26 @@ func buildBaseMetrics(ctx wrapper.HttpContext, config PluginConfig, headers [][2
 	return m
 }
 
+// decodeHeaderValue returns a header value as valid UTF-8 text. Header
+// bytes on the wire are latin-1 (RFC 7230 obs-text), but some clients
+// send UTF-8 bytes instead; a value that is already valid UTF-8 is kept
+// verbatim, and anything else is decoded byte by byte as latin-1.
+// Copying the raw bytes into the report unchanged let json.Marshal
+// replace every invalid byte with U+FFFD, so a non-ASCII attribution
+// value was stored as mojibake no filter could match
+// (gpustack/gpustack#7522).
+func decodeHeaderValue(v string) string {
+	if utf8.ValidString(v) {
+		return v
+	}
+	var sb strings.Builder
+	sb.Grow(len(v) * 2)
+	for i := 0; i < len(v); i++ {
+		sb.WriteRune(rune(v[i]))
+	}
+	return sb.String()
+}
+
 // applyAttributionHeaders fills m.Attributes from the configured
 // attribution dimensions. A pure function over the header list so it is
 // unit-testable without a wasm host (buildBaseMetrics reads the model name
@@ -1156,7 +1177,7 @@ func applyAttributionHeaders(m *ModelUsageMetrics, dims []AttributionHeader, hea
 				if m.Attributes == nil {
 					m.Attributes = make(map[string]string, len(dims))
 				}
-				m.Attributes[a.Attribute] = h[1]
+				m.Attributes[a.Attribute] = decodeHeaderValue(h[1])
 				break
 			}
 		}

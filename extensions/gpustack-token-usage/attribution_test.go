@@ -91,3 +91,34 @@ func TestParseAttributionHeadersRejectsMalformed(t *testing.T) {
 		}
 	}
 }
+
+// Non-ASCII attribution values must survive into the report: header
+// bytes are latin-1 on the wire, so copying them raw let json.Marshal
+// replace each invalid UTF-8 byte with U+FFFD (gpustack/gpustack#7522).
+// A value already sent as UTF-8 stays verbatim.
+func TestAttributionHeadersNonASCII(t *testing.T) {
+	dims := []AttributionHeader{{Header: "user-agent", Attribute: "user_agent"}}
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"latin-1 bytes", "audit-ua/caf\xe9-\xf1-\xfcmlaut", "audit-ua/café-ñ-ümlaut"},
+		{"utf-8 bytes", "audit-ua/café-ñ-ümlaut", "audit-ua/café-ñ-ümlaut"},
+		{"ascii", "audit-ua/1.0", "audit-ua/1.0"},
+	}
+	for _, tc := range cases {
+		m := &ModelUsageMetrics{}
+		applyAttributionHeaders(m, dims, [][2]string{{"User-Agent", tc.raw}})
+		if got := m.Attributes["user_agent"]; got != tc.want {
+			t.Errorf("%s: attribute = %q, want %q", tc.name, got, tc.want)
+		}
+		body, err := json.Marshal(m)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", tc.name, err)
+		}
+		if strings.Contains(string(body), "\ufffd") {
+			t.Errorf("%s: serialized payload carries U+FFFD: %s", tc.name, body)
+		}
+	}
+}
