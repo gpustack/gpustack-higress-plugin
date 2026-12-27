@@ -1556,8 +1556,21 @@ func captureImageRequest(ctx wrapper.HttpContext, p imageRequestParams, headers 
 // is not read at all.
 func prepareImageResponse(ctx wrapper.HttpContext) types.Action {
 	if !is2xx(ctx) {
-		// Nothing is metered for a failed request; its body is not needed.
-		ctx.DontReadResponseBody()
+		// Nothing is metered for a failed request, but `completed` still
+		// says whether the response reached its end, as it does for chat,
+		// embeddings and rerank, whose error bodies pass the body callback.
+		// Observe a readable error body so its end-of-stream sets the flag;
+		// computeImageUsage reports zero images for any non-2xx.
+		if !ctx.HasResponseBody() || ctx.IsBinaryResponseBody() {
+			// No body callback will run: a header-only error stays
+			// completed=false, as a header-only error does elsewhere, and a
+			// body the plugin cannot read cannot signal its own end.
+			ctx.DontReadResponseBody()
+			return types.ActionContinue
+		}
+		contentType, _ := proxywasm.GetHttpResponseHeader("content-type")
+		sse := strings.Contains(strings.ToLower(contentType), "text/event-stream")
+		ctx.SetContext(ImageScannerKey, newImageResponseScanner(sse))
 		return types.ActionContinue
 	}
 	if !ctx.HasResponseBody() {
