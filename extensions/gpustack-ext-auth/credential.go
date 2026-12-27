@@ -289,6 +289,14 @@ type keyEntry struct {
 	// the server should take effect on the next request, not on the next
 	// marker expiry.
 	Priority *int64 `json:"priority,omitempty"`
+
+	// Verified API key identity metadata stamped onto the request for
+	// gpustack-token-usage so usage attribution survives key deletion before
+	// the batched usage report flushes (gpustack/gpustack#7584).
+	KeyID            *int64 `json:"key_id,omitempty"`
+	Name             string `json:"name,omitempty"`
+	IsCustom         bool   `json:"is_custom,omitempty"`
+	OwnerPrincipalID *int64 `json:"owner_principal_id,omitempty"`
 }
 
 // expired reports whether the entry's lifetime has run out as of now.
@@ -322,6 +330,13 @@ type refEntry struct {
 	// resolved identities whose priority ai-proxy must be able to learn, so
 	// it has to be readable from this table too.
 	Priority *int64 `json:"priority,omitempty"`
+
+	// Verified API key identity metadata matching keyEntry (the ref map key
+	// itself is api_keys.id when KeyID is omitted).
+	KeyID            *int64 `json:"key_id,omitempty"`
+	Name             string `json:"name,omitempty"`
+	IsCustom         bool   `json:"is_custom,omitempty"`
+	OwnerPrincipalID *int64 `json:"owner_principal_id,omitempty"`
 }
 
 func (e refEntry) expired(now time.Time) bool {

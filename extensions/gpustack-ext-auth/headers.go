@@ -83,7 +83,26 @@ const (
 	// same name is relayed via allowed_upstream_headers, so an absent header
 	// always means "unconfigured" and never "forged".
 	headerRequestPriority = "x-gpustack-request-priority"
+
+	// Verified API key identity headers stamped at authentication time and
+	// consumed by gpustack-token-usage for usage reporting (gpustack#7584).
+	// Any client-supplied copy is dropped at the start of the request phase
+	// and never forwarded to /token-auth; gpustack-token-usage strips them
+	// before the request reaches the upstream model.
+	headerApiKeyID            = "x-gpustack-api-key-id"
+	headerApiKeyName          = "x-gpustack-api-key-name"
+	headerApiKeyIsCustom      = "x-gpustack-api-key-is-custom"
+	headerConsumerPrincipalID = "x-gpustack-consumer-principal-id"
 )
+
+// apiKeyIdentityHeadersList enumerates the verified API-key identity headers
+// owned by this plugin.
+var apiKeyIdentityHeadersList = []string{
+	headerApiKeyID,
+	headerApiKeyName,
+	headerApiKeyIsCustom,
+	headerConsumerPrincipalID,
+}
 
 // credentialHeaders are the request headers that carry an end-user credential.
 // Form B strips all of them from the authorization call: having asserted an

@@ -15,6 +15,7 @@ package main
 
 import (
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -258,6 +259,9 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	// server-authorised path the server's own copy arrives later through
 	// allowed_upstream_headers.
 	_ = proxywasm.RemoveHttpRequestHeader(headerRequestPriority)
+	for _, name := range apiKeyIdentityHeadersList {
+		_ = proxywasm.RemoveHttpRequestHeader(name)
+	}
 
 	if !config.Authz.ready() {
 		log.Errorf("%s: authz endpoint is not configured; failing closed", pluginName)
@@ -618,9 +622,43 @@ func applyUpstreamRewrites(config PluginConfig, consumer string, id identity, no
 	if priority, ok := requestPriority(config, id, now, relayed == nil); ok {
 		_ = proxywasm.ReplaceHttpRequestHeader(headerRequestPriority, priority)
 	}
+	// Populate verified API-key identity from local_auth when /token-auth did
+	// not already supply it (local-allow skip or outage fallback). When the
+	// server answered /token-auth, its live DB headers outrank the cached table.
+	_, relayedKeyID := proxywasm.GetHttpRequestHeader(headerApiKeyID)
+	if relayedKeyID != nil {
+		for _, h := range apiKeyIdentityHeaders(config, id, now) {
+			_ = proxywasm.ReplaceHttpRequestHeader(h[0], h[1])
+		}
+	}
 	for _, name := range config.UpstreamRequest.HeadersToRemove {
 		_ = proxywasm.RemoveHttpRequestHeader(name)
 	}
+}
+
+// apiKeyIdentityHeaders builds the verified API-key identity headers from the
+// local_auth table for a resolved key identity. Pure so tests can verify it
+// without a proxy-wasm host.
+func apiKeyIdentityHeaders(config PluginConfig, id identity, now time.Time) [][2]string {
+	if !config.LocalAuth.Enabled || id.State != identityResolved || id.Anonymous {
+		return nil
+	}
+	meta, ok := config.LocalAuth.apiKeyIdentity(id, now)
+	if !ok {
+		return nil
+	}
+	headers := make([][2]string, 0, 4)
+	headers = append(headers,
+		[2]string{headerApiKeyID, strconv.FormatInt(meta.KeyID, 10)},
+		[2]string{headerApiKeyIsCustom, strconv.FormatBool(meta.IsCustom)},
+	)
+	if meta.Name != "" {
+		headers = append(headers, [2]string{headerApiKeyName, url.PathEscape(meta.Name)})
+	}
+	if meta.OwnerPrincipalID != nil {
+		headers = append(headers, [2]string{headerConsumerPrincipalID, strconv.FormatInt(*meta.OwnerPrincipalID, 10)})
+	}
+	return headers
 }
 
 // requestPriority renders the caller's inference request priority as the
@@ -1059,6 +1097,9 @@ func buildAuthzRequestHeaders(config PluginConfig, info requestInfo, requestHead
 	// reads it -- so a copy on the authorization call could only be the
 	// client's, and the request phase already removed it.
 	authzHeaders.Del(headerRequestPriority)
+	for _, name := range apiKeyIdentityHeadersList {
+		authzHeaders.Del(name)
+	}
 
 	// Anonymity is not an identity to assert: telling the server authentication
 	// is done while naming nobody would have it skip the check and evaluate
@@ -1111,26 +1152,41 @@ func relayUpstreamHeader(config PluginConfig, name, value string) bool {
 	if !relayResponseHeader(config, name) {
 		return false
 	}
-	if strings.EqualFold(name, headerRequestPriority) {
+	switch {
+	case strings.EqualFold(name, headerRequestPriority):
 		_, ok := parseRequestPriority(value)
 		return ok
+	case strings.EqualFold(name, headerApiKeyID), strings.EqualFold(name, headerConsumerPrincipalID):
+		_, ok := parsePositiveInt64(value)
+		return ok
+	case strings.EqualFold(name, headerApiKeyIsCustom):
+		return strings.EqualFold(value, "true") || strings.EqualFold(value, "false")
+	case strings.EqualFold(name, headerApiKeyName):
+		return strings.TrimSpace(value) != ""
 	}
 	return true
+}
+
+func isAPIKeyIdentityHeader(name string) bool {
+	for _, h := range apiKeyIdentityHeadersList {
+		if strings.EqualFold(name, h) {
+			return true
+		}
+	}
+	return false
 }
 
 // relayResponseHeader decides whether a header from the authorization
 // response continues to the upstream request.
 //
-// Besides the operator's matcher, two headers travel unconditionally because
-// they have one fixed meaning this plugin owns: the marker (see isMarkerHeader)
-// and the request priority. For the priority the server is the only source
-// when the identity was its to name -- a credential this plugin cannot verify
-// has no table entry to read a value from -- so requiring it in
-// allowed_upstream_headers would only create a way to lose it.
+// Besides the operator's matcher, the marker (see isMarkerHeader), the request
+// priority, and the verified API-key identity headers travel unconditionally
+// because they have fixed meanings this plugin owns.
 func relayResponseHeader(config PluginConfig, name string) bool {
 	return matchesHeader(config.Authz.AllowedUpstreamHeaders, name) ||
 		isMarkerHeader(config, name) ||
-		strings.EqualFold(name, headerRequestPriority)
+		strings.EqualFold(name, headerRequestPriority) ||
+		isAPIKeyIdentityHeader(name)
 }
 
 // applyMarker replaces the marker on the upstream request with one this plugin

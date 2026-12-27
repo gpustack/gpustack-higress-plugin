@@ -322,6 +322,63 @@ func (l LocalAuth) priority(id identity, now time.Time) (int64, bool) {
 	return *p, true
 }
 
+// apiKeyIdentityMeta is the verified API-key identity carried in local_auth
+// table entries and stamped onto requests for gpustack-token-usage.
+type apiKeyIdentityMeta struct {
+	KeyID            int64
+	Name             string
+	IsCustom         bool
+	OwnerPrincipalID *int64
+}
+
+// apiKeyIdentity reports the verified API-key identity for a live table entry.
+// Returns false when the entry is missing, expired, or predates key identity
+// publishing (so older CRs never fabricate is_custom=false).
+func (l LocalAuth) apiKeyIdentity(id identity, now time.Time) (apiKeyIdentityMeta, bool) {
+	switch {
+	case id.AccessKey != "":
+		entry, ok := l.Keys[id.AccessKey]
+		if !ok || entry.expired(now) || entry.KeyID == nil {
+			return apiKeyIdentityMeta{}, false
+		}
+		return apiKeyIdentityMeta{
+			KeyID:            *entry.KeyID,
+			Name:             entry.Name,
+			IsCustom:         entry.IsCustom,
+			OwnerPrincipalID: entry.OwnerPrincipalID,
+		}, true
+	case id.Ref != "":
+		entry, ok := l.Refs[id.Ref]
+		if !ok || entry.expired(now) {
+			return apiKeyIdentityMeta{}, false
+		}
+		// Require explicit identity metadata (key_id, name, is_custom, or
+		// owner_principal_id) so an older CR entry predating this feature
+		// does not emit a spurious is_custom=false for a custom key.
+		if entry.KeyID == nil && entry.Name == "" && !entry.IsCustom && entry.OwnerPrincipalID == nil {
+			return apiKeyIdentityMeta{}, false
+		}
+		var keyID int64
+		if entry.KeyID != nil {
+			keyID = *entry.KeyID
+		} else {
+			parsed, ok := parsePositiveInt64(id.Ref)
+			if !ok {
+				return apiKeyIdentityMeta{}, false
+			}
+			keyID = parsed
+		}
+		return apiKeyIdentityMeta{
+			KeyID:            keyID,
+			Name:             entry.Name,
+			IsCustom:         entry.IsCustom,
+			OwnerPrincipalID: entry.OwnerPrincipalID,
+		}, true
+	default:
+		return apiKeyIdentityMeta{}, false
+	}
+}
+
 // Authz is the authorization call: endpoint, and which headers cross it in
 // each direction. Structurally upstream's `http_service`.
 type Authz struct {
@@ -581,12 +638,16 @@ func parseLocalAuth(raw gjson.Result, local *LocalAuth) error {
 				return false
 			}
 			keys[accessKey] = keyEntry{
-				Exp:             optionalUnixSeconds(entry.Get("exp")),
-				Digest:          digest,
-				UserID:          entry.Get("user_id").Int(),
-				Unrestricted:    entry.Get("unrestricted").Bool(),
-				McpUnrestricted: entry.Get("mcp_unrestricted").Bool(),
-				Priority:        optionalPriority(entry.Get("priority")),
+				Exp:              optionalUnixSeconds(entry.Get("exp")),
+				Digest:           digest,
+				UserID:           entry.Get("user_id").Int(),
+				Unrestricted:     entry.Get("unrestricted").Bool(),
+				McpUnrestricted:  entry.Get("mcp_unrestricted").Bool(),
+				Priority:         optionalPriority(entry.Get("priority")),
+				KeyID:            optionalPositiveInt64(entry.Get("key_id")),
+				Name:             optionalStringField(entry.Get("name")),
+				IsCustom:         entry.Get("is_custom").Bool(),
+				OwnerPrincipalID: optionalPositiveInt64(entry.Get("owner_principal_id")),
 			}
 			return true
 		})
@@ -599,10 +660,14 @@ func parseLocalAuth(raw gjson.Result, local *LocalAuth) error {
 		refs := make(map[string]refEntry)
 		v.ForEach(func(k, entry gjson.Result) bool {
 			refs[k.String()] = refEntry{
-				Exp:             optionalUnixSeconds(entry.Get("exp")),
-				Unrestricted:    entry.Get("unrestricted").Bool(),
-				McpUnrestricted: entry.Get("mcp_unrestricted").Bool(),
-				Priority:        optionalPriority(entry.Get("priority")),
+				Exp:              optionalUnixSeconds(entry.Get("exp")),
+				Unrestricted:     entry.Get("unrestricted").Bool(),
+				McpUnrestricted:  entry.Get("mcp_unrestricted").Bool(),
+				Priority:         optionalPriority(entry.Get("priority")),
+				KeyID:            optionalPositiveInt64(entry.Get("key_id")),
+				Name:             optionalStringField(entry.Get("name")),
+				IsCustom:         entry.Get("is_custom").Bool(),
+				OwnerPrincipalID: optionalPositiveInt64(entry.Get("owner_principal_id")),
 			}
 			return true
 		})
@@ -659,6 +724,33 @@ func optionalPriority(v gjson.Result) *int64 {
 		return nil
 	}
 	return &priority
+}
+
+// parsePositiveInt64 parses a strictly positive decimal int64 literal.
+func parsePositiveInt64(raw string) (int64, bool) {
+	n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+func optionalPositiveInt64(v gjson.Result) *int64 {
+	if !v.Exists() || v.Type != gjson.Number {
+		return nil
+	}
+	n, ok := parsePositiveInt64(v.Raw)
+	if !ok {
+		return nil
+	}
+	return &n
+}
+
+func optionalStringField(v gjson.Result) string {
+	if !v.Exists() || v.Type != gjson.String {
+		return ""
+	}
+	return v.String()
 }
 
 func parseAuthz(raw gjson.Result, authz *Authz) error {

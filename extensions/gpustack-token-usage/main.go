@@ -111,10 +111,19 @@ const (
 	// can seed, and the original spelling is not worth that trust question.
 	RequestPathKey = "gpustack_request_path"
 
-	// RequestMethodKey holds the request's HTTP method (`POST`), captured at
-	// the request header phase beside the path: the two name the endpoint
-	// together, and a path means different things under different methods.
+	// RequestMethodKey holds the HTTP method (`POST`), captured at the request
+	// header phase beside the path: the two name the endpoint together, and a
+	// path means different things under different methods.
 	RequestMethodKey = "gpustack_request_method"
+
+	// Verified API-key identity headers stamped by gpustack-ext-auth at
+	// authentication time (gpustack/gpustack#7584). Read into BaseMetricsKey
+	// and stripped before forwarding upstream so internal key metadata never
+	// leaks to third-party model providers.
+	apiKeyIDHeader            = "x-gpustack-api-key-id"
+	apiKeyNameHeader          = "x-gpustack-api-key-name"
+	apiKeyIsCustomHeader      = "x-gpustack-api-key-is-custom"
+	consumerPrincipalIDHeader = "x-gpustack-consumer-principal-id"
 
 	// UpstreamResponseIDKey holds the id the model's own response carries:
 	// `id` for OpenAI Chat Completions and for every non-streaming body,
@@ -492,13 +501,17 @@ type ModelUsageMetrics struct {
 	// response arrived. Reported beside RequestID rather than instead of it
 	// because it is what a caller reading an SDK response actually has in
 	// hand, and the only id a third-party provider can be asked about.
-	UpstreamResponseID *string `json:"upstream_response_id,omitempty"`
-	UserID             *int64  `json:"user_id,omitempty"`
-	ModelID            *int64  `json:"model_id,omitempty"`
-	ModelRouteID       *int64  `json:"model_route_id,omitempty"`
-	ProviderID         *int64  `json:"provider_id,omitempty"`
-	AccessKey          *string `json:"access_key,omitempty"`
-	OrganizationID     *string `json:"organization_id,omitempty"`
+	UpstreamResponseID  *string `json:"upstream_response_id,omitempty"`
+	UserID              *int64  `json:"user_id,omitempty"`
+	ModelID             *int64  `json:"model_id,omitempty"`
+	ModelRouteID        *int64  `json:"model_route_id,omitempty"`
+	ProviderID          *int64  `json:"provider_id,omitempty"`
+	AccessKey           *string `json:"access_key,omitempty"`
+	ApiKeyID            *int64  `json:"api_key_id,omitempty"`
+	ApiKeyName          *string `json:"api_key_name,omitempty"`
+	ApiKeyIsCustom      *bool   `json:"api_key_is_custom,omitempty"`
+	ConsumerPrincipalID *int64  `json:"consumer_principal_id,omitempty"`
+	OrganizationID      *string `json:"organization_id,omitempty"`
 	// Attributes carries the configurable attribution dimensions
 	// (attributionHeaders, gpustack#6738): request-header values keyed by
 	// their configured attribute name. Absent headers contribute nothing;
@@ -1039,6 +1052,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	// 3. Neither needs the body: skip body read.
 	mcpNeedBody := prepareMcpUsage(ctx, config)
 	if !metricsNeedBody && !streamNeedBody && !mcpNeedBody {
+		stripAPIKeyIdentityHeaders()
 		ctx.DontReadRequestBody()
 		return types.ActionContinue
 	}
@@ -1074,6 +1088,7 @@ func startMultipartScan(ctx wrapper.HttpContext, config PluginConfig, contentTyp
 	ctx.SetContext(IsStreamingResponse, false)
 	ctx.SetContext(MultipartScannerKey, newMultipartFieldScanner(contentType, multipartFieldLimit, names...))
 	ctx.SetContext(BaseMetricsKey, buildBaseMetrics(ctx, config, headers))
+	stripAPIKeyIdentityHeaders()
 	return types.ActionContinue
 }
 
@@ -1141,8 +1156,91 @@ func buildBaseMetrics(ctx wrapper.HttpContext, config PluginConfig, headers [][2
 			m.OrganizationID = &v
 		}
 	}
+	applyAPIKeyIdentityHeaders(m, headers)
 	applyAttributionHeaders(m, config.AttributionHeaders, headers)
 	return m
+}
+
+var apiKeyIdentityHeaderNames = []string{
+	apiKeyIDHeader,
+	apiKeyNameHeader,
+	apiKeyIsCustomHeader,
+	consumerPrincipalIDHeader,
+}
+
+func isAPIKeyIdentityHeader(name string) bool {
+	for _, h := range apiKeyIdentityHeaderNames {
+		if strings.EqualFold(name, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func removeAPIKeyIdentityHeaders(headers [][2]string) [][2]string {
+	hasIdentityHeader := false
+	for _, h := range headers {
+		if isAPIKeyIdentityHeader(h[0]) {
+			hasIdentityHeader = true
+			break
+		}
+	}
+	if !hasIdentityHeader {
+		return headers
+	}
+	filtered := make([][2]string, 0, len(headers))
+	for _, h := range headers {
+		if isAPIKeyIdentityHeader(h[0]) {
+			continue
+		}
+		filtered = append(filtered, h)
+	}
+	return filtered
+}
+
+func stripAPIKeyIdentityHeaders() {
+	for _, name := range apiKeyIdentityHeaderNames {
+		_ = proxywasm.RemoveHttpRequestHeader(name)
+	}
+}
+
+// applyAPIKeyIdentityHeaders populates the verified API-key attribution fields
+// from headers stamped by gpustack-ext-auth. Pure over the header slice so it
+// is unit-testable without a proxy-wasm host.
+func applyAPIKeyIdentityHeaders(m *ModelUsageMetrics, headers [][2]string) {
+	for _, h := range headers {
+		val := strings.TrimSpace(h[1])
+		if val == "" {
+			continue
+		}
+		switch {
+		case strings.EqualFold(h[0], apiKeyIDHeader):
+			if id, err := strconv.ParseInt(val, 10, 64); err == nil && id > 0 {
+				m.ApiKeyID = &id
+			}
+		case strings.EqualFold(h[0], apiKeyNameHeader):
+			decoded, err := url.PathUnescape(val)
+			if err != nil {
+				decoded = val
+			}
+			if decoded != "" {
+				m.ApiKeyName = &decoded
+			}
+		case strings.EqualFold(h[0], apiKeyIsCustomHeader):
+			switch {
+			case strings.EqualFold(val, "true"):
+				v := true
+				m.ApiKeyIsCustom = &v
+			case strings.EqualFold(val, "false"):
+				v := false
+				m.ApiKeyIsCustom = &v
+			}
+		case strings.EqualFold(h[0], consumerPrincipalIDHeader):
+			if id, err := strconv.ParseInt(val, 10, 64); err == nil && id > 0 {
+				m.ConsumerPrincipalID = &id
+			}
+		}
+	}
 }
 
 // applyAttributionHeaders fills m.Attributes from the configured
@@ -1347,6 +1445,7 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 	}
 	headers = processRequestBody(ctx, config, body, headers)
 	ctx.SetContext(BaseMetricsKey, buildBaseMetrics(ctx, config, headers))
+	headers = removeAPIKeyIdentityHeaders(headers)
 	_ = proxywasm.ReplaceHttpRequestHeaders(headers)
 	return types.ActionContinue
 }
@@ -2596,6 +2695,10 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 		UpstreamResponseID:  optionalString(ctx.GetStringContext(UpstreamResponseIDKey, "")),
 		UserID:              base.UserID,
 		AccessKey:           base.AccessKey,
+		ApiKeyID:            base.ApiKeyID,
+		ApiKeyName:          base.ApiKeyName,
+		ApiKeyIsCustom:      base.ApiKeyIsCustom,
+		ConsumerPrincipalID: base.ConsumerPrincipalID,
 		OrganizationID:      base.OrganizationID,
 		Attributes:          base.Attributes,
 		ModelID:             modelID,
