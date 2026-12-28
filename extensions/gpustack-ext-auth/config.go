@@ -89,6 +89,16 @@ type PluginConfig struct {
 	AuthedMcpServers map[string]struct{} // MCP server ids -> authed_mcp
 	PublicMcpServers map[string]struct{} // MCP server ids -> public
 
+	// DelegatedMcpServers names the MCP servers whose route is a delegated
+	// pass-through: the built-in helper, which authenticates and authorizes the
+	// caller itself. Nothing is stripped on such a route (resolveHeadersToRemove),
+	// so the caller's cookie and x-api-key reach the server that re-checks them.
+	// It is a policy list like the four above, not a route matcher, and the
+	// reconciler renders it in a `_rules_` entry of its own -- which is why
+	// parseGlobalConfig lifts it out of `_rules_` into the block every rule
+	// inherits (liftDelegatedMcpServers).
+	DelegatedMcpServers map[string]struct{} // MCP server ids -> delegated
+
 	LocalAuth       LocalAuth
 	Authz           Authz
 	AuthCache       AuthCache
@@ -165,10 +175,7 @@ func resolveAccessPolicy(config PluginConfig, routeName string) string {
 // yields no policy in both families, leaving the server authoritative -- the
 // one direction that never widens access.
 func routePolicyFromLists(config PluginConfig, routeName string) string {
-	name := routeName
-	if i := strings.LastIndex(name, "/"); i >= 0 {
-		name = name[i+1:]
-	}
+	name := routeLeaf(routeName)
 	switch {
 	case strings.HasPrefix(name, modelRouteIngressPrefix):
 		id := strings.TrimPrefix(name, modelRouteIngressPrefix)
@@ -198,6 +205,47 @@ func routePolicyFromLists(config PluginConfig, routeName string) string {
 		}
 	}
 	return ""
+}
+
+// routeLeaf strips the namespace prefix Higress puts on a route name when the
+// ingress lives outside the gateway's own namespace.
+func routeLeaf(routeName string) string {
+	if i := strings.LastIndex(routeName, "/"); i >= 0 {
+		return routeName[i+1:]
+	}
+	return routeName
+}
+
+// mcpServerIDFromRouteName recovers the server id from an MCP server ingress
+// name, `mcp-server-<id>` under an optional namespace -- the same id the
+// flattened lists carry, and the hub's `hub-mcp` among them. ok is false for
+// any other route name, or an empty id.
+func mcpServerIDFromRouteName(routeName string) (string, bool) {
+	id, ok := strings.CutPrefix(routeLeaf(routeName), mcpServerIngressPrefix)
+	if !ok || id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+// resolveHeadersToRemove is the list stripped from the request heading for
+// the upstream on this route: the matched rule's list, except on a delegated
+// MCP server's route, where nothing is stripped. The server behind a
+// delegated route authorizes the caller itself, so the caller's cookie and
+// x-api-key have to survive the gateway for it to re-authenticate them.
+//
+// Keyed on the route's id rather than on which `_rules_` entry matched: the
+// delegated entry shares the MCP route prefix with the policy entry before
+// it, and the SDK hands a request the first match, so a delegated route may
+// be served under either entry's config. A model route, and an MCP server
+// that is not listed, keep the configured list.
+func resolveHeadersToRemove(config PluginConfig, routeName string) []string {
+	if id, ok := mcpServerIDFromRouteName(routeName); ok {
+		if _, delegated := config.DelegatedMcpServers[id]; delegated {
+			return nil
+		}
+	}
+	return config.UpstreamRequest.HeadersToRemove
 }
 
 // LocalAuth holds the authentication state pushed down to the gateway.
@@ -345,6 +393,10 @@ type Authz struct {
 type UpstreamRequest struct {
 	// HeadersToRemove are stripped from the upstream request, lower-cased.
 	//
+	// On the request path this is the list resolveHeadersToRemove picked for the
+	// route: nothing at all on a delegated MCP server's route, the configured
+	// list everywhere else.
+	//
 	// This replaces the `cookie: dummy=dummy` trick. ext-auth can only *set*
 	// response headers, never delete them, so the server overwrote the client's
 	// cookie with a junk value to keep a session credential from reaching the
@@ -393,6 +445,10 @@ func parseGlobalConfig(raw gjson.Result, config *PluginConfig) error {
 	if err := parseInto(raw, config); err != nil {
 		return err
 	}
+	// The SDK hands this function the whole defaultConfig, `_rules_` included.
+	// The delegated ids live only there, so they are lifted into the block
+	// every rule inherits; see liftDelegatedMcpServers.
+	liftDelegatedMcpServers(raw.Get(rulesKey), config)
 	// A policy names one route, so the global block is the one place it cannot
 	// mean anything: every rule inherits what is here, and `public` would then
 	// skip authorization on every route the gate claims. Dropping it is what
@@ -416,6 +472,46 @@ func parseGlobalConfig(raw gjson.Result, config *PluginConfig) error {
 	return nil
 }
 
+// rulesKey is the SDK's own key for the flattened rule table inside
+// defaultConfig (wasm-go matcher/rule_matcher.go, RULES_KEY).
+const rulesKey = "_rules_"
+
+// liftDelegatedMcpServers folds the ids of every `delegated_mcp_servers`
+// entry in `_rules_` into the global block.
+//
+// The reconciler renders the delegated entry under the MCP route prefix, like
+// the policy entry before it, and the SDK's matcher returns the first rule
+// whose prefix matches (rule_matcher.go, GetMatchConfig) -- so a request on a
+// delegated route is handed the policy entry's config whenever one exists,
+// and never sees the delegated entry's. Parsing the ids here is what makes
+// them visible to whichever rule the route matches. The empty removal list
+// the entry carries is deliberately not lifted: it is scoped to these ids at
+// request time (resolveHeadersToRemove), not applied to every route the
+// entry's prefix covers.
+//
+// An entry that does not parse is skipped rather than refused. The same
+// entry is parsed again as a rule, where the error has somewhere to go; a
+// global-block error here would leave the matcher with a zero-valued global
+// and silently switch the plugin off every route (see parseGlobalConfig).
+func liftDelegatedMcpServers(rules gjson.Result, config *PluginConfig) {
+	for _, rule := range rules.Array() {
+		v := rule.Get("delegated_mcp_servers")
+		if !v.IsArray() {
+			continue
+		}
+		set, err := parseRouteIDSet(v, "delegated_mcp_servers")
+		if err != nil {
+			continue
+		}
+		if config.DelegatedMcpServers == nil {
+			config.DelegatedMcpServers = make(map[string]struct{}, len(set))
+		}
+		for id := range set {
+			config.DelegatedMcpServers[id] = struct{}{}
+		}
+	}
+}
+
 // parseOverrideRuleConfig layers one rule's fields onto the global config.
 //
 // `*config = global` copies the struct, which shares the Keys and Refs map
@@ -427,7 +523,17 @@ func parseGlobalConfig(raw gjson.Result, config *PluginConfig) error {
 // which is the worst thing in this plugin to get wrong.
 func parseOverrideRuleConfig(raw gjson.Result, global PluginConfig, config *PluginConfig) error {
 	*config = global
-	return parseInto(raw, config)
+	if err := parseInto(raw, config); err != nil {
+		return err
+	}
+	// A delegated entry's prefix covers every MCP route, delegated or not, so
+	// the empty list it renders for its own ids must not become the default
+	// for the rest: restore the inherited list, and let resolveHeadersToRemove
+	// return nothing for the delegated ids alone.
+	if raw.Get("delegated_mcp_servers").IsArray() {
+		config.UpstreamRequest.HeadersToRemove = global.UpstreamRequest.HeadersToRemove
+	}
+	return nil
 }
 
 // parseInto applies whatever raw declares onto config, leaving everything else
@@ -459,6 +565,7 @@ func parseInto(raw gjson.Result, config *PluginConfig) error {
 		{"authed_routes", &config.AuthedRoutes},
 		{"authed_mcp_servers", &config.AuthedMcpServers},
 		{"public_mcp_servers", &config.PublicMcpServers},
+		{"delegated_mcp_servers", &config.DelegatedMcpServers},
 	} {
 		if v := raw.Get(f.key); v.IsArray() {
 			set, err := parseRouteIDSet(v, f.key)
