@@ -11,7 +11,9 @@
 //
 // The plugin reads its configuration from the WasmPlugin CR the control plane
 // renders: one match rule per MCP server ingress, carrying the server's auth
-// block and its tool table. It owns no policy data of its own.
+// block and its tool table, or -- for a delegated server, the built-in helper
+// that authorizes its callers itself -- no table and `delegate_authorization`.
+// It owns no policy data of its own.
 package main
 
 import (
@@ -49,9 +51,10 @@ const (
 	headerMCPDecision = "x-gpustack-mcp-decision"
 	headerMCPSession  = "mcp-session-id"
 
-	// Credentials that must never reach the upstream MCP server: the caller's
-	// GPUStack key, a cookie session, or an x-api-key. Stripped before the
-	// upstream credential is added, in every auth mode including `none`.
+	// Credentials that must not reach the upstream MCP server by default: the
+	// caller's GPUStack key, a cookie session, or an x-api-key. Stripped before
+	// the upstream credential is added, in every auth mode including `none`,
+	// unless the rule names its own `headers_to_remove`.
 	headerAuthorization = "authorization"
 	headerXAPIKey       = "x-api-key"
 	headerCookie        = "cookie"
@@ -71,6 +74,12 @@ const (
 	mcpServerIngressPrefix = "mcp-server-"
 	mcpHubIngressPrefix    = "mcp-server-hub-"
 )
+
+// defaultHeadersToRemove is what a rule strips when it declares no
+// `headers_to_remove`: every header that can carry the caller's GPUStack
+// credential. Kept as the plugin's own value rather than resolved at parse
+// time so an absent key and an explicit `[]` stay distinguishable.
+var defaultHeadersToRemove = []string{headerAuthorization, headerXAPIKey, headerCookie}
 
 // allowedRPCMethods is the closed set of JSON-RPC methods a caller may
 // request. MCP's surface is wider than the tool grants the control plane can
@@ -130,6 +139,22 @@ type PluginConfig struct {
 
 	// MaxBodyBytes caps the buffered request body.
 	MaxBodyBytes uint32
+
+	// HeadersToRemove is the per-rule `headers_to_remove`: the request headers
+	// stripped before the upstream credential is applied, at both the header
+	// phase and the start of applyUpstreamAuth. Nil means the key was absent
+	// from the global block and the rule alike, and the default applies; an
+	// empty slice is an explicit `[]` and removes nothing. Bearer and basic
+	// injection still replaces `authorization` whatever the list says.
+	HeadersToRemove []string
+
+	// DelegateAuthorization marks a server whose authorization is delegated to
+	// the server behind the route: the built-in helper, which authenticates
+	// the caller itself and lists and authorizes its own tools per caller. The
+	// plugin then makes no tool verdict, filters no tools/list response and
+	// writes no decision header, but still applies the header list and the
+	// upstream auth block, both of which the server renders for the route.
+	DelegateAuthorization bool
 }
 
 func main() {}
@@ -190,6 +215,22 @@ func parseInto(raw gjson.Result, config *PluginConfig) error {
 		}
 		config.Tools = tools
 		config.toolsByName = indexToolRules(tools)
+	}
+	if v := raw.Get("headers_to_remove"); v.IsArray() {
+		// Rebuilt rather than appended to, so a rule narrows the list without
+		// mutating the global slice it inherited. Lower-cased because Envoy
+		// hands header names down lower-cased; blanks dropped.
+		entries := v.Array()
+		names := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if name := strings.ToLower(strings.TrimSpace(entry.String())); name != "" {
+				names = append(names, name)
+			}
+		}
+		config.HeadersToRemove = names
+	}
+	if v := raw.Get("delegate_authorization"); v.Exists() {
+		config.DelegateAuthorization = v.Bool()
 	}
 	if v := raw.Get("maxBodyBytes"); v.Exists() {
 		if n := v.Int(); n > 0 {
@@ -303,6 +344,15 @@ func indexToolRules(tools []ToolRule) map[string]ToolRule {
 	return index
 }
 
+// headersToRemove is the list this rule strips from the request: its own when
+// it declares one, including an explicit `[]`, and the default otherwise.
+func (c PluginConfig) headersToRemove() []string {
+	if c.HeadersToRemove != nil {
+		return c.HeadersToRemove
+	}
+	return defaultHeadersToRemove
+}
+
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Action {
 	routeName := currentRouteName()
 	if !matchesRoute(config.RouteMatchRegexes, routeName) {
@@ -338,7 +388,7 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		if method := requestMethod(); method != "POST" && method != "OPTIONS" {
 			// Nothing is forwarded, so the refusal carries no credential of
 			// either kind.
-			stripClientCredentials()
+			removeHeaders(config.headersToRemove())
 			sendMethodNotAllowed(method)
 			return types.ActionPause
 		}
@@ -347,8 +397,9 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		// decision. wasm-go disables body reading for a compressed or binary
 		// body, and the body callback is where injection and the tool verdict
 		// live; without this, such a request would travel with the caller's
-		// GPUStack key intact.
-		stripClientCredentials()
+		// GPUStack key intact. A delegated server names `[]` here, so the
+		// credential the server behind the route authenticates with stays.
+		removeHeaders(config.headersToRemove())
 		// The provider's own endpoint path, applied in the same phase so a
 		// bodyless GET stream or session DELETE is rewritten too. The route
 		// is already settled: currentRouteName above made Envoy compute and
@@ -454,23 +505,29 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 			// here, so the decision header is left unset.
 			return types.ActionContinue
 		}
-		if !config.toolAllowed(tool, caller) {
-			_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "denied")
-			proxywasm.LogInfof("%s: tools/call %q denied (route policy)", pluginName, tool)
-			sendToolDenied(body)
-			return types.ActionPause
+		// A delegated server authorizes its own tools per caller, and the
+		// server renders no tool table for it: a verdict here would deny every
+		// call. The server's own response is the verdict, so the decision
+		// header is left unset, as on the hub.
+		if !config.DelegateAuthorization {
+			if !config.toolAllowed(tool, caller) {
+				_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "denied")
+				proxywasm.LogInfof("%s: tools/call %q denied (route policy)", pluginName, tool)
+				sendToolDenied(body)
+				return types.ActionPause
+			}
+			_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "allowed")
 		}
-		_ = proxywasm.ReplaceHttpRequestHeader(headerMCPDecision, "allowed")
-		if !hub {
-			applyUpstreamAuth(config)
-		}
+		applyUpstreamAuth(config)
 		return types.ActionContinue
 	}
 	if isMessage && method == "tools/list" {
 		// The hub answers discovery from the caller's governed catalog, so
 		// filtering its response with the hub route's empty tool table would
-		// empty it. Provider routes are filtered below.
-		if !hub {
+		// empty it. A delegated server lists its own tools per caller and has
+		// no table to filter by either. Governed provider routes are filtered
+		// below.
+		if !hub && !config.DelegateAuthorization {
 			ctx.SetContext(ctxKeyToolsList, true)
 			_ = proxywasm.RemoveHttpRequestHeader("accept-encoding")
 		}
@@ -575,13 +632,13 @@ func hasDuplicateKeys(body []byte) bool {
 	}
 }
 
-// applyUpstreamAuth strips the caller's credential and adds the configured
+// applyUpstreamAuth strips the configured headers and adds the configured
 // upstream one. Order matters: removals first, so a `headers` auth that names
 // `authorization` replaces the caller's value rather than racing it, and an
 // auth of `none` never forwards the caller's GPUStack key to an external
-// server.
+// server unless the rule explicitly kept it.
 func applyUpstreamAuth(config PluginConfig) {
-	stripClientCredentials()
+	removeHeaders(config.headersToRemove())
 	switch config.Auth.Type {
 	case "bearer":
 		if config.Auth.Token != "" {
@@ -600,12 +657,12 @@ func applyUpstreamAuth(config PluginConfig) {
 	}
 }
 
-// stripClientCredentials removes every header that could carry the caller's
-// GPUStack credential. Called in the header phase on every route this plugin
-// owns, so the request never travels with it even on a path whose body the
+// removeHeaders removes exactly the named request headers. Called with the
+// rule's list in the header phase on every route this plugin owns, so a
+// request never travels with a stripped header even on a path whose body the
 // plugin cannot read.
-func stripClientCredentials() {
-	for _, header := range []string{headerAuthorization, headerXAPIKey, headerCookie} {
+func removeHeaders(headers []string) {
+	for _, header := range headers {
 		_ = proxywasm.RemoveHttpRequestHeader(header)
 	}
 }

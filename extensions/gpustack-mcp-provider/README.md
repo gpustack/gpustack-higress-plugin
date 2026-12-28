@@ -16,6 +16,12 @@ Four jobs, in order:
 4. **`tools/list` filtering**: a provider's tool list is narrowed to what this
    caller may use.
 
+Jobs 2 and 4 are skipped on a route whose rule sets
+`delegate_authorization: true` (the built-in helper), where the server behind
+the route makes those decisions itself, and the `x-gpustack-mcp-decision`
+header is left unset. Job 3 follows the rule's `headers_to_remove`, which
+such a route sets to `[]` so the caller's credential reaches that server.
+
 It replaces the earlier `gpustack-mcp-header-transformer`, which could only
 inject the credential: tool policy needs the request body's `params.name`, so
 the credential and the verdict have to live in one plugin. A denied request
@@ -29,7 +35,16 @@ prefix:
 | Family | Ingress | State | Credential |
 | --- | --- | --- | --- |
 | Provider | `mcp-server-<id>` | Stateful: `Mcp-Session-Id` passes through in both directions, GET is the standalone SSE notification stream, DELETE terminates the session. | The caller's credential is stripped; the server's platform-stored upstream credential is attached. |
+| Delegated | `mcp-server-<id>` | Stateful passthrough, like a provider: `Mcp-Session-Id` travels both ways. | The caller's credential is preserved: the server behind the route authenticates and authorizes the caller itself. No tool table, no tool verdict, no `tools/list` filtering. |
 | Hub | `mcp-server-hub-mcp` | Stateless: a session id is dropped, and non-POST verbs get 405 with `Allow: POST`. | The caller's credential is preserved for the control plane to authenticate; there is no upstream credential. |
+
+The delegated family is the built-in helper. The control plane renders its
+rule with `delegate_authorization: true`, `auth: {type: none}` and
+`headers_to_remove: []`, and no `tools`: the helper lists its tools per
+caller and authorizes each call itself, so a gateway verdict against an empty
+table would deny everything, and filtering its `tools/list` would empty it.
+The plugin treats such a route the way it treats the hub's `tools/call`: it
+forwards the call and lets the server's own response be the verdict.
 
 The hub is the control plane's aggregate endpoint. It answers discovery from
 the caller's governed catalog; the generic-proxy-router dispatches an external
@@ -107,6 +122,14 @@ spec:
             enabled: true
             policy: allowed_principals
             users: [7, 9]
+    # The built-in helper: the server behind the route authorizes its callers.
+    - ingress:
+        - gpustack/mcp-server-9
+      config:
+        auth:
+          type: none
+        headers_to_remove: []
+        delegate_authorization: true
 ```
 
 `route_match_regexes` is the safety gate: the plugin acts only when Envoy's
@@ -132,6 +155,10 @@ what the usage meter records. An absent `upstream_path` (a root endpoint)
 leaves `:path` alone; a value that is not an absolute path without a query or
 fragment is ignored. The hub route is never rewritten.
 
+A delegated route is a provider route and is rewritten the same way when its
+rule carries `upstream_path`; the path rewrite and the header list are
+independent.
+
 ## Fields
 
 | Field | Meaning |
@@ -143,6 +170,8 @@ fragment is ignored. The hub route is never rewritten.
 | `auth.token` | Bearer token, sent as `Authorization: Bearer <token>`. |
 | `auth.username`, `auth.password` | Basic credential, sent as `Authorization: Basic base64(user:pass)`. An empty username is valid if the field is present. |
 | `auth.headers` | Header name to value, each set on the request. |
+| `headers_to_remove` | Request headers stripped before the upstream credential is applied, in the header phase and again in `applyUpstreamAuth`. Absent means `[authorization, x-api-key, cookie]`; present means exactly that list, so `[]` removes nothing. Lower-cased; blanks dropped. |
+| `delegate_authorization` | Skip the tool verdict and the `tools/list` filtering on this route and leave `x-gpustack-mcp-decision` unset: the server behind the route authorizes its callers itself. Default false. The header list and the `auth` block still apply. |
 | `tools[].name` | The upstream tool name, as the provider knows it. Required; duplicates are rejected. |
 | `tools[].enabled` | The control plane's enable switch. Absent means false: a new tool is not callable until approved. |
 | `tools[].policy` | `public` (anyone), `authed` (any authenticated caller, also the default when absent) or `allowed_principals` (only a user in `users`). An unknown policy is denied. |
@@ -167,6 +196,10 @@ consumer is the identity contract.
 A denied `tools/call` is answered locally with HTTP 403 and a JSON-RPC error
 (`-32001`, `tool not allowed`) carrying the request id when the body had one.
 It never reaches the provider and never carries the upstream credential.
+
+A route with `delegate_authorization: true` is exempt from this table: no
+verdict is made, no decision header is written, and the call travels with
+whatever the header list left in place.
 
 ## Method allowlist
 
@@ -198,19 +231,28 @@ are still judged by the allowlist and the tool policy: an id-less
 
 ## Credential injection
 
-The caller's `authorization`, `x-api-key` and `cookie` are stripped first, in
-every auth mode including `none`; then the configured upstream credential is
-added. Order matters: an auth of `none` must not forward the caller's
-GPUStack key to an external MCP server, and a `headers` auth naming
-`authorization` must replace the caller's value rather than coexist with it.
+The rule's `headers_to_remove` is stripped first, in every auth mode including
+`none`, at the start of the header phase and again at the start of
+`applyUpstreamAuth`; then the configured upstream credential is added. Absent,
+the list is `[authorization, x-api-key, cookie]` -- the caller's GPUStack key,
+a cookie session and an x-api-key -- which is what keeps an auth of `none`
+from forwarding the caller's key to an external MCP server. A rule that names
+a list, `[]` included, removes exactly that list and nothing else.
+
+Order matters: `bearer` and `basic` injection, and a `headers` auth naming
+`authorization`, always *replace* the header, whatever the list says. So a
+list that keeps the caller's `authorization` never lets it coexist with the
+upstream one; the choice only matters for an auth of `none`, which is the
+delegated form.
 
 Credentials come only from the CR. Nothing is built in, and an unknown auth
 type injects nothing: the upstream answers 401 rather than receiving a secret
 it was never meant to see.
 
-The hub route is the exception: it is the control plane and authenticates the
-caller itself, so the caller's credential is preserved and nothing is
-injected.
+Two routes preserve the caller's credential, each because the server behind
+it authenticates the caller itself: the hub, which is the control plane and
+injects nothing, and a delegated server, whose rule says
+`headers_to_remove: []` and whose `auth` is `none`.
 
 ## Sessions
 
@@ -244,7 +286,9 @@ event's data payload is rewritten and the event's other lines are kept.
 
 The hub route is not filtered: the hub answers discovery from the caller's
 governed catalog, and filtering its response with the hub route's empty tool
-table would empty it.
+table would empty it. A route with `delegate_authorization: true` is not
+filtered either: the server behind it lists its tools per caller, and the
+rule carries no table to filter by.
 
 A response the plugin can read but cannot parse is forwarded unchanged. This
 is fail-open: a malformed `tools/list` is not a privilege escalation, since
@@ -271,7 +315,7 @@ On every route the plugin owns, it drops any client-supplied copy and writes:
 | --- | --- |
 | `x-gpustack-mcp-server` | The MCP server id, recovered from the route name. |
 | `x-gpustack-mcp-tool` | The tool name as the caller sent it (`tools/call` only). |
-| `x-gpustack-mcp-decision` | `allowed` or `denied` (`tools/call` only). On the hub it is left unset, because the control-plane hub makes the per-caller decision. |
+| `x-gpustack-mcp-decision` | `allowed` or `denied` (`tools/call` only). On the hub and on a route with `delegate_authorization: true` it is left unset, because the server behind the route makes the per-caller decision. A client-supplied copy is dropped on every route. |
 
 These are for the access log and `ai-statistics`. They are request headers, so
 the edge transformer is responsible for stripping them on routes this plugin
@@ -300,11 +344,11 @@ credential:
   no compressed body, so the tool name cannot be evaluated);
 - a non-JSON body (415).
 
-On every provider route the caller's credential is stripped in the header
-phase, before any body decision, so a request whose body the plugin cannot
-read never travels with the caller's GPUStack key. The hub route is the
-exception: it is the control plane and needs the caller's credential to
-authenticate the request itself.
+On every provider route the rule's `headers_to_remove` is applied in the
+header phase, before any body decision, so a request whose body the plugin
+cannot read never travels with a header the rule strips. The hub route and a
+route with `headers_to_remove: []` keep the caller's credential by
+configuration: the server behind each authenticates the request itself.
 
 `failStrategy: FAIL_CLOSE` is recommended in the CR, so a plugin fault does not
 turn into an unauthenticated passthrough.

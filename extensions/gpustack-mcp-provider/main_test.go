@@ -503,3 +503,281 @@ func TestAuthModes(t *testing.T) {
 		}
 	})
 }
+
+// delegatedConfigJSON is the rule the control plane renders for a delegated
+// server (gateway/__init__.py, delegated_mcp_provider_rule): no credential of
+// its own, nothing stripped, and no tool table because the server behind the
+// route lists and authorizes its own tools per caller.
+const delegatedConfigJSON = `{
+  "route_match_regexes": ["^gpustack/mcp-server-"],
+  "auth": {"type": "none"},
+  "headers_to_remove": [],
+  "delegate_authorization": true
+}`
+
+// callerCredentials is a request carrying every credential the plugin can
+// strip, one header no rule names, and a forged decision header.
+func callerCredentials(method string) [][2]string {
+	return [][2]string{
+		{":authority", "gateway"},
+		{":method", method},
+		{":path", "/mcp/default/weather"},
+		{"content-type", "application/json"},
+		{"authorization", "Bearer gpustack_client"},
+		{"x-api-key", "client-key"},
+		{"cookie", "session=1"},
+		{"x-debug", "keep-me"},
+		{"accept-encoding", "gzip"},
+		{"x-mse-consumer", "key.gpustack-7"},
+		{headerMCPDecision, "allowed"},
+	}
+}
+
+// The caller's authorization, as the forged request above carries it.
+const callerAuthorization = "Bearer gpustack_client"
+
+// The rule's `headers_to_remove` decides what is stripped, in every auth
+// mode: absent keeps the default three, `[]` keeps everything, and a custom
+// list removes only itself. Bearer and header injection still replace
+// `authorization` whatever the list says, so a kept caller value never
+// coexists with the upstream one.
+func TestHeaderRemovalFollowsConfiguredList(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		cases := []struct {
+			name       string
+			list       string // the JSON value of headers_to_remove; "" omits the key
+			auth       string
+			wantAuth   string // expected authorization; "" means absent
+			wantKey    bool   // x-api-key must survive
+			wantCookie bool   // cookie must survive
+		}{
+			{
+				name:     "absent strips all three",
+				auth:     `{"type": "none"}`,
+				wantAuth: "",
+			},
+			{
+				name:       "empty list keeps everything",
+				list:       `[]`,
+				auth:       `{"type": "none"}`,
+				wantAuth:   callerAuthorization,
+				wantKey:    true,
+				wantCookie: true,
+			},
+			{
+				name:       "custom list removes only itself",
+				list:       `["X-Api-Key"]`,
+				auth:       `{"type": "none"}`,
+				wantAuth:   callerAuthorization,
+				wantCookie: true,
+			},
+			{
+				name:       "bearer replaces a kept authorization",
+				list:       `[]`,
+				auth:       `{"type": "bearer", "token": "t"}`,
+				wantAuth:   "Bearer t",
+				wantKey:    true,
+				wantCookie: true,
+			},
+			{
+				name:       "basic replaces a kept authorization",
+				list:       `[]`,
+				auth:       `{"type": "basic", "username": "u", "password": "p"}`,
+				wantAuth:   "Basic dTpw",
+				wantKey:    true,
+				wantCookie: true,
+			},
+			{
+				name:     "headers auth replaces a kept authorization",
+				list:     `["cookie"]`,
+				auth:     `{"type": "headers", "headers": {"authorization": "X-Upstream"}}`,
+				wantAuth: "X-Upstream",
+				wantKey:  true,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				config := `{
+					"route_match_regexes": ["^gpustack/mcp-server-"],
+					"auth": ` + tc.auth + `,
+					` + listKey(tc.list) + `
+					"tools": [{"name": "lookup", "enabled": true, "policy": "public"}]
+				}`
+				host := newHost(t, config)
+				if a := host.CallOnHttpRequestHeaders(callerCredentials("POST")); a != types.HeaderStopIteration {
+					t.Fatalf("request headers action = %v; want HeaderStopIteration", a)
+				}
+				if a := host.CallOnHttpRequestBody(toolsCall("lookup")); a != types.ActionContinue {
+					t.Fatalf("request body action = %v; want Continue", a)
+				}
+				headers := host.GetRequestHeaders()
+				if tc.wantAuth == "" {
+					mustNotHaveHeader(t, headers, "authorization")
+				} else {
+					mustHeader(t, headers, "authorization", tc.wantAuth)
+				}
+				if tc.wantKey {
+					mustHeader(t, headers, "x-api-key", "client-key")
+				} else {
+					mustNotHaveHeader(t, headers, "x-api-key")
+				}
+				if tc.wantCookie {
+					mustHeader(t, headers, "cookie", "session=1")
+				} else {
+					mustNotHaveHeader(t, headers, "cookie")
+				}
+				// No rule names it, so it is never this plugin that drops it.
+				mustHeader(t, headers, "x-debug", "keep-me")
+			})
+		}
+	})
+}
+
+// listKey renders the headers_to_remove member of a rule's JSON, or nothing
+// when the key is to be absent.
+func listKey(list string) string {
+	if list == "" {
+		return ""
+	}
+	return `"headers_to_remove": ` + list + `,`
+}
+
+// A delegated server has no tool table and authorizes its callers itself:
+// the tool verdict is skipped, nothing is answered locally, no decision
+// header is written, and the caller's credential travels on to the server.
+func TestDelegatedToolsCallSkipsToolVerdict(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHost(t, delegatedConfigJSON)
+		if a := host.CallOnHttpRequestHeaders(callerCredentials("POST")); a != types.HeaderStopIteration {
+			t.Fatalf("request headers action = %v; want HeaderStopIteration", a)
+		}
+		// On a governed route a tool missing from the table is denied; here
+		// there is no table at all, and the call must still go through.
+		if a := host.CallOnHttpRequestBody(toolsCall("gpustack_helper___search")); a != types.ActionContinue {
+			t.Fatalf("request body action = %v; want Continue", a)
+		}
+		if response := host.GetLocalResponse(); response != nil {
+			t.Fatalf("a delegated tools/call was answered locally with %d: %s", response.StatusCode, response.Data)
+		}
+		headers := host.GetRequestHeaders()
+		mustHeader(t, headers, "authorization", callerAuthorization)
+		mustHeader(t, headers, "x-api-key", "client-key")
+		mustHeader(t, headers, "cookie", "session=1")
+		mustNotHaveHeader(t, headers, headerMCPDecision)
+		mustHeader(t, headers, headerMCPTool, "gpustack_helper___search")
+		mustHeader(t, headers, headerMCPServer, "7")
+	})
+}
+
+// The delegated server lists its own tools per caller, so its tools/list
+// response is neither buffered nor rewritten, exactly like the hub's.
+func TestDelegatedToolsListIsNotFiltered(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHost(t, delegatedConfigJSON)
+		if a := host.CallOnHttpRequestHeaders(callerCredentials("POST")); a != types.HeaderStopIteration {
+			t.Fatalf("request headers action = %v; want HeaderStopIteration", a)
+		}
+		if a := host.CallOnHttpRequestBody([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`)); a != types.ActionContinue {
+			t.Fatalf("request body action = %v; want Continue", a)
+		}
+		mustHeader(t, host.GetRequestHeaders(), "accept-encoding", "gzip")
+		if a := host.CallOnHttpResponseHeaders([][2]string{
+			{":status", "200"},
+			{"content-type", "application/json"},
+		}); a != types.ActionContinue {
+			t.Fatalf("response headers action = %v; want Continue (no buffering)", a)
+		}
+		body := []byte(`{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"gpustack_helper___search"}]}}`)
+		if a := host.CallOnHttpResponseBody(body); a != types.ActionContinue {
+			t.Fatalf("response body action = %v; want Continue", a)
+		}
+		if got := string(host.GetResponseBody()); got != string(body) {
+			t.Errorf("delegated tools/list was filtered:\n got %q\nwant %q", got, body)
+		}
+	})
+}
+
+// Delegation skips the tool verdict only. The header list still applies: a
+// server that names `cookie` keeps the caller's key and loses the session.
+func TestDelegatedStillAppliesHeaderList(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHost(t, `{
+			"route_match_regexes": ["^gpustack/mcp-server-"],
+			"auth": {"type": "none"},
+			"headers_to_remove": ["cookie"],
+			"delegate_authorization": true
+		}`)
+		host.CallOnHttpRequestHeaders(callerCredentials("POST"))
+		if a := host.CallOnHttpRequestBody(toolsCall("anything")); a != types.ActionContinue {
+			t.Fatalf("request body action = %v; want Continue", a)
+		}
+		headers := host.GetRequestHeaders()
+		mustHeader(t, headers, "authorization", callerAuthorization)
+		mustHeader(t, headers, "x-api-key", "client-key")
+		mustNotHaveHeader(t, headers, "cookie")
+		mustNotHaveHeader(t, headers, headerMCPDecision)
+	})
+}
+
+// Delegation does not widen the method surface: a capability outside the
+// allowlist is still refused locally. The refusal is the plugin's own, so
+// the caller's credential it kept in the header phase travels nowhere.
+func TestDelegatedMethodAllowlistStillApplies(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHost(t, delegatedConfigJSON)
+		host.CallOnHttpRequestHeaders(callerCredentials("POST"))
+		body := []byte(`{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"gpustack_helper___search"}}`)
+		if a := host.CallOnHttpRequestBody(body); a != types.ActionPause {
+			t.Fatalf("request body action = %v; want Pause", a)
+		}
+		response := host.GetLocalResponse()
+		if response == nil || response.StatusCode != 403 {
+			t.Fatalf("local response = %+v, want 403", response)
+		}
+		mustHeader(t, host.GetRequestHeaders(), headerMCPDecision, "denied")
+	})
+}
+
+// A bodyless request on a delegated route (the GET event stream, a session
+// DELETE) keeps the caller's credential too: the header phase is where the
+// list is applied when no body follows.
+func TestDelegatedBodylessRequestKeepsCredential(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHost(t, delegatedConfigJSON)
+		if a := host.CallOnHttpRequestHeaders(callerCredentials("GET"),
+			wasmtest.WithEndOfStream(true)); a != types.ActionContinue {
+			t.Fatalf("request headers action = %v; want Continue", a)
+		}
+		headers := host.GetRequestHeaders()
+		mustHeader(t, headers, "authorization", callerAuthorization)
+		mustHeader(t, headers, "x-api-key", "client-key")
+		mustHeader(t, headers, "cookie", "session=1")
+		mustNotHaveHeader(t, headers, headerMCPDecision)
+	})
+}
+
+// A delegated route is a provider route: the server's endpoint path is
+// applied in the same header phase that leaves the caller's credential in
+// place, and the two do not interfere.
+func TestDelegatedRouteIsRewrittenAndKeepsCredential(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		config := `{
+  "route_match_regexes": ["^gpustack/mcp-server-"],
+  "auth": {"type": "none"},
+  "headers_to_remove": [],
+  "delegate_authorization": true,
+  "upstream_path": "/helper/mcp"
+}`
+		host := newHost(t, config)
+		if a := host.CallOnHttpRequestHeaders(callerCredentials("GET"),
+			wasmtest.WithEndOfStream(true)); a != types.ActionContinue {
+			t.Fatalf("request headers action = %v; want Continue", a)
+		}
+		headers := host.GetRequestHeaders()
+		mustHeader(t, headers, ":path", "/helper/mcp")
+		mustHeader(t, headers, "authorization", callerAuthorization)
+		mustHeader(t, headers, "x-api-key", "client-key")
+		mustHeader(t, headers, "cookie", "session=1")
+		mustNotHaveHeader(t, headers, headerMCPDecision)
+	})
+}
