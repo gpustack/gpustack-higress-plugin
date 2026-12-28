@@ -31,3 +31,13 @@ spec:
           - name: public
             enabled: true
             policy: public
+    # A delegated server (the built-in helper): the server behind the route
+    # authenticates and authorizes the caller itself, so the caller's
+    # credential is kept, no tool table is rendered and no verdict is made.
+    - ingress:
+        - gpustack/mcp-server-9
+      config:
+        auth:
+          type: none
+        headers_to_remove: []
+        delegate_authorization: true
