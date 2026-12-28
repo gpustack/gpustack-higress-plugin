@@ -218,6 +218,10 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	// the way it reads one route name. The request path is not an input: a
 	// route without a rule or a listed id authorizes at the server.
 	config.AccessPolicy = resolveAccessPolicy(config, routeName)
+	// The header list is resolved against the same route name, for the same
+	// reason: the local skip, the authorization callback and the failure path
+	// all rewrite headers through one list, and none of them sees the route.
+	config.UpstreamRequest.HeadersToRemove = resolveHeadersToRemove(config, routeName)
 
 	// The plugin rewrites headers that other filters may route on, and the
 	// authorization dispatch is async, so pin the route before either happens.

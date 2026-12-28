@@ -18,7 +18,9 @@ assertion, local allow on public, authed and authed_mcp routes, a narrow
 fail-open for authenticated callers, and the default request priority. Route
 policies travel either as one `matchRules` entry per route or as flattened id
 lists (`public_routes` / `authed_routes` / `authed_mcp_servers` /
-`public_mcp_servers`); the two modes coexist, an explicit rule policy winning.
+`public_mcp_servers`), plus the `delegated_mcp_servers` list that keeps the
+caller's credential on a delegated MCP server's route; the two modes coexist,
+an explicit rule policy winning.
 
 The verification cache needs the server to return `X-GPUStack-Key-Ref` on the
 authorization response. Until it does, credentials without a digest keep going
@@ -137,7 +139,7 @@ spec:
 | `authz.authorization_request.allowed_headers` | Client headers forwarded to the authorization call. Matchers: `exact`, `prefix`, `suffix`, `contains`, `regex`. Names always compared case-insensitively. |
 | `authz.authorization_request.headers_to_add` | Static headers added to the authorization call. |
 | `authz.authorization_response.allowed_client_headers` | Optional; filters headers relayed back on a rejection. |
-| `upstream_request.headers_to_remove` | Headers stripped from the request going to the model. |
+| `upstream_request.headers_to_remove` | Headers stripped from the request going to the model. On a delegated MCP server's route (its id in `delegated_mcp_servers`) nothing is stripped, whatever this says. |
 | `auth_cache.header` | Name of the signed marker header. |
 | `auth_cache.signing_key` | HMAC key for the marker. Absent ⇒ the plugin does not touch markers. |
 | `status_on_error` | Status returned when the authorization service fails. Default 403. |
@@ -147,6 +149,7 @@ spec:
 | `matchRules[].config.access_policy` | The route's own policy: `public`, `authed` or `authed_mcp` act locally. Any other value, and absence, mean "authorize at the server". An explicit value here wins over the flattened id lists. |
 | `public_routes`, `authed_routes` | Flattened whitelists of model route ids (strings or numbers). A route `ai-route-route-<id>.internal` (or `.fallback.internal`) runs under the named policy when its id is listed and no rule declares `access_policy`. Unlisted ids authorize at the server. See [Flattened route policies](#flattened-route-policies-id-lists). |
 | `authed_mcp_servers`, `public_mcp_servers` | The same for MCP server ids: a route `mcp-server-<id>` runs under `authed_mcp` or `public` when listed. The hub has no server row; its ingress `mcp-server-hub-mcp` yields the pseudo id `hub-mcp`, which the reconciler lists like a server's. An empty or null id is rejected at parse time. |
+| `delegated_mcp_servers` | MCP server ids whose route is a delegated pass-through: the server behind it authenticates and authorizes the caller itself, so the caller's `cookie` and `x-api-key` are left on the request and nothing from `headers_to_remove` is stripped. A policy list, not a route matcher: it applies by route id whichever `_rules_` entry matched, and it grants no local skip, so the request still authorizes at the server. See [Delegated MCP servers](#delegated-mcp-servers). |
 
 `local_auth`, `authz`, `auth_cache`, `upstream_request` may all be overridden per
 rule; a rule inherits whatever it does not redeclare. Redeclaring `keys` /
@@ -611,6 +614,9 @@ defaultConfig:
     - _match_route_prefix_: ["<ns>/mcp-server-"]
       authed_mcp_servers: ["7"]
       public_mcp_servers: ["8"]
+    - _match_route_prefix_: ["<ns>/mcp-server-"]
+      delegated_mcp_servers: ["9"]
+      upstream_request: {headers_to_remove: []}
 ```
 
 `_match_route_prefix_` is a wasm-go rule-matcher key (the SDK selects the rule
@@ -636,6 +642,39 @@ Compatibility and precedence:
   (`gateway/utils.py`): `ai-route-route-<id>.internal`, its `.fallback.internal`
   sibling, and `mcp-server-<id>`. The fallback suffix is stripped before the
   plain one so the id is recovered whole.
+
+### Delegated MCP servers
+
+A **delegated** MCP server is one whose authorization is left to the server
+behind its route: the built-in helper, which authenticates the caller from the
+credential on the request and authorizes each tool call per caller. For the
+helper to do that, the caller's `cookie` and `x-api-key` have to reach it, so
+the reconciler renders one more `_rules_` entry, `delegated_mcp_servers`, with
+`upstream_request.headers_to_remove: []`.
+
+The plugin reads the entry as a policy list keyed by route id, not as the
+route matcher it is rendered under. The entry shares `_match_route_prefix_`
+with the policy entry before it, and the SDK hands a request the **first**
+rule whose prefix matches (`matcher/rule_matcher.go`, `GetMatchConfig`), so a
+delegated route is served under the policy entry whenever one exists. The
+global parse therefore lifts the listed ids out of `_rules_` into the block
+every rule inherits, and the request path resolves the removal list against
+the route's id: nothing is stripped on a listed server's route; every model
+route, the hub, and an MCP server not listed keep their configured list,
+whichever entry matched them. The entry's own `[]` is never applied to the
+routes its prefix covers beyond its ids.
+
+The list grants no local skip. A delegated route carries no policy of its own,
+so it resolves none and authorizes at the server on every request, exactly as
+before; `X-Mse-Consumer` stamping, `allowed_headers`, the credential handling
+on the authorization call and the fail-closed rule for `authed_mcp` routes are
+unchanged.
+
+Compatibility: a plugin that predates the list parses the entry as an ordinary
+rule with an unknown key. Its `headers_to_remove: []` is then live on the MCP
+routes it is matched under, which is every MCP route when no policy entry
+precedes it. The reconciler therefore renders the entry only once the gateway
+runs a plugin that scopes it (0.7.0 and later).
 
 ### Digest constructions
 
