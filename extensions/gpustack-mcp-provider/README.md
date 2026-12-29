@@ -81,6 +81,15 @@ has captured `:path` -- the public path -- before this plugin rewrites it
 ai-proxy (100) → mcp-provider (115) → token-usage (400), so the usage plugin
 sees the request the provider answered.
 
+**Route pinning.** The plugin calls `DisableReroute` at the top of its header
+phase on every route it owns. Envoy re-matches the route after a filter changes
+headers and continues, and the Ingress that selected this route matches on the
+public Exact path plus the router's asserted `x-gpustack-mcp-server`: once
+`:path` is the upstream endpoint and the header carries the server id, neither
+matches, and an unpinned request lands on the mirror ingress -- the control
+plane -- which answers `401` / `404` for a path it does not serve. The property
+is per plugin instance; ext-auth's own pin does not cover this filter's rewrites.
+
 **Body copies.** An MCP `tools/call` body is buffered once by this plugin (up
 to `maxBodyBytes`, default 10 MiB), in addition to the router's copy and
 token-usage's MCP copy. That is three copies per worker VM, each under its own

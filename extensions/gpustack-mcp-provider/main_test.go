@@ -152,6 +152,65 @@ func TestUpstreamPathRewritesABodylessVerb(t *testing.T) {
 	})
 }
 
+// mustProperty reports the value a plugin set on the stream property path.
+func mustProperty(t *testing.T, host wasmtest.TestHost, path []string, want string) {
+	t.Helper()
+	got, err := host.GetProperty(path)
+	if err != nil || string(got) != want {
+		t.Errorf("property %v = %q (err %v), want %q", path, got, err, want)
+	}
+}
+
+// The route is pinned before :path is rewritten. Envoy re-matches the route
+// after a filter changes headers, and the upstream path -- plus the server id
+// the header then carries -- matches no Ingress, so an unpinned rewrite would
+// drop the request onto the mirror ingress.
+func TestUpstreamPathRewritePinsTheRoute(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHost(t, upstreamPathConfig)
+		host.CallOnHttpRequestHeaders([][2]string{
+			{":authority", "gateway"},
+			{":method", "GET"},
+			{":path", "/mcp/default/weather"},
+			{"accept", "text/event-stream"},
+		}, wasmtest.WithEndOfStream(true))
+		mustProperty(t, host, []string{"clear_route_cache"}, "off")
+	})
+}
+
+// The pin covers every header rewrite on an owned route, not only the path:
+// the metrics headers are replaced here too, and the hub branch rewrites them
+// while leaving :path alone.
+func TestHubRouteIsPinnedToo(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHostAt(t, upstreamPathConfig, "gpustack/mcp-server-hub-mcp")
+		host.CallOnHttpRequestHeaders([][2]string{
+			{":authority", "gateway"},
+			{":method", "POST"},
+			{":path", "/mcp-hub"},
+			{"content-type", "application/json"},
+		})
+		mustProperty(t, host, []string{"clear_route_cache"}, "off")
+	})
+}
+
+// A route the plugin does not own is left alone, pin included: the filters
+// that own it may still rely on a re-match.
+func TestForeignRouteIsNotPinned(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHostAt(t, upstreamPathConfig, "gpustack/gpustack")
+		host.CallOnHttpRequestHeaders([][2]string{
+			{":authority", "gateway"},
+			{":method", "POST"},
+			{":path", "/mcp/default/weather"},
+			{"content-type", "application/json"},
+		})
+		if got, err := host.GetProperty([]string{"clear_route_cache"}); err == nil && len(got) > 0 {
+			t.Errorf("clear_route_cache = %q on a foreign route, want unset", got)
+		}
+	})
+}
+
 // A rule without an upstream path (a root endpoint) leaves :path alone.
 func TestNoUpstreamPathLeavesThePathAlone(t *testing.T) {
 	wasmtest.RunGoTest(t, func(t *testing.T) {

@@ -360,6 +360,16 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		return types.ActionContinue
 	}
 
+	// Pin the route before any header is rewritten. Envoy re-matches the route
+	// whenever a filter changes headers and continues, and the public path plus
+	// the router's asserted server header are what selected this Ingress: once
+	// :path points at the upstream endpoint and the header below carries the
+	// server id, neither matches it any more, and the re-match drops the request
+	// onto the mirror ingress -- the control plane, answering for a path it does
+	// not serve with a 401 or 404 of its own. The property is per plugin
+	// instance, so ext-auth's own DisableReroute does not cover this filter.
+	ctx.DisableReroute()
+
 	// Drop any client-supplied metrics header before this plugin writes an
 	// authoritative value. On a route this plugin owns, the value below is
 	// always the one the gateway derived.
@@ -401,10 +411,10 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		// credential the server behind the route authenticates with stays.
 		removeHeaders(config.headersToRemove())
 		// The provider's own endpoint path, applied in the same phase so a
-		// bodyless GET stream or session DELETE is rewritten too. The route
-		// is already settled: currentRouteName above made Envoy compute and
-		// cache it from the public path and the asserted server header, so
-		// changing :path here only changes what the upstream receives.
+		// bodyless GET stream or session DELETE is rewritten too. The route is
+		// the one the router's asserted header selected before this plugin ran
+		// and is pinned above, so changing :path here only changes what the
+		// upstream receives.
 		rewriteUpstreamPath(config)
 	}
 
