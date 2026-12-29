@@ -111,7 +111,7 @@ that equals no header (see `designs/request-tagging-and-route-rules.md`).
 | `videoRegexes` | []object | No | - | Self-routing video job IDs. Each entry is `{regex, path}`; `regex` must name the capture groups `target` and `origin`, `path` is the upstream path template. Presence enables the video branch. See [Self-routing video job IDs](#self-routing-video-job-ids). |
 | `videoIdRewriteOnRouteNamePrefix` | []string | with `videoRegexes` | - | The response `id` is wrapped only when Envoy's `route_name` (namespace stripped) starts with one of these; the digits that follow are the route id. |
 | `tokenEstimation` | object \| null | No | **on** with the defaults below | Request measurement for gpustack-lb's `contextTokens` / `hasImage` group conditions. On by default; `null` turns it off. Keys: `encoding` (`o200k_base`; `null` = off), `ratio` (`1.0`), `maxBodyBytes` (unset), `bufferPathDriven` (`false`). See [Request measurement](#request-measurement-tokenestimation-130). |
-| `mcp` | object | No | `enabled: true`, `hubPath: /mcp-hub`, `providerPathPrefix: /mcp/default/` | MCP hub method routing. `server/discover`, `initialize`, `tools/list` and `ping` stay on the hub; a `tools/call` named `<slug>___<tool>` is rewritten to the bare tool and to `/mcp/default/<slug>`. See [MCP hub method routing](#mcp-hub-method-routing). |
+| `mcp` | object | No | `enabled: true`, `hubPath: /mcp-hub`, `serverHeader: x-gpustack-mcp-server`, `publicPathPrefix: /mcp/`, `defaultOwner: default` | MCP hub method routing, by a gateway-asserted routing header (the way a model route is matched on `x-higress-llm-model`). `server/discover`, `initialize`, `tools/list` and `ping` stay on the hub; a `tools/call` named `<ns>___<tool>` has `params.name` rewritten to `<tool>` and `<ns>` asserted in `serverHeader`; a direct request to `/mcp/{owner}/{slug}` gets the same header, derived from its path (`<slug>` for `defaultOwner`, `<owner>_<slug>` otherwise). Every key is rendered by the control plane; the block is an override surface, not an opt-in. See [MCP hub method routing](#mcp-hub-method-routing). |
 
 Default `enableOnPathSuffix`:
 
@@ -260,30 +260,60 @@ a `POST` to that exact path and routes by `method`:
 | Request | Action |
 | --- | --- |
 | `server/discover`, `initialize`, `tools/list`, `ping` | Forwarded unchanged; the hub route serves them. |
-| `tools/call` with `params.name = "<slug>___<tool>"` | `params.name` becomes `<tool>`, `:path` becomes `/mcp/default/<slug>`, and Envoy re-matches the provider ingress. |
+| `tools/call` with `params.name = "<ns>___<tool>"` | `params.name` becomes `<tool>`, the namespace `<ns>` is asserted in `serverHeader` (default `x-gpustack-mcp-server`), and Envoy matches the provider ingress on that header. `:path` stays `/mcp-hub`. |
+| A direct request to `/mcp/{owner}/{slug}` (either slash spelling) | The same routing header is asserted with the namespace derived from the path: `<slug>` when `{owner}` is `defaultOwner`, `<owner>_<slug>` otherwise. |
 | Anything else | Forwarded unchanged. Invalid JSON, a batch array, a missing method or an unnamespaced name is the hub's to answer. |
 
-The namespace splits on the first `___`: the provider slug is a DNS label and
-cannot contain it, while an upstream tool name can. The rewrite edits only
+This is the model router's own shape, applied to MCP: the routing header's
+value is the public identifier the request already carries -- the hub's
+namespace for a server, in `params.name` or in the public path -- and the
+ingress exact-matches it. The plugin keeps **no table**. A client-supplied copy
+of the header is dropped on every request before anything reads it, so only
+the two derivations above can set it.
+
+`<ns>` is the control plane's spelling of a server: the bare slug inside the
+default Org, `{owner}_{slug}` everywhere else (slugs may not contain `_`, so
+the control plane splits it back on the last one). A namespace no provider
+ingress matches -- an unknown provider, say -- selects no route and the
+request stays on the hub, where the hub's own answer is the verdict. Nothing
+of the client's is ever concatenated into a path, which is why the dispatch
+needs no grammar check on the segment.
+
+The namespace splits on the first `___`: an upstream tool name can contain
+the separator, the provider segment cannot. The rewrite edits only
 `params.name`; `arguments` and every other field are preserved.
 
-A body with duplicate object keys is refused downstream by `gpustack-mcp-provider`,
-so rewriting the first `params.name` cannot be used to smuggle a second one past
-the tool policy.
-
-The provider path prefix is fixed to the default org, matching the ingress
-GPUStack renders. The hub request's query string is carried over.
-
-FAIL_OPEN throughout: a body this build cannot read is forwarded on its
-original route, never swallowed. The branch is on by default and can be
-moved or switched off with the `mcp` block:
+Because the provider ingress matches on the header rather than on a rewritten
+path, every filter after this one -- ext-auth, token-usage -- sees the request
+on the path the client sent, and the server's own endpoint path is applied by
+`gpustack-mcp-provider` from its rule (`upstream_path`). The usage meter
+therefore records `/mcp-hub` for a hub call and `/mcp/<owner>/<slug>` for a
+direct one.
 
 ```yaml
 mcp:
   enabled: true
   hubPath: /mcp-hub
-  providerPathPrefix: /mcp/default/
+  serverHeader: x-gpustack-mcp-server
+  publicPathPrefix: /mcp/
+  defaultOwner: default
 ```
+
+Every key is one the control plane defines -- the hub path, the routing
+header, where public paths live, which Org is spelled without a prefix -- and
+renders into the block; the defaults are the shipped values, so the block is an
+override surface rather than an opt-in. `publicPathPrefix` is where public
+paths live (`/mcp/{owner}/{slug}` under it); only that exact two-segment shape
+resolves, so a request below the path asserts nothing and keeps its original
+route. `defaultOwner` is the Org whose servers are named by the bare slug.
+
+A body with duplicate object keys is refused downstream by `gpustack-mcp-provider`,
+so rewriting the first `params.name` cannot be used to smuggle a second one past
+the tool policy.
+
+FAIL_OPEN throughout: a body this build cannot read is forwarded on its
+original route, never swallowed. The branch is on by default and can be
+moved or switched off with the `mcp` block.
 
 ### General
 
