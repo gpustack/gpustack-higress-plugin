@@ -32,17 +32,19 @@ prefix:
 | Hub | `mcp-server-hub-mcp` | Stateless: a session id is dropped, and non-POST verbs get 405 with `Allow: POST`. | The caller's credential is preserved for the control plane to authenticate; there is no upstream credential. |
 
 The hub is the control plane's aggregate endpoint. It answers discovery from
-the caller's governed catalog; the generic-proxy-router rewrites an external
-provider's hub `tools/call` to that provider's route before this plugin sees
-it. The hub route has no server row, so it runs on the CR's global config: no
+the caller's governed catalog; the generic-proxy-router dispatches an external
+provider's hub `tools/call` to that provider's route by asserting the
+`x-gpustack-mcp-server` header the provider ingress matches on, leaving
+`:path` on `/mcp-hub`. The hub route has no server row, so it runs on the CR's
+global config: no
 auth block and no tool table. That is why the caller's credential is preserved
 there (the hub authenticates it itself) and why its `tools/list` response is
 not filtered (the hub already narrows it to the caller). A hub `tools/call` is
 forwarded without the gateway's tool-table check, because that table is empty
 for the hub; the control-plane hub applies its own per-caller gate
 (`mcp_hub.py:98-155`), including to the built-in assistant's
-`gpustack_helper___*` tools. An external provider's call is rewritten to the
-provider ingress first, so it re-matches that route and gets the provider's
+`gpustack_helper___*` tools. An external provider's call is dispatched to the
+provider ingress first, so it matches that route and gets the provider's
 tool policy; it does not reach the hub's exemption.
 
 ## Position in the filter chain
@@ -54,10 +56,13 @@ priority: 115
 
 UNSPECIFIED runs after AUTHN/AUTHZ, so `gpustack-ext-auth` (360) and
 `gpustack-generic-proxy-router` (900) have already authenticated the caller
-and, for a hub `tools/call`, rewritten the path to the provider route. Within
+and, for a hub `tools/call`, asserted the server header that selected the
+provider route. Within
 UNSPECIFIED the request chain runs in descending priority: token-usage (400)
-→ mcp-provider (115) → ai-proxy (100). The credential is therefore in place
-before ai-proxy forwards the request. The response chain is the reverse:
+→ mcp-provider (115) → ai-proxy (100). The credential and the upstream path
+are therefore in place before ai-proxy forwards the request, and token-usage
+has captured `:path` -- the public path -- before this plugin rewrites it
+(keep this plugin's priority below token-usage's). The response chain is the reverse:
 ai-proxy (100) → mcp-provider (115) → token-usage (400), so the usage plugin
 sees the request the provider answered.
 
@@ -90,6 +95,7 @@ spec:
     - ingress:
         - gpustack/mcp-server-7
       config:
+        upstream_path: /mcp
         auth:
           type: bearer
           token: "<stored upstream token>"
@@ -109,12 +115,30 @@ or malformed config leaves the plugin inert. The MCP server id is recovered
 from the route name (`mcp-server-<id>`), which is a naming contract with the
 control plane.
 
+## Upstream path
+
+The provider ingress carries no `rewrite-target`: it is matched on the
+server's public path (`/mcp/<owner>/<slug>`, or `/mcp-hub` for a hub call
+dispatched by the router's asserted `x-gpustack-mcp-server` header) and the
+server's own endpoint path -- the path of its `endpoint_url` -- is applied
+here, from `upstream_path`, the way ai-proxy applies a provider's path. The
+rewrite happens in the header phase, so a bodyless GET stream or a session
+DELETE is rewritten too, and it keeps the request's query string (MCP clients
+may put protocol parameters there). Because the route is already matched when
+this plugin runs -- reading `route_name` made Envoy compute it -- changing
+`:path` here changes only what the upstream receives; every filter ahead of
+this one, ext-auth and token-usage included, saw the public path, which is
+what the usage meter records. An absent `upstream_path` (a root endpoint)
+leaves `:path` alone; a value that is not an absolute path without a query or
+fragment is ignored. The hub route is never rewritten.
+
 ## Fields
 
 | Field | Meaning |
 | --- | --- |
 | `route_match_regexes` | Route names this plugin owns. Not anchored implicitly; write `^`. |
 | `maxBodyBytes` | Cap on the buffered request body read for the JSON-RPC method and tool name. Default 10 MiB. A larger body is rejected before the plugin runs. |
+| `upstream_path` | The server's endpoint path, applied to `:path` on a provider route (query kept). Only an absolute path without `?` or `#` is honoured; absent or invalid means no rewrite. |
 | `auth.type` | `none`, `bearer`, `basic` or `headers`. An unknown type injects nothing. |
 | `auth.token` | Bearer token, sent as `Authorization: Bearer <token>`. |
 | `auth.username`, `auth.password` | Basic credential, sent as `Authorization: Basic base64(user:pass)`. An empty username is valid if the field is present. |

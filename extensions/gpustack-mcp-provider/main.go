@@ -114,6 +114,15 @@ type PluginConfig struct {
 	// Tools is the server's tool table as the control plane rendered it.
 	Tools []ToolRule
 
+	// UpstreamPath is the path the server's endpoint URL names, the one the
+	// gateway forwards to (empty for a root endpoint or when the control plane
+	// renders none). The plugin owns this rewrite the way ai-proxy owns a
+	// provider's path: the provider Ingress is matched on the public path and
+	// the asserted server header, and carries no rewrite-target of its own, so
+	// every filter up to this one -- ext-auth, the usage meter -- sees the
+	// path the client sent.
+	UpstreamPath string
+
 	// toolsByName indexes Tools for the per-request lookup. Rebuilt whenever
 	// Tools is parsed; never mutated afterwards, so the map header is safe to
 	// share across the rule copies the matcher makes.
@@ -185,6 +194,15 @@ func parseInto(raw gjson.Result, config *PluginConfig) error {
 	if v := raw.Get("maxBodyBytes"); v.Exists() {
 		if n := v.Int(); n > 0 {
 			config.MaxBodyBytes = uint32(n)
+		}
+	}
+	// Only an absolute path is honoured: anything else (a full URL, a bare
+	// name, a query or fragment) is not a path to forward to and would misroute
+	// the request, so the control plane's mistake degrades to "no rewrite".
+	if v := raw.Get("upstream_path"); v.Exists() {
+		path := v.String()
+		if strings.HasPrefix(path, "/") && !strings.ContainsAny(path, "?#") {
+			config.UpstreamPath = path
 		}
 	}
 	if config.MaxBodyBytes == 0 {
@@ -331,6 +349,12 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		// live; without this, such a request would travel with the caller's
 		// GPUStack key intact.
 		stripClientCredentials()
+		// The provider's own endpoint path, applied in the same phase so a
+		// bodyless GET stream or session DELETE is rewritten too. The route
+		// is already settled: currentRouteName above made Envoy compute and
+		// cache it from the public path and the asserted server header, so
+		// changing :path here only changes what the upstream receives.
+		rewriteUpstreamPath(config)
 	}
 
 	contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
@@ -584,6 +608,38 @@ func stripClientCredentials() {
 	for _, header := range []string{headerAuthorization, headerXAPIKey, headerCookie} {
 		_ = proxywasm.RemoveHttpRequestHeader(header)
 	}
+}
+
+// rewriteUpstreamPath points :path at the server's own endpoint path, keeping
+// the request's query string: MCP clients may put protocol parameters there,
+// and the query is not part of the endpoint path. A rule without an upstream
+// path leaves :path alone.
+func rewriteUpstreamPath(config PluginConfig) {
+	if config.UpstreamPath == "" {
+		return
+	}
+	current, err := proxywasm.GetHttpRequestHeader(":path")
+	if err != nil {
+		// Without the live path the query cannot be carried over; the
+		// endpoint path alone is still the right upstream path.
+		current = ""
+	}
+	if err := proxywasm.ReplaceHttpRequestHeader(":path", upstreamRequestPath(config.UpstreamPath, current)); err != nil {
+		proxywasm.LogWarnf("%s: failed to rewrite :path to %q: %v — path left as-is", pluginName, config.UpstreamPath, err)
+	}
+}
+
+// upstreamRequestPath is the :path the upstream receives: the endpoint path
+// with the request's query string re-attached. A value that already carries
+// a query is passed through untouched rather than given a second one.
+func upstreamRequestPath(upstreamPath, currentPath string) string {
+	if strings.Contains(upstreamPath, "?") {
+		return upstreamPath
+	}
+	if i := strings.Index(currentPath, "?"); i >= 0 {
+		return upstreamPath + currentPath[i:]
+	}
+	return upstreamPath
 }
 
 // sendToolDenied answers a denied tools/call locally with a JSON-RPC error,

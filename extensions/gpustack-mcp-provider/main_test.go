@@ -102,6 +102,102 @@ func TestInjectsCredentialAndAllowsTool(t *testing.T) {
 	})
 }
 
+// upstreamPathConfig is a provider rule whose server lives at /api/mcp.
+const upstreamPathConfig = `{
+	"route_match_regexes": ["^gpustack/mcp-server-"],
+	"auth": {"type": "none"},
+	"tools": [{"name": "lookup", "enabled": true, "policy": "public"}],
+	"upstream_path": "/api/mcp"
+}`
+
+// The provider's endpoint path is the plugin's to apply: the Ingress carries
+// no rewrite-target, so the public path the client sent reaches this plugin
+// and the upstream receives the server's own path, with the query kept. The
+// body phase injects the credential and must not touch the path again.
+func TestUpstreamPathIsRewrittenWithQuery(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHost(t, upstreamPathConfig)
+		headers := [][2]string{
+			{":authority", "gateway"},
+			{":method", "POST"},
+			{":path", "/mcp/default/weather?protocol=2025-03-26"},
+			{"content-type", "application/json"},
+			{"x-mse-consumer", "key.gpustack-7"},
+		}
+		if a := host.CallOnHttpRequestHeaders(headers); a != types.HeaderStopIteration {
+			t.Fatalf("request headers action = %v; want HeaderStopIteration", a)
+		}
+		mustHeader(t, host.GetRequestHeaders(), ":path", "/api/mcp?protocol=2025-03-26")
+		if a := host.CallOnHttpRequestBody(toolsCall("lookup")); a != types.ActionContinue {
+			t.Fatalf("request body action = %v; want Continue", a)
+		}
+		mustHeader(t, host.GetRequestHeaders(), ":path", "/api/mcp?protocol=2025-03-26")
+		mustHeader(t, host.GetRequestHeaders(), headerMCPServer, "7")
+	})
+}
+
+// A GET event stream carries no body and is rewritten in the header phase.
+func TestUpstreamPathRewritesABodylessVerb(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHost(t, upstreamPathConfig)
+		if a := host.CallOnHttpRequestHeaders([][2]string{
+			{":authority", "gateway"},
+			{":method", "GET"},
+			{":path", "/mcp/default/weather"},
+			{"accept", "text/event-stream"},
+		}, wasmtest.WithEndOfStream(true)); a != types.ActionContinue {
+			t.Fatalf("GET headers action = %v; want Continue", a)
+		}
+		mustHeader(t, host.GetRequestHeaders(), ":path", "/api/mcp")
+	})
+}
+
+// A rule without an upstream path (a root endpoint) leaves :path alone.
+func TestNoUpstreamPathLeavesThePathAlone(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host := newHost(t, hostConfigJSON)
+		host.CallOnHttpRequestHeaders([][2]string{
+			{":authority", "gateway"},
+			{":method", "GET"},
+			{":path", "/mcp/default/weather"},
+		}, wasmtest.WithEndOfStream(true))
+		mustHeader(t, host.GetRequestHeaders(), ":path", "/mcp/default/weather")
+	})
+}
+
+// The hub is the control plane; a global upstream_path would be a control-
+// plane mistake and must not move the hub request.
+func TestHubRouteIsNotRewritten(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		config := `{"route_match_regexes": ["^gpustack/mcp-server-"], "upstream_path": "/api/mcp"}`
+		host := newHostAt(t, config, "gpustack/mcp-server-hub-mcp")
+		host.CallOnHttpRequestHeaders([][2]string{
+			{":authority", "gateway"},
+			{":method", "POST"},
+			{":path", "/mcp-hub"},
+			{"content-type", "application/json"},
+		})
+		mustHeader(t, host.GetRequestHeaders(), ":path", "/mcp-hub")
+	})
+}
+
+// The query string is re-attached to the endpoint path; nothing else of the
+// public path survives.
+func TestUpstreamRequestPath(t *testing.T) {
+	cases := []struct{ upstream, current, want string }{
+		{"/api/mcp", "/mcp/default/weather?protocol=2025-03-26", "/api/mcp?protocol=2025-03-26"},
+		{"/api/mcp", "/mcp/default/weather", "/api/mcp"},
+		{"/api/mcp", "", "/api/mcp"},
+		{"/", "/mcp/default/weather?x=1", "/?x=1"},
+		{"/api/mcp?fixed=1", "/mcp/default/weather?x=1", "/api/mcp?fixed=1"},
+	}
+	for _, tc := range cases {
+		if got := upstreamRequestPath(tc.upstream, tc.current); got != tc.want {
+			t.Errorf("upstreamRequestPath(%q, %q) = %q, want %q", tc.upstream, tc.current, got, tc.want)
+		}
+	}
+}
+
 // A denied tool gets a local JSON-RPC error and no upstream credential. The
 // request never reaches the provider.
 func TestDeniedToolGetsNoCredential(t *testing.T) {
