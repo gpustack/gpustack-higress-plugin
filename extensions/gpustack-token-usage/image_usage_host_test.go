@@ -98,14 +98,14 @@ func sseType() [][2]string  { return [][2]string{{"content-type", "text/event-st
 
 func assertImageReport(t *testing.T, report gjson.Result, count, pixels int64) {
 	t.Helper()
-	if !report.Get("image_count").Exists() || !report.Get("image_pixel_count").Exists() {
-		t.Fatalf("report lacks image fields: %s", report.Raw)
+	if !report.Get("media_count").Exists() || !report.Get("media_pixels").Exists() {
+		t.Fatalf("report lacks media image fields: %s", report.Raw)
 	}
-	if got := report.Get("image_count").Int(); got != count {
-		t.Errorf("image_count = %d; want %d (report %s)", got, count, report.Raw)
+	if got := report.Get("media_count").Int(); got != count {
+		t.Errorf("media_count = %d; want %d (report %s)", got, count, report.Raw)
 	}
-	if got := report.Get("image_pixel_count").Int(); got != pixels {
-		t.Errorf("image_pixel_count = %d; want %d", got, pixels)
+	if got := report.Get("media_pixels").Int(); got != pixels {
+		t.Errorf("media_pixels = %d; want %d", got, pixels)
 	}
 	// Image generation has no token usage, so the report carries nothing
 	// a consumer could read as tokens: not this plugin's own estimate,
@@ -350,8 +350,8 @@ func TestNonImageReportHasNoImageFields(t *testing.T) {
 			status: "200", respHeaders: jsonType(),
 			chunks: [][]byte{[]byte(`{"data":[{"embedding":[0.1]}],"usage":{"prompt_tokens":1,"total_tokens":1}}`)},
 		})
-		if report.Get("image_count").Exists() || report.Get("image_pixel_count").Exists() {
-			t.Errorf("embeddings report carries image fields: %s", report.Raw)
+		if report.Get("media_count").Exists() || report.Get("media_pixels").Exists() {
+			t.Errorf("embeddings report carries media image fields: %s", report.Raw)
 		}
 		// The token estimate is skipped for image endpoints only.
 		if !report.Get("estimated_input_token").Exists() {

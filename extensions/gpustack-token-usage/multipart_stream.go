@@ -33,10 +33,11 @@ import (
 // It never rejects input. A malformed body stops the scan and keeps whatever
 // fields were complete; the request itself is forwarded untouched.
 type multipartFieldScanner struct {
-	delim  []byte // "\r\n--" + boundary
-	want   map[string]bool
-	limit  int
-	fields map[string]string
+	delim     []byte // "\r\n--" + boundary
+	want      map[string]bool
+	limit     int
+	fields    map[string]string
+	truncated map[string]bool
 
 	state     int
 	carry     []byte
@@ -378,9 +379,23 @@ func (s *multipartFieldScanner) endPart() {
 			s.qpDecode(s.qpLine, io.EOF)
 		}
 		s.fields[s.capture] = strings.TrimSpace(string(s.value))
+		if s.valueOver {
+			if s.truncated == nil {
+				s.truncated = map[string]bool{}
+			}
+			s.truncated[s.capture] = true
+		} else if s.truncated != nil {
+			delete(s.truncated, s.capture)
+		}
 		s.updates++
 	}
 	s.capture = ""
+}
+
+// Truncated reports whether the stored value for name exceeded the scanner's
+// byte limit and was clipped to a prefix.
+func (s *multipartFieldScanner) Truncated(name string) bool {
+	return s.truncated[name]
 }
 
 // qpLineMax is the bufio buffer quotedprintable.Reader reads lines into: a

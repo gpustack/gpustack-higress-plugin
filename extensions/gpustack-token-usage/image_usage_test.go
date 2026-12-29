@@ -364,8 +364,8 @@ func TestScannerDoesNotRetainLargeBodies(t *testing.T) {
 // so an older server or a non-image report sees the payload it always did.
 func TestImageFieldsOnTheWire(t *testing.T) {
 	zero := int64(0)
-	withImages, _ := json.Marshal(ModelUsageMetrics{Model: "m", ImageCount: &zero, ImagePixelCount: &zero})
-	if !gjson.GetBytes(withImages, "image_count").Exists() || gjson.GetBytes(withImages, "image_pixel_count").Int() != 0 {
+	withImages, _ := json.Marshal(ModelUsageMetrics{Model: "m", MediaCount: &zero, MediaPixels: &zero})
+	if !gjson.GetBytes(withImages, "media_count").Exists() || gjson.GetBytes(withImages, "media_pixels").Int() != 0 {
 		t.Errorf("image report must carry both fields: %s", withImages)
 	}
 	plain, _ := json.Marshal(ModelUsageMetrics{Model: "m"})
@@ -666,7 +666,7 @@ func TestLongNumericErrorTruthiness(t *testing.T) {
 		{"0." + zeros + "1e-300", false}, // underflows to 0.0
 		{"0." + zeros + "1e-200", true},
 		{"0." + zeros + "1e999", true}, // inf
-		{"1" + zeros + "e-360", true}, // 1e-320, a subnormal
+		{"1" + zeros + "e-360", true},  // 1e-320, a subnormal
 		{"1" + zeros + "e-400", false},
 	}
 	for _, c := range cases {

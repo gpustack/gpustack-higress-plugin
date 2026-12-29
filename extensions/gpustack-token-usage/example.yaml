@@ -40,6 +40,17 @@ spec:
     # tokenEstimation:
     #   encoding: o200k_base   # null = estimation off
     #   ratio: 1.0
+    # Optional: extra media path suffixes (added to built-in defaults).
+    # imageOnPathSuffix:
+    #   - "/images/generations"
+    #   - "/images/edits"
+    # videoOnPathSuffix:
+    #   - "/videos/sync"
+    #   - "/videos"
+    # audioOnPathSuffix:
+    #   - "/audio/speech"
+    #   - "/audio/transcriptions"
+    #   - "/audio/translations"
     # Optional: metrics-report endpoint.
     # endpoint:
     #   service_name: gpustack-server.gpustack.svc.cluster.local
