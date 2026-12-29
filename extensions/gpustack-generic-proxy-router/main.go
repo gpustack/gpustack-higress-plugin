@@ -27,21 +27,21 @@ const (
 	defaultModelKey     = "model"
 	autoModelPrefix     = "higress/auto"
 	defaultMaxBodyBytes = 100 * 1024 * 1024 // 100 MiB
-	// The MCP hub default path. GPUStack serves the hub at /mcp-hub and
-	// renders the same value into the plugin CR, so this default agrees with
-	// the server; it still governs a deployment whose CR predates the mcp
-	// block, sending a tools/call back to the provider route under the fixed
-	// default org.
-	defaultMcpHubPath            = "/mcp-hub"
-	defaultMcpProviderPathPrefix = "/mcp/default/"
-	mcpToolNamespaceSeparator    = "___"
-
-	// mcpSlugPattern is the server slug grammar GPUStack enforces on write
-	// (`^[a-z][a-z0-9-]{0,62}$`). The router validates it again because the
-	// slug comes from a client-supplied `params.name` and is concatenated into
-	// `:path`; without this, `../`, `?` or `#` in the name could steer the
-	// request outside the MCP family.
-	mcpSlugPattern = `^[a-z][a-z0-9-]{0,62}$`
+	// Defaults for the keys GPUStack renders into the mcp block, so a CR
+	// that omits one still behaves like the shipped control plane. The
+	// control plane is the source of each value (the hub path, the routing
+	// header, where public paths live, which Org is spelled without a
+	// prefix); the plugin keeps no convention of its own here.
+	defaultMcpHubPath          = "/mcp-hub"
+	defaultMcpServerHeader     = "x-gpustack-mcp-server"
+	defaultMcpPublicPathPrefix = "/mcp/"
+	defaultMcpDefaultOwner     = "default"
+	mcpToolNamespaceSeparator  = "___"
+	// mcpOwnerSeparator joins the owner name to the slug in a hub namespace
+	// for a server outside the default Org. A slug may not contain it (the
+	// public slug grammar has no underscore), which is what lets the control
+	// plane split a namespace back into (owner, slug) on the last one.
+	mcpOwnerSeparator = "_"
 
 	mtJSON      = "application/json"
 	mtMultipart = "multipart/form-data"
@@ -105,7 +105,8 @@ type PluginConfig struct {
 	targetRules  wire.TargetRules
 
 	// mcp is the hub method router (see mcpConfig): discovery methods stay on
-	// the hub route, a tools/call is rewritten to its provider route.
+	// the hub route; a tools/call is dispatched to its provider route by the
+	// server routing header the plugin asserts from the tool namespace.
 	mcp mcpConfig
 }
 
@@ -114,13 +115,31 @@ type PluginConfig struct {
 // the control plane's own tool catalog; only tools/call has to leave it, for
 // the provider that owns the tool.
 //
-// Defaults are on with the paths GPUStack renders, so the router needs no
-// extra CR key to route MCP. The block exists so a deployment can move the
-// hub path or switch the branch off while keeping the plugin's other modes.
+// Dispatch is by a gateway-asserted routing header, exactly the way a
+// body-driven model is dispatched by x-higress-llm-model, and the plugin
+// keeps no table: the header's value is the hub's namespace for the server,
+// which the request itself carries. A hub tools/call names it in
+// `params.name` (`{namespace}___{tool}`, split on the first separator); a
+// direct request names it in its public path, `/mcp/{owner}/{slug}` under
+// publicPathPrefix, rendered as the slug inside the default Org and as
+// `{owner}_{slug}` everywhere else. The provider Ingress matches on that
+// header, so `:path` is left alone and every later filter -- ext-auth, the
+// usage meter, the mcp-provider's own upstream rewrite -- sees the request
+// on the path the client sent. A client-supplied copy of the header is
+// dropped before anything reads it. Nothing of the client's is ever
+// concatenated into a path, so the dispatch needs no grammar check: a
+// namespace no Ingress matches selects no route and the hub answers.
+//
+// The block is an override surface, not an opt-in: absent, every key takes
+// the value the shipped control plane renders. The plugin ships inside the
+// control plane's own image, so a CR written by an older control plane is
+// not a combination to design for.
 type mcpConfig struct {
-	enabled            bool
-	hubPath            string
-	providerPathPrefix string
+	enabled          bool
+	hubPath          string
+	serverHeader     string
+	publicPathPrefix string
+	defaultOwner     string
 }
 
 func main() {}
@@ -270,9 +289,11 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 // request on its original route.
 func parseMcpConfig(block gjson.Result) mcpConfig {
 	config := mcpConfig{
-		enabled:            true,
-		hubPath:            defaultMcpHubPath,
-		providerPathPrefix: defaultMcpProviderPathPrefix,
+		enabled:          true,
+		hubPath:          defaultMcpHubPath,
+		serverHeader:     defaultMcpServerHeader,
+		publicPathPrefix: defaultMcpPublicPathPrefix,
+		defaultOwner:     defaultMcpDefaultOwner,
 	}
 	if !block.Exists() || block.Type != gjson.JSON {
 		return config
@@ -283,11 +304,17 @@ func parseMcpConfig(block gjson.Result) mcpConfig {
 	if v := block.Get("hubPath"); v.Exists() && v.String() != "" {
 		config.hubPath = v.String()
 	}
-	if v := block.Get("providerPathPrefix"); v.Exists() && v.String() != "" {
-		config.providerPathPrefix = v.String()
-		if !strings.HasSuffix(config.providerPathPrefix, "/") {
-			config.providerPathPrefix += "/"
+	if v := block.Get("serverHeader"); v.Exists() && v.String() != "" {
+		config.serverHeader = v.String()
+	}
+	if v := block.Get("publicPathPrefix"); v.Exists() && v.String() != "" {
+		config.publicPathPrefix = v.String()
+		if !strings.HasSuffix(config.publicPathPrefix, "/") {
+			config.publicPathPrefix += "/"
 		}
+	}
+	if v := block.Get("defaultOwner"); v.Exists() && v.String() != "" {
+		config.defaultOwner = v.String()
 	}
 	return config
 }
@@ -300,6 +327,42 @@ func (c mcpConfig) isHubPath(path string) bool {
 		return false
 	}
 	return strings.TrimSuffix(path, "/") == c.hubPath
+}
+
+// mcpNamespace is the hub's spelling of a server: the bare slug inside the
+// default Org, the owner name and the slug joined by mcpOwnerSeparator
+// everywhere else. The control plane advertises the same spelling in
+// tools/list, and /token-auth splits it back on the last separator, so a
+// slug may never contain one.
+func (c mcpConfig) mcpNamespace(owner, slug string) string {
+	if owner == c.defaultOwner {
+		return slug
+	}
+	return owner + mcpOwnerSeparator + slug
+}
+
+// mcpNamespaceForPath derives the namespace a direct request names: the two
+// segments under publicPathPrefix, `/mcp/{owner}/{slug}` (either slash
+// spelling), rendered the hub's way. Only that exact shape resolves. A
+// request below the path, beside it or outside the prefix names no server,
+// so no header is asserted and it keeps its original route -- the mirror's
+// 404 -- exactly as an Ingress Exact path behaves.
+func (c mcpConfig) mcpNamespaceForPath(path string) (string, bool) {
+	if !c.enabled {
+		return "", false
+	}
+	rest, ok := strings.CutPrefix(path, c.publicPathPrefix)
+	if !ok || strings.Contains(rest, "//") {
+		// A doubled slash is not a spelling of the public path; the Ingress's
+		// Exact paths do not match it either.
+		return "", false
+	}
+	owner, remainder, found := strings.Cut(strings.TrimSuffix(rest, "/"), "/")
+	slug, below, _ := strings.Cut(remainder, "/")
+	if !found || owner == "" || slug == "" || below != "" {
+		return "", false
+	}
+	return c.mcpNamespace(owner, slug), true
 }
 
 // splitMcpToolName splits the hub's `provider___tool` namespace on its first
@@ -315,18 +378,12 @@ func splitMcpToolName(name string) (slug, tool string, ok bool) {
 }
 
 // mcpHubCall is a hub tools/call whose namespaced name resolved to a provider
-// and a bare tool name.
+// segment and a bare tool name. `slug` is the namespace segment as the client
+// sent it: it is asserted verbatim and the provider Ingresses decide whether
+// it names one.
 type mcpHubCall struct {
 	slug string
 	tool string
-}
-
-// validMcpSlug reports whether a provider segment is a DNS label, the only
-// shape that may be concatenated into a provider path.
-var mcpSlugRE = regexp.MustCompile(mcpSlugPattern)
-
-func validMcpSlug(slug string) bool {
-	return mcpSlugRE.MatchString(slug)
 }
 
 // parseMcpHubCall reads the JSON-RPC request and reports whether it is a
@@ -335,9 +392,11 @@ func validMcpSlug(slug string) bool {
 // calls: they are answered by the hub itself and must keep their route.
 //
 // Anything that does not parse -- invalid JSON, a batch array, a missing
-// method or name, a name without a namespace, or a provider segment that is
-// not a DNS label -- is not a call. The caller then forwards the request
-// unchanged, which is the plugin's FAIL_OPEN direction.
+// method or name, or a name without a namespace -- is not a call. The caller
+// then forwards the request unchanged, which is the plugin's FAIL_OPEN
+// direction. Whether the namespace names a provider is not the parser's to
+// decide: in the header dispatch an unknown one matches no Ingress and stays
+// on the hub, where the hub's own answer is the verdict.
 func parseMcpHubCall(body []byte) (mcpHubCall, bool) {
 	if !gjson.ValidBytes(body) {
 		return mcpHubCall{}, false
@@ -347,7 +406,7 @@ func parseMcpHubCall(body []byte) (mcpHubCall, bool) {
 	}
 	name := gjson.GetBytes(body, "params.name").String()
 	slug, tool, ok := splitMcpToolName(name)
-	if !ok || !validMcpSlug(slug) {
+	if !ok {
 		return mcpHubCall{}, false
 	}
 	return mcpHubCall{slug: slug, tool: tool}, true
@@ -358,16 +417,6 @@ func parseMcpHubCall(body []byte) (mcpHubCall, bool) {
 // of the request -- arguments included -- is preserved byte for byte.
 func rewriteMcpToolName(body []byte, tool string) ([]byte, error) {
 	return sjson.SetBytes(body, "params.name", tool)
-}
-
-// mcpProviderPath builds the provider-route path for a slug, keeping the hub
-// request's query string: MCP clients may put protocol parameters there.
-func mcpProviderPath(config PluginConfig, slug, hubPath string) string {
-	path := config.mcp.providerPathPrefix + slug
-	if i := strings.Index(hubPath, "?"); i >= 0 {
-		path += hubPath[i:]
-	}
-	return path
 }
 
 // defaultEnableOnPathSuffix is the body-driven gate when the CR renders no
@@ -525,6 +574,14 @@ func multipartBoundary(contentType string) string {
 }
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Action {
+	// The MCP server routing header is gateway-asserted. A client-supplied
+	// copy is dropped on every request before anything reads it, so only the
+	// two derivations below -- the public path, or a hub call's tool
+	// namespace -- can select a provider Ingress. This runs first on purpose:
+	// a later filter (ext-auth, the usage meter) must never see the client's
+	// own value.
+	_ = proxywasm.RemoveHttpRequestHeader(config.mcp.serverHeader)
+
 	// A fallback (internal-redirect) re-entry pass: the request is here
 	// because its previous target failed, and gpustack-lb's finisher has
 	// already rewritten the body's `model` field to that failed target's
@@ -596,6 +653,14 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	cleanPath := path
 	if idx := strings.Index(cleanPath, "?"); idx != -1 {
 		cleanPath = cleanPath[:idx]
+	}
+
+	// A direct request names its server by the public path the client
+	// connected to; the hub's spelling of that path is asserted as the same
+	// routing header a hub call gets. Only the exact public path resolves:
+	// anything below it keeps its original route.
+	if namespace, ok := config.mcp.mcpNamespaceForPath(cleanPath); ok {
+		_ = proxywasm.ReplaceHttpRequestHeader(config.mcp.serverHeader, namespace)
 	}
 
 	contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
@@ -835,17 +900,21 @@ func onHttpRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte
 	return types.ActionContinue
 }
 
-// handleMcpHubBody moves a hub tools/call onto its provider route. The
-// namespaced `params.name` is rewritten to the bare tool name the provider
-// expects, and `:path` to `/mcp/default/{slug}` -- Envoy re-matches the route
-// when the header iteration resumes, exactly as it does for a body-driven
-// model's `x-higress-llm-model`.
+// handleMcpHubBody moves a hub tools/call onto its provider route by
+// asserting the server routing header the provider Ingress matches on --
+// the route Envoy selects when the header iteration resumes, exactly as it
+// does for a body-driven model's `x-higress-llm-model`. `:path` stays
+// `/mcp-hub`: the provider route is keyed on the header, not the path, so
+// the usage meter and every other later filter still see the path the
+// client sent. The namespaced `params.name` is rewritten to the bare tool
+// name the provider expects.
 //
-// Everything that is not a namespaced tools/call is forwarded unchanged:
+// Everything that is not a dispatchable tools/call is forwarded unchanged:
 // discovery methods (server/discover, initialize, tools/list, ping) belong to
-// the hub, and a malformed request is the hub's to answer. That is the
-// plugin's FAIL_OPEN direction and it is deliberate: a body this build cannot
-// read must never be swallowed by the router.
+// the hub, a namespace no provider Ingress matches is the hub's to answer,
+// and a malformed request is the hub's too. That is the plugin's FAIL_OPEN
+// direction and it is deliberate: a body this build cannot read must never be
+// swallowed by the router.
 func handleMcpHubBody(ctx wrapper.HttpContext, config PluginConfig, body []byte) types.Action {
 	call, ok := parseMcpHubCall(body)
 	if !ok {
@@ -853,17 +922,13 @@ func handleMcpHubBody(ctx wrapper.HttpContext, config PluginConfig, body []byte)
 		return types.ActionContinue
 	}
 
-	path, err := proxywasm.GetHttpRequestHeader(":path")
-	if err != nil {
-		proxywasm.LogWarnf("%s: failed to read :path for an MCP tools/call: %v — forwarding unchanged", pluginName, err)
-		return types.ActionContinue
-	}
-	target := mcpProviderPath(config, call.slug, path)
-	if err := proxywasm.ReplaceHttpRequestHeader(":path", target); err != nil {
-		proxywasm.LogWarnf("%s: failed to rewrite :path to %q: %v — forwarding unchanged", pluginName, target, err)
-		return types.ActionContinue
-	}
-
+	// The namespace is asserted verbatim: it is the hub's own spelling of
+	// the server and what the provider Ingress matches on. One that names
+	// no provider matches no Ingress and the request stays on the hub
+	// route, where the hub's own answer is the verdict. The header is
+	// asserted only once the body is in the provider's shape: a call that
+	// still carries the namespace must not reach the provider route, where
+	// the tool policy would refuse it as an unknown tool.
 	out, err := rewriteMcpToolName(body, call.tool)
 	if err != nil {
 		proxywasm.LogWarnf("%s: failed to strip the provider namespace from params.name: %v — body forwarded as-is", pluginName, err)
@@ -873,8 +938,12 @@ func handleMcpHubBody(ctx wrapper.HttpContext, config PluginConfig, body []byte)
 		proxywasm.LogWarnf("%s: failed to replace the MCP request body: %v — body forwarded as-is", pluginName, err)
 		return types.ActionContinue
 	}
-	proxywasm.LogInfof("%s: MCP hub tools/call %q -> provider %q, path %q",
-		pluginName, call.slug+"___"+call.tool, call.slug, target)
+	if err := proxywasm.ReplaceHttpRequestHeader(config.mcp.serverHeader, call.slug); err != nil {
+		proxywasm.LogWarnf("%s: failed to assert %s=%q: %v — request left on the hub", pluginName, config.mcp.serverHeader, call.slug, err)
+		return types.ActionContinue
+	}
+	proxywasm.LogInfof("%s: MCP hub tools/call %q -> provider %q, route by %s",
+		pluginName, call.slug+mcpToolNamespaceSeparator+call.tool, call.slug, config.mcp.serverHeader)
 	return types.ActionContinue
 }
 
