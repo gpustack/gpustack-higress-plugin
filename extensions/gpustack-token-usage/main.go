@@ -258,8 +258,8 @@ const (
 	ResponseStatusCodeKey = "gpustack_response_status_code"
 
 	// ImageMeteringKey is set for a tracked request to an image endpoint
-	// (ImageOnPathSuffix); its report carries image_count /
-	// image_pixel_count.
+	// (ImageOnPathSuffix); its report carries media_count /
+	// media_pixels.
 	ImageMeteringKey = "gpustack_image_metering"
 	// ImageRequestParamsKey holds the request's imageRequestParams.
 	ImageRequestParamsKey = "gpustack_image_request_params"
@@ -271,6 +271,35 @@ const (
 	// ImageEmptyBodyKey is set for a header-only image response, which
 	// delivered no image.
 	ImageEmptyBodyKey = "gpustack_image_empty_body"
+
+	// VideoModeKey holds the classified video endpoint mode ("sync", "create",
+	// "status", "content") for tracked video requests. DELETE requests pass
+	// through untouched; non-success terminal states are reconciled by the server.
+	VideoModeKey = "gpustack_video_mode"
+	// VideoPathJobIDKey holds the job ID segment extracted from GET
+	// /v1/videos/{id} or GET /v1/videos/{id}/content paths.
+	VideoPathJobIDKey = "gpustack_video_path_job_id"
+	// VideoRequestParamsKey holds the request's videoRequestParams.
+	VideoRequestParamsKey = "gpustack_video_request_params"
+	// VideoResponseBufKey holds the bounded *videoResponseBuffer observing
+	// small JSON responses on POST /v1/videos and GET /v1/videos/{id}.
+	VideoResponseBufKey = "gpustack_video_response_buf"
+	// VideoResponseContentTypeKey captures the upstream response content-type
+	// for diagnostic logging when a POST /v1/videos creation response is rejected.
+	VideoResponseContentTypeKey = "gpustack_video_response_content_type"
+	// AudioModeKey holds the classified audio endpoint mode ("speech",
+	// "transcription") for tracked audio requests.
+	AudioModeKey = "gpustack_audio_mode"
+	// AudioSpeechCharsKey holds the Unicode character count of a TTS request.
+	AudioSpeechCharsKey = "gpustack_audio_speech_chars"
+	// AudioResponseBufKey holds the bounded *audioResponseBuffer observing
+	// responses on /v1/audio/transcriptions and /translations.
+	AudioResponseBufKey = "gpustack_audio_response_buf"
+	// MediaPassthroughStreamKey enables zero-buffered response streaming
+	// observation (endOfStream detection only) for binary media endpoints
+	// (sync video, TTS /audio/speech) so mid-stream client disconnects do not
+	// meter output.
+	MediaPassthroughStreamKey = "gpustack_media_passthrough_stream"
 )
 
 func main() {}
@@ -340,8 +369,15 @@ type PluginConfig struct {
 	// upstream usage chunk, when it arrives, remains the authoritative count.
 	TokenEstimation tokenEstimationConfig
 	// ImageOnPathSuffix lists the image generation endpoints whose reports
-	// carry image_count / image_pixel_count (see image_usage.go).
+	// carry media_count / media_pixels (see image_usage.go).
 	ImageOnPathSuffix []string
+	// VideoOnPathSuffix lists the video generation endpoints metered by
+	// media_count / output_duration_ms / media_width / media_height and async
+	// creation events (see video_usage.go).
+	VideoOnPathSuffix []string
+	// AudioOnPathSuffix lists the audio endpoints metered by input_characters
+	// (TTS) and input_duration_ms (STT) (see audio_usage.go).
+	AudioOnPathSuffix []string
 
 	// Mcp configures MCP tool-call usage reporting (see mcpUsageConfig). It
 	// is independent of the model path: an MCP request has no tokens and no
@@ -438,14 +474,29 @@ type ModelUsageMetrics struct {
 	// encoder chain, i.e. after gpustack-ai-proxy has remapped a provider
 	// 401/403 to 502.
 	StatusCode *int `json:"status_code,omitempty"`
-	// ImageCount / ImagePixelCount meter an image generation request: the
-	// images the upstream delivered, and their total pixels (image_count *
-	// width * height of the requested size, 0 for a symbolic size). Present
-	// on every report for an image endpoint, 0 included, and absent for
-	// every other endpoint. See computeImageUsage for when the requested n
-	// stands in for a count the response could not give.
-	ImageCount      *int64 `json:"image_count,omitempty"`
-	ImagePixelCount *int64 `json:"image_pixel_count,omitempty"`
+	// Generic physical-unit media metering fields, disambiguated by the
+	// request's operation on the server (image_generation, video_generation,
+	// audio_speech, audio_transcription). Omitted for pure-text endpoints:
+	//   - MediaCount: delivered artifacts (images or video clips)
+	//   - MediaPixels: total delivered pixels (width * height * count)
+	//   - OutputDurationMs: produced media duration in ms (video; omitted when unknown)
+	//   - InputDurationMs: consumed media duration in ms (STT; omitted when unknown)
+	//   - InputCharacters: input Unicode characters (TTS)
+	//   - MediaWidth / MediaHeight: raw pixel dimensions (video)
+	MediaCount       *int64 `json:"media_count,omitempty"`
+	MediaPixels      *int64 `json:"media_pixels,omitempty"`
+	OutputDurationMs *int64 `json:"output_duration_ms,omitempty"`
+	InputDurationMs  *int64 `json:"input_duration_ms,omitempty"`
+	InputCharacters  *int64 `json:"input_characters,omitempty"`
+	MediaWidth       *int64 `json:"media_width,omitempty"`
+	MediaHeight      *int64 `json:"media_height,omitempty"`
+	// Async video creation hand-off fields (see video_usage.go). The plugin
+	// only reports POST /v1/videos creation; terminal status reconciliation is
+	// owned by the GPUStack server's VideoUsageReconciler.
+	VideoJobID       *string `json:"video_job_id,omitempty"`
+	VideoOriginJobID *string `json:"video_origin_job_id,omitempty"`
+	VideoJobEvent    *string `json:"video_job_event,omitempty"`
+	ModelInstanceID  *int64  `json:"model_instance_id,omitempty"`
 	// TTFTMillis is the interval from request entry to the first response body
 	// chunk, streaming only; absent on the non-streaming path, which never sees
 	// intermediate chunks. Same value the client is handed as
@@ -586,6 +637,15 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 	config.ImageOnPathSuffix = buildPathSuffixes(json.Get("imageOnPathSuffix"), []string{
 		"/images/generations",
 		"/images/edits",
+	})
+	config.VideoOnPathSuffix = buildPathSuffixes(json.Get("videoOnPathSuffix"), []string{
+		"/videos/sync",
+		"/videos",
+	})
+	config.AudioOnPathSuffix = buildPathSuffixes(json.Get("audioOnPathSuffix"), []string{
+		"/audio/speech",
+		"/audio/transcriptions",
+		"/audio/translations",
 	})
 
 	endpoint := json.Get("endpoint")
@@ -913,6 +973,32 @@ func prepareMetrics(ctx wrapper.HttpContext) bool {
 	return true
 }
 
+// prepareBodylessVideoMetrics initializes metrics tracking for GET async video
+// follow-up requests (/v1/videos/{id} and /v1/videos/{id}/content) which do
+// not carry a JSON/multipart Content-Type header.
+func prepareBodylessVideoMetrics(ctx wrapper.HttpContext) bool {
+	clusterNameBytes, _ := proxywasm.GetProperty([]string{"cluster_name"})
+	if len(clusterNameBytes) > 0 {
+		modelID, providerID := parseClusterName(string(clusterNameBytes))
+		if modelID == nil && providerID == nil {
+			proxywasm.LogDebugf("prepareBodylessVideoMetrics: cluster %s not tracked", string(clusterNameBytes))
+			return false
+		}
+	}
+	ctx.SetContext(MetricsTrackingKey, true)
+	ctx.SetContext(MetricsStartedAtKey, time.Now().UnixMilli())
+	if id, err := proxywasm.GetHttpRequestHeader(requestIDHeader); err == nil && id != "" {
+		ctx.SetContext(RequestIDKey, id)
+	}
+	if path := requestPath(headerOrEmpty(":path")); path != "" {
+		ctx.SetContext(RequestPathKey, path)
+	}
+	if method, err := proxywasm.GetHttpRequestHeader(":method"); err == nil && method != "" {
+		ctx.SetContext(RequestMethodKey, strings.ToUpper(method))
+	}
+	return true
+}
+
 // prepareStream checks whether response body reading (and optionally stream_options
 // injection) is needed. Returns true if the request body must be read.
 // Anthropic-style /messages endpoints include usage by default and skip injection.
@@ -1023,18 +1109,57 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	injectTrustHeaders(config)
 
 	// 1. Check if metrics tracking requires reading the request body.
+	reqMethod, _ := proxywasm.GetHttpRequestHeader(":method")
+	// 1a. Bodyless GET async video follow-ups (/v1/videos/{id} and
+	//     /v1/videos/{id}/content) carry no Content-Type and need no request
+	//     body read; status emits a supplementary `completed` signal with actual
+	//     quantities and full /content emits a `delivered` marker so jobs
+	//     deleted shortly after completion are still metered.
+	if followMode, followJobID := classifyVideoRequest(reqMethod, ctx.Path(), config.VideoOnPathSuffix); followMode == videoModeStatus || followMode == videoModeContent {
+		if prepareBodylessVideoMetrics(ctx) {
+			ctx.SetContext(VideoModeKey, followMode)
+			ctx.SetContext(VideoPathJobIDKey, followJobID)
+			if hs, err := proxywasm.GetHttpRequestHeaders(); err == nil {
+				if followMode == videoModeStatus {
+					hs = removeHeader("accept-encoding", hs)
+					_ = proxywasm.ReplaceHttpRequestHeaders(hs)
+				}
+				ctx.SetContext(RequestHeadersKey, hs)
+				ctx.SetContext(BaseMetricsKey, buildBaseMetrics(ctx, config, hs))
+			} else {
+				proxywasm.LogWarnf("onHttpRequestHeaders: failed to get request headers for video follow-up: %v", err)
+			}
+		}
+		ctx.DontReadRequestBody()
+		return types.ActionContinue
+	}
+
 	metricsNeedBody := prepareMetrics(ctx)
 	imageMetering := metricsNeedBody && matchPathSuffix(ctx.Path(), config.ImageOnPathSuffix)
 	if imageMetering {
 		ctx.SetContext(ImageMeteringKey, true)
 	}
+	videoMode := videoModeNone
+	if metricsNeedBody && !imageMetering {
+		videoMode, _ = classifyVideoRequest(reqMethod, ctx.Path(), config.VideoOnPathSuffix)
+	}
+	videoMetering := videoMode != videoModeNone
+	if videoMetering {
+		ctx.SetContext(VideoModeKey, videoMode)
+	}
+	audioMode := audioModeNone
+	if metricsNeedBody && !imageMetering && !videoMetering {
+		audioMode = classifyAudioRequest(reqMethod, ctx.Path(), config.AudioOnPathSuffix)
+	}
+	audioMetering := audioMode != audioModeNone
+	if audioMetering {
+		ctx.SetContext(AudioModeKey, audioMode)
+	}
 
 	// 2. Check if stream injection requires reading the request body. An
-	// image request is metered by its images, never by the text path, even
-	// when enableOnPathSuffix also lists it: the text path would inject
-	// stream_options and expect to strip a usage chunk on a response that
-	// prepareImageResponse handles instead.
-	streamNeedBody := !imageMetering && prepareStream(ctx, config)
+	// image, video, or audio request is metered by its media units, never by
+	// the text path, even when enableOnPathSuffix also lists it.
+	streamNeedBody := !imageMetering && !videoMetering && !audioMetering && prepareStream(ctx, config)
 
 	// 3. Neither needs the body: skip body read.
 	mcpNeedBody := prepareMcpUsage(ctx, config)
@@ -1065,14 +1190,30 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 // first body chunk.
 func startMultipartScan(ctx wrapper.HttpContext, config PluginConfig, contentType string, headers [][2]string) types.Action {
 	names := []string{"model"}
+	limit := multipartFieldLimit
 	imageMetering := ctx.GetBoolContext(ImageMeteringKey, false)
+	videoMode := ctx.GetStringContext(VideoModeKey, videoModeNone)
+	audioMode := ctx.GetStringContext(AudioModeKey, audioModeNone)
 	if imageMetering {
 		names = append(names, imageRequestFields...)
 		headers = removeHeader("accept-encoding", headers)
 		_ = proxywasm.ReplaceHttpRequestHeaders(headers)
+	} else if videoMode != videoModeNone {
+		names = append(names, videoRequestFields...)
+		limit = videoMultipartFieldLimit
+		if videoMode == videoModeCreate {
+			headers = removeHeader("accept-encoding", headers)
+			_ = proxywasm.ReplaceHttpRequestHeaders(headers)
+		}
+	} else if audioMode == audioModeSpeech {
+		names = append(names, "input")
+		limit = audioSpeechMultipartFieldLimit
+	} else if audioMode == audioModeTranscription {
+		headers = removeHeader("accept-encoding", headers)
+		_ = proxywasm.ReplaceHttpRequestHeaders(headers)
 	}
 	ctx.SetContext(IsStreamingResponse, false)
-	ctx.SetContext(MultipartScannerKey, newMultipartFieldScanner(contentType, multipartFieldLimit, names...))
+	ctx.SetContext(MultipartScannerKey, newMultipartFieldScanner(contentType, limit, names...))
 	ctx.SetContext(BaseMetricsKey, buildBaseMetrics(ctx, config, headers))
 	return types.ActionContinue
 }
@@ -1091,12 +1232,12 @@ func onStreamingRequestBody(ctx wrapper.HttpContext, config PluginConfig, chunk 
 	// (a 413 mid-upload) cancels the rest of the body, and end of stream
 	// never comes.
 	if scanner.updates != before {
-		applyMultipartFields(ctx, scanner.Fields())
+		applyMultipartFields(ctx, scanner.Fields(), scanner.Truncated("input"))
 	}
 	return chunk
 }
 
-func applyMultipartFields(ctx wrapper.HttpContext, fields map[string]string) {
+func applyMultipartFields(ctx wrapper.HttpContext, fields map[string]string, inputTruncated bool) {
 	if model := fields["model"]; model != "" {
 		ctx.SetContext(RequestModelKey, model)
 		if base, ok := ctx.GetContext(BaseMetricsKey).(*ModelUsageMetrics); ok {
@@ -1105,6 +1246,15 @@ func applyMultipartFields(ctx wrapper.HttpContext, fields map[string]string) {
 	}
 	if ctx.GetBoolContext(ImageMeteringKey, false) {
 		ctx.SetContext(ImageRequestParamsKey, imageRequestFromMultipart(fields))
+	} else if ctx.GetStringContext(VideoModeKey, videoModeNone) != videoModeNone {
+		ctx.SetContext(VideoRequestParamsKey, videoRequestFromMultipart(fields))
+	} else if ctx.GetStringContext(AudioModeKey, audioModeNone) == audioModeSpeech {
+		if inputTruncated {
+			proxywasm.LogWarnf("audio speech multipart input exceeded %d-byte scan limit; omitting input_characters to avoid under-reporting", audioSpeechMultipartFieldLimit)
+			ctx.SetContext(AudioSpeechCharsKey, int64(-1))
+		} else if input, ok := fields["input"]; ok {
+			ctx.SetContext(AudioSpeechCharsKey, countAudioSpeechCharacters(input))
+		}
 	}
 }
 
@@ -1196,18 +1346,43 @@ func applyAttributionHeaders(m *ModelUsageMetrics, dims []AttributionHeader, hea
 // preserved while the proxy still gets reliable usage telemetry.
 func processRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byte, headers [][2]string) [][2]string {
 	imageMetering := ctx.GetBoolContext(ImageMeteringKey, false)
+	videoMode := ctx.GetStringContext(VideoModeKey, videoModeNone)
+	videoMetering := videoMode != videoModeNone
+	audioMode := ctx.GetStringContext(AudioModeKey, audioModeNone)
+	audioMetering := audioMode != audioModeNone
 	if multipartCT, ok := ctx.GetContext(MultipartContentType).(string); ok {
 		names := []string{"model"}
+		limit := int64(multipartFieldLimit)
 		if imageMetering {
 			names = append(names, imageRequestFields...)
+		} else if videoMetering {
+			names = append(names, videoRequestFields...)
+			limit = videoMultipartFieldLimit
+		} else if audioMode == audioModeSpeech {
+			names = append(names, "input")
+			limit = audioSpeechMultipartFieldLimit
 		}
-		fields := readMultipartFields(body, multipartCT, multipartFieldLimit, names...)
+		fields, truncated := readMultipartFieldsWithTruncation(body, multipartCT, limit, names...)
 		if model := fields["model"]; model != "" {
 			ctx.SetContext(RequestModelKey, model)
 		}
 		ctx.SetContext(IsStreamingResponse, false)
 		if imageMetering {
 			headers = captureImageRequest(ctx, imageRequestFromMultipart(fields), headers)
+		} else if videoMetering {
+			ctx.SetContext(VideoRequestParamsKey, videoRequestFromMultipart(fields))
+			if videoMode == videoModeCreate {
+				headers = removeHeader("accept-encoding", headers)
+			}
+		} else if audioMode == audioModeSpeech {
+			if truncated["input"] {
+				proxywasm.LogWarnf("audio speech multipart input exceeded %d-byte scan limit; omitting input_characters to avoid under-reporting", audioSpeechMultipartFieldLimit)
+				ctx.SetContext(AudioSpeechCharsKey, int64(-1))
+			} else {
+				ctx.SetContext(AudioSpeechCharsKey, countAudioSpeechCharacters(fields["input"]))
+			}
+		} else if audioMode == audioModeTranscription {
+			headers = removeHeader("accept-encoding", headers)
 		}
 		return headers
 	}
@@ -1217,6 +1392,21 @@ func processRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byt
 	}
 	if imageMetering {
 		headers = captureImageRequest(ctx, parseImageRequestJSON(body), headers)
+	} else if videoMetering {
+		ctx.SetContext(VideoRequestParamsKey, parseVideoRequestJSON(body))
+		if videoMode == videoModeCreate {
+			headers = removeHeader("accept-encoding", headers)
+		}
+		ctx.SetContext(IsStreamingResponse, false)
+		return headers
+	} else if audioMetering {
+		if audioMode == audioModeSpeech {
+			ctx.SetContext(AudioSpeechCharsKey, parseAudioSpeechCharactersJSON(body))
+		} else if audioMode == audioModeTranscription {
+			headers = removeHeader("accept-encoding", headers)
+		}
+		ctx.SetContext(IsStreamingResponse, false)
+		return headers
 	}
 
 	if cb := extractRequestContentBytes(body); cb > 0 {
@@ -1228,7 +1418,7 @@ func processRequestBody(ctx wrapper.HttpContext, config PluginConfig, body []byt
 	// Multipart bodies never reach here for text (see the early return
 	// above) and are not estimated. An image request is metered by its
 	// images and carries no estimate either: its `prompt` is a recognised
-	// text shape, but a token count beside image_count is noise on an
+	// text shape, but a token count beside media_count is noise on an
 	// operation that has no token usage. Nothing is collected without
 	// a report endpoint: reportMetrics has no consumer for it then, and
 	// the output accumulator would hold up to MaxTextBytes per request
@@ -1402,6 +1592,12 @@ func onHttpResponseHeaders(ctx wrapper.HttpContext, config PluginConfig) types.A
 	captureResponseStatusCode(ctx)
 	if ctx.GetBoolContext(ImageMeteringKey, false) {
 		return prepareImageResponse(ctx)
+	}
+	if videoMode := ctx.GetStringContext(VideoModeKey, videoModeNone); videoMode != videoModeNone {
+		return prepareVideoResponse(ctx, videoMode)
+	}
+	if audioMode := ctx.GetStringContext(AudioModeKey, audioModeNone); audioMode != audioModeNone {
+		return prepareAudioResponse(ctx, audioMode)
 	}
 	if !processBody {
 		// Reporting is deferred to onHttpStreamDone — a single emission
@@ -1627,6 +1823,26 @@ func reportedImageUsage(ctx wrapper.HttpContext, completed bool) (count, pixels 
 func onStreamingResponseBody(ctx wrapper.HttpContext, config PluginConfig, data []byte, endOfStream bool) []byte {
 	if ctx.GetBoolContext(McpMeteredKey, false) {
 		return handleMcpResponseBody(ctx, config, data, endOfStream)
+	}
+	if ctx.GetBoolContext(MediaPassthroughStreamKey, false) {
+		if endOfStream {
+			ctx.SetContext(ResponseCompletedKey, true)
+		}
+		return data
+	}
+	if buf, ok := ctx.GetContext(VideoResponseBufKey).(*videoResponseBuffer); ok {
+		buf.Feed(data)
+		if endOfStream {
+			ctx.SetContext(ResponseCompletedKey, true)
+		}
+		return data
+	}
+	if buf, ok := ctx.GetContext(AudioResponseBufKey).(*audioResponseBuffer); ok {
+		buf.Feed(data)
+		if endOfStream {
+			ctx.SetContext(ResponseCompletedKey, true)
+		}
+		return data
 	}
 	if scanner, ok := ctx.GetContext(ImageScannerKey).(*imageResponseScanner); ok {
 		// Observation only: the chunk is forwarded as received.
@@ -2532,6 +2748,31 @@ func parseClusterName(clusterName string) (modelID *int64, providerID *int64) {
 	return nil, nil
 }
 
+// parseModelInstanceID extracts the numeric ModelInstance ID from an Envoy
+// cluster name formatted as "outbound|<port>|<subset>|model-<model_id>-<instance_id>[.suffix]".
+func parseModelInstanceID(clusterName string) *int64 {
+	name := clusterName
+	if parts := strings.SplitN(clusterName, "|", 4); len(parts) == 4 {
+		name = parts[3]
+	}
+	if dotIdx := strings.Index(name, "."); dotIdx > 0 {
+		name = name[:dotIdx]
+	}
+	if !strings.HasPrefix(name, "model-") {
+		return nil
+	}
+	rest := name[len("model-"):]
+	parts := strings.Split(rest, "-")
+	if len(parts) != 2 {
+		return nil
+	}
+	id, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || id <= 0 {
+		return nil
+	}
+	return &id
+}
+
 func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 	if config.ReportClient == nil {
 		return
@@ -2625,7 +2866,15 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 	metrics.EstimatedInputToken, metrics.EstimatedOutputToken = reportedEstimates(ctx, config)
 	if ctx.GetBoolContext(ImageMeteringKey, false) {
 		count, pixels := reportedImageUsage(ctx, completed)
-		metrics.ImageCount, metrics.ImagePixelCount = &count, &pixels
+		metrics.MediaCount, metrics.MediaPixels = &count, &pixels
+	}
+	if videoMode := ctx.GetStringContext(VideoModeKey, videoModeNone); videoMode != videoModeNone {
+		if !applyVideoReport(&metrics, ctx, videoMode, clusterName, modelRouteID, completed) {
+			return
+		}
+	}
+	if audioMode := ctx.GetStringContext(AudioModeKey, audioModeNone); audioMode != audioModeNone {
+		applyAudioReport(&metrics, ctx, audioMode, completed)
 	}
 
 	body, err := json.Marshal(metrics)

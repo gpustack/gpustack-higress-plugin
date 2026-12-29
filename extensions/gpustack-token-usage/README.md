@@ -8,7 +8,7 @@
 2. Reports usage metrics to a configurable HTTP endpoint for routes matching the GPUStack naming convention (`model-<id>-<instance-id>` or `provider-<id>`)
 3. Injects the real client IP and a forwarding trust token into requests destined for GPUStack-trusted clusters; plugin-generated metrics reports use separate `report_header_add` credentials, which the backend validates independently
 
-It supports both streaming (SSE) and non-streaming responses, OpenAI-compatible and Anthropic-compatible APIs, and multipart/form-data requests (e.g. TTS/STT).
+It supports both streaming (SSE) and non-streaming responses, OpenAI-compatible and Anthropic-compatible APIs, and multipart/form-data requests (e.g. image edits, video generation, TTS, and STT).
 
 ## Configuration
 
@@ -27,13 +27,30 @@ enableUsageOnPathSuffix:
   - "/completions"
 
 # Optional: path suffixes of image generation endpoints whose reports carry
-# image_count / image_pixel_count (see "Image metering"). Added to the defaults.
+# media_count / media_pixels (see "Image metering"). Added to the defaults.
 # An image path is metered by its images even if enableOnPathSuffix also lists
 # it: the text path (stream_options injection, usage parsing) is skipped for it.
 # Defaults: /images/generations, /images/edits
 imageOnPathSuffix:
   - "/images/generations"
   - "/images/edits"
+
+# Optional: path suffixes of video generation endpoints whose reports carry
+# media_count / output_duration_ms / media_width / media_height (plus async job
+# creation and supplementary completion events). Added to the defaults; skips
+# stream_options and token estimation. Defaults: /videos/sync, /videos
+videoOnPathSuffix:
+  - "/videos/sync"
+  - "/videos"
+
+# Optional: path suffixes of audio endpoints whose reports carry
+# input_characters (TTS) or input_duration_ms (STT). Added to the defaults;
+# skips stream_options and token estimation.
+# Defaults: /audio/speech, /audio/transcriptions, /audio/translations
+audioOnPathSuffix:
+  - "/audio/speech"
+  - "/audio/transcriptions"
+  - "/audio/translations"
 
 # Optional: metrics reporting endpoint
 endpoint:
@@ -242,9 +259,9 @@ Both the accumulated buffer and the gzip-decoded output are bounded by `maxRespo
 
 ## Image metering
 
-Reports for an image endpoint (`imageOnPathSuffix`: `/images/generations`, `/images/edits`) carry `image_count` and `image_pixel_count`, the billable units of image generation, which has no token usage. The semantics are those of the GPUStack server's own inference proxy, so a request is metered the same whichever way it reaches the model (gpustack/gpustack#6663). One deliberate difference: a 2xx JSON body with a top-level `error` and no `data` meters `0` here, while the server's non-streaming path ignores `error` and meters `n`.
+Reports for an image endpoint (`imageOnPathSuffix`: `/images/generations`, `/images/edits`) carry `media_count` and `media_pixels`, the billable units of image generation, which has no token usage. The semantics are those of the GPUStack server's own inference proxy, so a request is metered the same whichever way it reaches the model (gpustack/gpustack#6663). One deliberate difference: a 2xx JSON body with a top-level `error` and no `data` meters `0` here, while the server's non-streaming path ignores `error` and meters `n`.
 
-| Response | `image_count` |
+| Response | `media_count` |
 | --- | --- |
 | 2xx JSON body | `len(data)`: the images the upstream returned, which can be fewer than `n` |
 | 2xx JSON body with `data: null` or no `data` array | the requested `n`, as on the server (`if data is not None`) |
@@ -257,13 +274,32 @@ Reports for an image endpoint (`imageOnPathSuffix`: `/images/generations`, `/ima
 | 2xx header-only response | `0` |
 | non-2xx, upstream reset, client disconnect before end-of-stream | `0` |
 
-`image_pixel_count` is `image_count × width × height`. The dimensions come from the request's `size`, with an explicit positive `width` / `height` overriding that side (SGLang diffusion renders them over `size`); it is `0` when no concrete width and height are known (`auto`, absent, or one side only), and `image_count` stays authoritative then. Both saturate at the server's BIGINT range. `n`, `size`, `width` and `height` are read from the JSON body, or from the text fields of an `images/edits` multipart form (a repeated field keeps its last value, as the server's `FormData.get()` does; `model` keeps its first); a missing or invalid `n` is the OpenAI default of `1`.
+`media_pixels` is `media_count × width × height`. The dimensions come from the request's `size`, with an explicit positive `width` / `height` overriding that side (SGLang diffusion renders them over `size`); it is `0` when no concrete width and height are known (`auto`, absent, or one side only), and `media_count` stays authoritative then. Both saturate at the server's BIGINT range. `n`, `size`, `width` and `height` are read from the JSON body, or from the text fields of an `images/edits` multipart form (a repeated field keeps its last value, as the server's `FormData.get()` does; `model` keeps its first); a missing or invalid `n` is the OpenAI default of `1`.
 
 **Memory.** An image body is large: a `b64_json` response or an `images/edits` upload with an image and mask runs to tens of MB, and Proxy-Wasm buffers per worker VM per in-flight request. Nothing on this path holds one:
 
 - *Request.* For JSON, the image parameters come from the body the plugin already buffers for `model` (no extra copy). An `images/edits` upload is not buffered at all: see the multipart note under Implementation Notes.
 - *Response.* The body is **not buffered**. Each chunk is forwarded untouched and observed by a constant-memory JSON/SSE scanner that keeps container depth, the current key, and only the short scalars `data[].index` / `data[].finish_reason`, the top-level `type` and `error`, at most 32 bytes each; string contents such as base64 are skipped with `bytes.IndexByte` once past 32 bytes, never stored (a 20 MiB body scans in under 1 ms natively, see `BenchmarkScan20MiB*`). The only allocation that grows is the set of finished indexes, bounded at 4096 entries. A non-2xx body is not read at all.
 - *Compression.* An image request has `Accept-Encoding` stripped upstream, streamed or not, as streamed text requests do: the wrapper hands a plugin no compressed body, and only the body says how many images came back (fewer than `n` is a valid answer) or that a stream failed part way. The client loses response compression on these endpoints, which costs little on base64 of already-compressed PNG/JPEG data. An upstream that compresses anyway is metered at the requested `n`.
+
+## Video metering
+
+Reports for video endpoints (`videoOnPathSuffix`: `/videos/sync`, `/videos`) carry generic physical-unit quantities (`media_count`, `output_duration_ms`, and raw `media_width` / `media_height`) without injecting `stream_options` or estimating prompt tokens:
+
+- **Synchronous (`POST /videos/sync`)**: parses requested count, per-clip duration, and raw `width`/`height` from JSON or streaming `multipart/form-data`; binary video responses pass through with zero buffering while observing `endOfStream` so mid-stream client disconnects do not meter.
+- **Asynchronous (`POST /videos`, `GET /videos/{id}`, `GET /videos/{id}/content`)**:
+  - `POST /videos` buffers small JSON job-creation responses (up to `64 KiB`, rejecting truncated bodies with a warning log) to emit `video_job_event: "created"` (`video_job_id`, `video_origin_job_id`, `model_instance_id`, and requested quantities) so the GPUStack server records the pending job under its original creator.
+  - `GET /videos/{id}` (stripped of `Accept-Encoding`, bounded to `64 KiB` uncompressed JSON) emits a supplementary `video_job_event: "completed"` **only** when the response explicitly reports `status: "completed"` or `"succeeded"` (oversized, non-JSON, compressed, or non-completed responses are silently skipped).
+  - `GET /videos/{id}/content` (excluding preview/thumbnail/spritesheet queries, `204`, and `206` range probes) observes full `2xx` delivery with zero buffering (`endOfStream`) to emit a `video_job_event: "delivered"` marker so `VideoUsageReconciler` can still poll upstream for actual output quantities and fall back to requested parameters only when the job is gone or unpollable. Mid-stream client disconnects emit nothing.
+  - `DELETE /videos/{id}` passes through untouched with zero plugin reports. All non-success terminal states (`failed` / `cancelled` / `expired`) and unpolled/abandoned jobs remain owned authoritatively by the server's `VideoUsageReconciler`; conditional ledger updates guarantee at-most-once metering.
+- **Multi-output & unknown duration**: `output_duration_ms` records total generated duration (`media_count × per_clip_duration_ms`). Missing duration or dimensions are omitted (`NULL` on the server) rather than guessing defaults or reporting `0`.
+
+## Audio metering
+
+Reports for audio endpoints (`audioOnPathSuffix`: `/audio/speech`, `/audio/transcriptions`, `/audio/translations`) carry generic physical audio units without injecting `stream_options` or estimating prompt tokens:
+
+- **TTS (`/audio/speech`)**: counts Unicode characters (`utf8.RuneCountInString`) of the `input` field (both JSON and `multipart/form-data`, omitting `input_characters` with a warning if a multipart `input` exceeds the `64 KiB` scan limit instead of under-reporting a truncated prefix) into `input_characters`; binary audio responses pass through with zero buffering while observing `endOfStream` so mid-stream client disconnects do not meter.
+- **STT (`/audio/transcriptions`, `/audio/translations`)**: multipart audio uploads stream through unbuffered (never retaining audio files in Wasm memory). 2xx responses are inspected through a bounded **Head 16 KiB + Tail 16 KiB** streaming window (at most `32 KiB` in Wasm memory) without blocking delivery: JSON responses (including long `verbose_json` payloads) extract `input_duration_ms` by precedence `usage.seconds` → top-level `duration` → `max(segments[].end)`; SRT/WebVTT responses approximate duration from the last timestamp. When duration cannot be measured (e.g. plain `text`), `input_duration_ms` is omitted (`NULL` on the server).
 
 ## MCP tool usage
 
@@ -345,8 +381,8 @@ User ID and access key are read from the `x-mse-consumer` request header, which 
   "started_at": 1746518400123,
   "completed_at": 1746518402456,
   "status_code": 200,
-  "image_count": 2,
-  "image_pixel_count": 2097152,
+  "media_count": 2,
+  "media_pixels": 2097152,
   "ttft_ms": 123,
   "request_id": "3f9c1b2e-77a4-4f21-9a0e-1c5d8e2b4a67",
   "request_path": "/v1/chat/completions",
@@ -367,14 +403,17 @@ User ID and access key are read from the `x-mse-consumer` request header, which 
 | `model` | yes | Model name from the request (or upstream usage payload as fallback). |
 | `input_token` / `output_token` / `total_token` / `input_cached_token` | yes (may be `0`) | Token counts from the upstream usage chunk. `0` does not necessarily mean the request was free — see `completed` below. `input_token` is normalized to the OpenAI `prompt_tokens` semantics (total input tokens): for Anthropic responses it includes `cache_read_input_tokens` and `cache_creation_input_tokens`. |
 | `request_count` | yes (always `1`) | Reserved for future per-batch reporting. |
-| `completed` | yes | `true` iff the response reached its normal terminus — independent of whether any tokens were emitted. Set when the body callback observes `endOfStream=true` (covers SSE streams and non-streaming JSON), or when the body-skip fast path (TTS/STT/image) observed a 2xx upstream status. `false` indicates a mid-stream client disconnect or upstream reset. Crucially: a TTS request that completes normally has all token fields `0` but `completed: true`; an LLM stream cut mid-flight also has token fields `0` but `completed: false`. |
+| `completed` | yes | `true` iff the response reached its normal terminus — independent of whether any tokens were emitted. Set when the body callback observes `endOfStream=true` (covers SSE streams, non-streaming JSON, and zero-buffered binary media paths such as sync video and TTS). `false` indicates a mid-stream client disconnect or upstream reset. |
 | `output_chunk_count` | yes (may be `0`) | Number of streaming delta chunks observed with non-empty content. Always populated; useful for output-token estimation when `completed=false` and for calibrating the `chunks → tokens` ratio when `completed=true`. |
 | `request_content_bytes` | yes (may be `0`) | Sum of `messages[].content`, `input[].content`, and top-level `system` text-block byte lengths from the request. Excludes images / audio / file blocks. `0` for unrecognized request shapes (e.g. multipart/form-data). |
-| `estimated_input_token` | when estimated | The proxy's own BPE count of the request text (`tokenEstimation`: o200k_base by default, times `ratio`). Same fields as `request_content_bytes` reads plus tool schemas, Anthropic `tool_use` / `tool_result`, `prompt`, rerank `query` / `documents`. **Not the upstream's number** — it sits beside `input_token`, never replaces it. Absent when estimation is off, the body was not a recognised text shape (multipart, TTS), the request is metered by its images (`imageOnPathSuffix`: an image operation has no token usage, so its report carries no estimate and `request_content_bytes` / `output_chunk_count` stay `0`), the text passed the 4 MiB cap (a prefix count would be a lower bound, so it is refused instead), or the encoder failed. |
+| `estimated_input_token` | when estimated | The proxy's own BPE count of the request text (`tokenEstimation`: o200k_base by default, times `ratio`). Same fields as `request_content_bytes` reads plus tool schemas, Anthropic `tool_use` / `tool_result`, `prompt`, rerank `query` / `documents`. **Not the upstream's number** — it sits beside `input_token`, never replaces it. Absent when estimation is off, the body was not a recognised text shape (multipart, TTS), the request is metered as media (`imageOnPathSuffix` / `videoOnPathSuffix` / `audioOnPathSuffix`: media operations carry no token usage, so their reports carry no estimate and `request_content_bytes` / `output_chunk_count` stay `0`), the text passed the 4 MiB cap (a prefix count would be a lower bound, so it is refused instead), or the encoder failed. |
 | `estimated_output_token` | when estimated | The same count over the **generated** text: streaming deltas accumulated across the stream and counted once at the end (BPE merges across chunk boundaries, so a per-chunk sum would over-count by ~one token per chunk), or the non-streaming body's `choices[].message` / Anthropic `content[]` / Responses `output[]` text. Absent when estimation is off, no response text was seen (upstream error, TTS/embeddings), the body exceeded `maxResponseBodyBytes`, or the generated text passed the 4 MiB text cap (a prefix would under-count). |
 | `started_at` / `completed_at` | yes | UnixMilli wall-clock stamps at request entry (after path/cluster filtering) and at report dispatch. Both are emitted because request-rate accounting attributes events at start (e.g. QPS / `QueryLimits`) while token-rate accounting attributes events at completion (e.g. `TokenLimits` / calendar `TokenQuota`); a stream that crosses a calendar boundary lands in the period it ends in. |
 | `status_code` | when the upstream answered | The HTTP status the upstream sent (`200`, `429`, `503`, …), read from `:status` in the response-headers phase and only when `response.code_details` is `via_upstream`. It is what separates the failures `completed: false` lumps together — a client cancel (still `200`, cut mid-body), an upstream `429` and an upstream `5xx` differ only here. **Absent** means *the upstream never answered*: no response headers (connect failure, reset before the first byte) or a response timeout. In the latter two Envoy synthesises a 503/504 **after** the connection was opened, so the row *is* written (`upstream.address` is set) — but with no `status_code`, so `absent + completed=false` reads as a transport failure, not as "the upstream said 503". The server stores NULL, never `0`. Plugin-raised local replies (rate-limit 429, ext-auth 401/403) are not reported at all, see below. On a fallback each attempt reports its own code. For provider-routed traffic the value is what `gpustack-ai-proxy` left on the wire: it remaps a provider `401`/`403` to `502` (gpustack/gpustack#6646) before this filter runs on the encoder chain, so a provider credential failure is reported as `502`. |
-| `image_count` / `image_pixel_count` | image endpoints only (may be `0`) | Images the upstream delivered, and their total pixels at the requested `size`. See [Image metering](#image-metering). Present on every report for an `imageOnPathSuffix` path, `0` included, and absent for every other endpoint, so other reports keep the payload they always had. |
+| `media_count` / `media_pixels` | media endpoints only (may be `0`) | Output item count (images or video clips) and total image pixels (`media_count × width × height` for image endpoints). Present on image and video reports, and absent for text/audio endpoints. |
+| `output_duration_ms` / `media_width` / `media_height` | video endpoints only | Total generated duration in milliseconds (`media_count × per_clip_duration_ms`) and raw pixel dimensions (omitted when unknown). See [Video metering](#video-metering). |
+| `video_job_id` / `video_origin_job_id` / `video_job_event` / `model_instance_id` | async video endpoints only | Coordinates `POST /v1/videos` creation (`video_job_event: "created"`), supplementary metadata-bearing completions (`video_job_event: "completed"` from completed `GET /v1/videos/{id}` responses), and full non-preview download markers (`video_job_event: "delivered"` from `GET /v1/videos/{id}/content`) with the server's `video_usage_jobs` ledger (including the target instance ID parsed from `model-<model_id>-<instance_id>`). Never emitted on `DELETE` or non-success statuses. |
+| `input_characters` / `input_duration_ms` | audio endpoints only | TTS input character count (`/audio/speech`) and STT audio duration in milliseconds (`/audio/transcriptions`, `/audio/translations`, omitted when unknown). See [Audio metering](#audio-metering). |
 | `ttft_ms` | streaming only | Milliseconds from request entry to the **first response body chunk**. The same value the client is handed as `usage.time_to_first_token_ms`; see the caveat under [Locating a request](#locating-a-request). Omitted on the non-streaming path, which never sees intermediate chunks. There is deliberately no `duration_ms` beside it — `completed_at - started_at` is the request duration, and a third number would only be one that can disagree with them. |
 | `request_id` | when Envoy generated one | Envoy's `x-request-id`, captured at request entry. Present regardless of endpoint or outcome. **Not unique per report** — see below. |
 | `request_path` | when the request carried a path | The URI path of the request as this plugin sees it (`/v1/chat/completions`), without its query string, captured in the request header phase. Present regardless of endpoint or outcome. The server classifies the operation from it, so an endpoint its enum does not know yet is still recorded with its path. It is the live `:path` at this plugin's position in the chain, taken as is: a path-driven alias or video request (`/model/proxy/2-7/v1/videos/…`) is already normalised to its `/v1/…` form by `gpustack-generic-proxy-router` (priority 900), and a fallback re-entry reports the path of that pass — each pass is its own report, with its own `status_code`. |
@@ -429,7 +468,7 @@ Even with the force-injection in place, a small fraction of requests will still 
 | Upstream 5xx / connection reset before completion | Body never reaches its end; usage chunk also never emitted. |
 | Request travels through a non-OpenAI-shape upstream (e.g. Anthropic) and is cut early | The plugin captures `input_tokens` from `message_start` greedily, so `input_token` is usually populated even on cancel; `output_token` may still be missing. |
 
-For TTS / STT the plugin reports `completed: true` whenever the upstream returns 2xx, even though `DontReadResponseBody()` was called. This trades off a corner case: if the upstream begins a 2xx response and then resets mid-body, `completed: true` is reported anyway — but for these endpoints the billable unit is the request itself, not body content, so this is the right default. Image endpoints differ because the image is the billable unit: an uncompressed 2xx body is observed to its end, so a reset mid-body reports `completed: false` and no images (see [Image metering](#image-metering)).
+For zero-buffered binary media responses (TTS `/audio/speech` and sync video `/videos/sync`) the plugin passes chunks straight through without buffering while observing `endOfStream=true`, so mid-stream client disconnects report `completed: false` and do not meter output. For STT responses, the plugin observes a bounded Head 16 KiB + Tail 16 KiB streaming window to extract `input_duration_ms` (or omits it when unmeasured). Image endpoints observe uncompressed 2xx bodies via a streaming scanner to their end, so a reset mid-body reports `completed: false` and no images (see [Image metering](#image-metering)).
 
 #### Local-reply responses are not reported
 
@@ -453,9 +492,11 @@ Calibrating the estimate: `tokenEstimation.ratio` is the one knob. On `completed
 
 - **`enableOnPathSuffix`** controls which paths trigger metrics tracking (response body is read to extract token counts). Metrics reporting also requires the cluster name to match the GPUStack pattern.
 - **`enableUsageOnPathSuffix`** controls which paths get `stream_options.include_usage: true` automatically injected into streaming request bodies. This is only needed for OpenAI-compatible APIs; Anthropic's `/messages` endpoint includes usage natively and is excluded from the default list.
-- Multipart/form-data requests (TTS/STT, `images/edits`) are supported: `model` (plus `n`, `size`, `width`, `height` for image edits) is read from the form as it streams past, without buffering the upload, and the binary response body is not processed.
+- Multipart/form-data requests (`images/edits`, `videos` / `videos/sync`, TTS `/audio/speech`, and STT) are supported: `model` (plus image/video metering parameters and TTS `input` text) is read from the form as it streams past without buffering uploaded files. Binary media responses pass through unbuffered with `endOfStream` tracking, and STT responses are inspected via a bounded Head 16 KiB + Tail 16 KiB window.
 - If the response carries `Content-Type: application/json` despite `stream: true` in the request (e.g. an error response), the plugin treats it as non-streaming.
-- **`imageOnPathSuffix`** selects the image endpoints whose reports carry `image_count` / `image_pixel_count`. Their response body is observed by a streaming scanner, never buffered.
+- **`imageOnPathSuffix`** selects the image endpoints whose reports carry `media_count` / `media_pixels`. Their response body is observed by a streaming scanner, never buffered.
+- **`videoOnPathSuffix`** selects the video generation endpoints (`/videos/sync`, `/videos`) metered by `media_count`, `output_duration_ms`, and raw `media_width`/`media_height`. Sync binary responses pass through zero-buffered with `endOfStream` tracking; async `POST /videos` creation responses (capped at `64 KiB`) emit `video_job_event: "created"`, completed `GET /videos/{id}` JSON responses (`<= 64 KiB`) emit supplementary `video_job_event: "completed"` with actual quantities, and full non-preview `2xx` `GET /videos/{id}/content` downloads emit `video_job_event: "delivered"`, while `DELETE` and non-success statuses pass through untouched.
+- **`audioOnPathSuffix`** selects the audio endpoints (`/audio/speech`, `/audio/transcriptions`, `/audio/translations`) metered by `input_characters` (TTS) or `input_duration_ms` (STT). TTS responses and STT multipart uploads stay zero-buffered; STT responses use a bounded Head 16 KiB + Tail 16 KiB streaming window.
 - **`mcp`** selects the MCP paths whose `tools/call` requests are reported with `call_type=mcp_tool`. On by default for `/mcp`; discovery methods are never reported. See [MCP tool usage](#mcp-tool-usage).
 - `tokenEstimation` (default on) adds `estimated_input_token` / `estimated_output_token` to every report whose request body is a recognised text shape. It is a real BPE count (`gpustack-generic-proxy-router/tokenizer`, shared with the lb plugin's `contextTokens` rule) — see Implementation Notes.
 
@@ -467,7 +508,7 @@ repository-level AGENTS.md — see that file for repo-wide policies).
 
 Collects token usage stats from AI API responses. Key non-obvious behaviors:
 
-- Only processes requests with `Content-Type: application/json` or `multipart/form-data`
+- Processes requests with `Content-Type: application/json` or `multipart/form-data`, plus bodyless `GET /videos/{id}` and full non-preview `GET /videos/{id}/content` follow-ups for supplementary async video completion signals
 - For multipart requests, model name is extracted from the form field named `"model"`
 - **The report is sent from the plugin context, off a host shared queue — never from the stream that produced it.** `reportMetrics` parks the marshalled report on `gpustack_token_usage_pending_reports` and the plugin context's 500 ms tick sends it ([report_dispatch.go](extensions/gpustack-token-usage/report_dispatch.go)). The reason is not the stream's teardown, which cannot cancel a callout: `proxy_http_call` dispatches on `contextOrEffectiveContext() -> root_context()`, so an HTTP callout always belongs to the **plugin** context, and a stream context's own `http_request_` map is empty. What cancels a callout is the plugin context going away — and this plugin used to hand the host a reason to take it away every 1000 requests (`WithRebuildAfterRequests`): the rebuild replaces the handle, the old one is released with its last in-flight stream, and `WasmBase::startShutdown` deletes the plugin context and cancels every callout it still owns, the report that stream had just posted. Mounted fail-open, nothing surfaces but an `upstream_rq_cancelled` on the usage cluster and a row that never arrives (gpustack/gpustack#7273). Three things follow, and all three are load-bearing:
   - The queue is a **host shared queue**, not a slice in VM memory, because a shared queue is process-wide and outlives a VM rebuild. That is what lets the plugin ask for a rebuild at all.
@@ -505,4 +546,4 @@ Collects token usage stats from AI API responses. Key non-obvious behaviors:
 - **An image request strips `Accept-Encoding`** (`captureImageRequest`), streamed or not, for the same reason streamed text requests do: a gzip'd body is invisible to the plugin, so `len(data)` and a mid-stream `error` could not be read. Image metering also **takes precedence over the text path** when a path is in both lists (`prepareStream` is skipped), since `prepareImageResponse` returns before the text response handling.
 - The SSE framing in the scanner treats `\r\n` as one line ending (`afterCR`); without it, the `\n` after a `\r` reads as a blank line and ends a multi-line event early.
 
-Config fields: `realIPToHeader`, `enableOnPathSuffix`, `imageOnPathSuffix`, `organizationIDHeader`, `requestIDResponseHeader`, `maxResponseBodyBytes`, `tokenEstimation.encoding` (null = off) / `.ratio`, `mcp.enabled`, `mcp.pathPrefixes`, `mcp.maxResponseBodyBytes`
+Config fields: `realIPToHeader`, `enableOnPathSuffix`, `imageOnPathSuffix`, `videoOnPathSuffix`, `audioOnPathSuffix`, `organizationIDHeader`, `requestIDResponseHeader`, `maxResponseBodyBytes`, `tokenEstimation.encoding` (null = off) / `.ratio`, `mcp.enabled`, `mcp.pathPrefixes`, `mcp.maxResponseBodyBytes`

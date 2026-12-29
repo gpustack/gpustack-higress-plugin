@@ -174,9 +174,22 @@ func TestMultipartStreamDecodesQuotedPrintable(t *testing.T) {
 
 func TestMultipartStreamEdgeCases(t *testing.T) {
 	t.Run("value capped at the limit", func(t *testing.T) {
-		body, ct := buildMultipart(t, "", []mpPart{{"model", "", strings.Repeat("m", 5000)}})
-		if got := streamFields(body, ct, 13, "model")["model"]; len(got) != multipartFieldLimit {
+		body, ct := buildMultipart(t, "", []mpPart{{"model", "", strings.Repeat("m", 5000)}, {"n", "", "2"}})
+		s := newMultipartFieldScanner(ct, multipartFieldLimit, "model", "n")
+		for b := body; len(b) > 0; {
+			k := min(13, len(b))
+			s.Feed(b[:k])
+			b = b[k:]
+		}
+		if got := s.Fields()["model"]; len(got) != multipartFieldLimit {
 			t.Errorf("len = %d; want %d", len(got), multipartFieldLimit)
+		}
+		if !s.Truncated("model") || s.Truncated("n") {
+			t.Errorf("truncated flags: model=%v n=%v; want true, false", s.Truncated("model"), s.Truncated("n"))
+		}
+		fields, trunc := readMultipartFieldsWithTruncation(body, ct, multipartFieldLimit, "model", "n")
+		if len(fields["model"]) != multipartFieldLimit || !trunc["model"] || trunc["n"] {
+			t.Errorf("buffered truncation mismatch: len=%d trunc=%v", len(fields["model"]), trunc)
 		}
 	})
 	t.Run("preamble and epilogue are ignored", func(t *testing.T) {

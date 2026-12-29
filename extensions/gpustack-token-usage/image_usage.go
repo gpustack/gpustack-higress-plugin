@@ -14,13 +14,13 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Image metering: image_count / image_pixel_count on the usage report.
+// Image metering: media_count / media_pixels on the usage report.
 //
 // The semantics match the GPUStack server's own inference proxy
 // (gpustack/api/middlewares.py, gpustack/schemas/images.py), so a request is
 // metered the same whichever way it reached the model:
 //
-//   - image_count is the number of images the upstream delivered: len(data)
+//   - media_count is the number of images the upstream delivered: len(data)
 //     for a JSON body; for an SSE stream, the distinct indexes that reached
 //     a finish_reason plus the images of final frames that carry none (all
 //     of `data[]` in a vLLM-Omni `"type": "image"` frame, one per OpenAI
@@ -32,7 +32,7 @@ import (
 //     null` (or false, "", 0, {}, []) is not a failure, as the server's
 //     `payload.get("error")`. A non-2xx response, a header-only response, a
 //     stream the client abandoned and an upstream reset meter nothing.
-//   - image_pixel_count is image_count * width * height. An explicit
+//   - media_pixels is media_count * width * height. An explicit
 //     `width` / `height` overrides that side of `size` (SGLang renders
 //     them); 0 when no concrete width and height are known.
 //
@@ -164,18 +164,30 @@ func multipartKeepsFirst(name string) bool {
 // NextPart discards an unread part through a fixed-size buffer, so it is
 // never copied.
 func readMultipartFields(body []byte, contentType string, limit int64, names ...string) map[string]string {
+	fields, _ := readMultipartFieldsWithTruncation(body, contentType, limit, names...)
+	return fields
+}
+
+// readMultipartFieldsWithTruncation behaves like readMultipartFields and also
+// reports which captured fields exceeded limit bytes and were clipped.
+func readMultipartFieldsWithTruncation(body []byte, contentType string, limit int64, names ...string) (map[string]string, map[string]bool) {
 	_, params, err := mime.ParseMediaType(contentType)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	boundary, ok := params["boundary"]
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	return readMultipartFrom(bytes.NewReader(body), boundary, limit, names...)
+	return readMultipartFromWithTruncation(bytes.NewReader(body), boundary, limit, names...)
 }
 
 func readMultipartFrom(r io.Reader, boundary string, limit int64, names ...string) map[string]string {
+	fields, _ := readMultipartFromWithTruncation(r, boundary, limit, names...)
+	return fields
+}
+
+func readMultipartFromWithTruncation(r io.Reader, boundary string, limit int64, names ...string) (map[string]string, map[string]bool) {
 	want := make(map[string]bool, len(names))
 	// A last-value field can still change after every field has been
 	// seen, so the parts after it have to be walked too. A keep-first
@@ -187,6 +199,7 @@ func readMultipartFrom(r io.Reader, boundary string, limit int64, names ...strin
 		keepScanning = keepScanning || !multipartKeepsFirst(name)
 	}
 	fields := make(map[string]string, len(names))
+	var truncated map[string]bool
 	mr := multipart.NewReader(r, boundary)
 	for {
 		part, err := mr.NextPart()
@@ -201,13 +214,22 @@ func readMultipartFrom(r io.Reader, boundary string, limit int64, names ...strin
 			continue
 		}
 		var buf bytes.Buffer
-		_, _ = buf.ReadFrom(io.LimitReader(part, limit))
+		_, _ = buf.ReadFrom(io.LimitReader(part, limit+1))
+		if int64(buf.Len()) > limit {
+			buf.Truncate(int(limit))
+			if truncated == nil {
+				truncated = make(map[string]bool)
+			}
+			truncated[name] = true
+		} else if truncated != nil {
+			delete(truncated, name)
+		}
 		fields[name] = strings.TrimSpace(buf.String())
 		if !keepScanning && len(fields) == len(want) {
 			break
 		}
 	}
-	return fields
+	return fields, truncated
 }
 
 // imageRequestFromMultipart builds the parameters of a multipart
@@ -296,7 +318,7 @@ type imageResponseOutcome struct {
 }
 
 // computeImageUsage turns a request and the outcome of its response into
-// the reported (image_count, image_pixel_count).
+// the reported (media_count, media_pixels).
 func computeImageUsage(p imageRequestParams, o imageResponseOutcome) (count, pixels int64) {
 	if o.Status < 200 || o.Status >= 300 || !o.Completed || o.EmptyBody {
 		return 0, 0
