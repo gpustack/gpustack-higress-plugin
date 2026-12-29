@@ -60,7 +60,8 @@ func TestParseOverrideRuleConfig(t *testing.T) {
 	raw := gjson.Parse(`{
 		"auth": {"type": "basic", "username": "u", "password": "p"},
 		"tools": [{"name": "other", "enabled": true, "policy": "public"}],
-		"maxBodyBytes": 1024
+		"maxBodyBytes": 1024,
+		"upstream_path": "/api/mcp"
 	}`)
 	if err := parseOverrideRuleConfig(raw, global, &rule); err != nil {
 		t.Fatalf("parseOverrideRuleConfig: %v", err)
@@ -76,6 +77,38 @@ func TestParseOverrideRuleConfig(t *testing.T) {
 	}
 	if rule.MaxBodyBytes != 1024 {
 		t.Errorf("MaxBodyBytes = %d, want 1024", rule.MaxBodyBytes)
+	}
+	if rule.UpstreamPath != "/api/mcp" {
+		t.Errorf("UpstreamPath = %q, want /api/mcp", rule.UpstreamPath)
+	}
+}
+
+// Only an absolute path is an upstream path. A full URL, a bare name or a
+// query would misroute the request, so the control plane's mistake degrades
+// to no rewrite rather than a wrong one.
+func TestParseUpstreamPath(t *testing.T) {
+	cases := []struct{ raw, want string }{
+		{`{"upstream_path": "/mcp"}`, "/mcp"},
+		{`{"upstream_path": "/"}`, "/"},
+		{`{"upstream_path": ""}`, ""},
+		{`{"upstream_path": "https://mcp.example.com/mcp"}`, ""},
+		{`{"upstream_path": "mcp"}`, ""},
+		{`{"upstream_path": "?x=1"}`, ""},
+		{`{"upstream_path": "/mcp?x=1"}`, ""},
+		{`{"upstream_path": "/mcp#frag"}`, ""},
+		{`{"upstream_path": 7}`, ""},
+		{`{}`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.raw, func(t *testing.T) {
+			var config PluginConfig
+			if err := parseInto(gjson.Parse(tc.raw), &config); err != nil {
+				t.Fatalf("parseInto: %v", err)
+			}
+			if config.UpstreamPath != tc.want {
+				t.Errorf("UpstreamPath = %q, want %q", config.UpstreamPath, tc.want)
+			}
+		})
 	}
 }
 
