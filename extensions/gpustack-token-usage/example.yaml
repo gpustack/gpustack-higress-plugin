@@ -9,13 +9,13 @@ spec:
     # upstream cluster is a GPUStack-trusted FQDN (see
     # `additionalClusterNameRegexps` to extend the built-in matchers).
     realIPHeader: x-gpustack-real-ip
-    # Static headers shared between two outbound channels:
-    #   1. Injected into the upstream LLM request (same gate as realIPHeader).
-    #   2. Attached to every metrics-report POST sent to `endpoint` below.
-    # Use this to ship a pre-shared token the GPUStack backend validates in
-    # both contexts.
+    # Headers injected into forwarded requests to trusted clusters.
     header_add:
-      x-gpustack-internal-token: change-me
+      X-GPUStack-Auth-Token: forwarding-token
+    # Only for plugin-generated reports; never injected into client requests.
+    # GPUStack generates a dedicated credential for this channel.
+    report_header_add:
+      X-GPUStack-Auth-Token: dedicated-reporting-token
     # Optional: extend the built-in cluster_name FQDN matchers.
     # additionalClusterNameRegexps:
     #   - "^my-internal-svc(\\.|$)"
@@ -54,5 +54,5 @@ spec:
   # the trust headers). The plugin does not publish `ai_log`, so lowering
   # the priority does not affect gpustack-rate-limit's token accounting.
   priority: 400
-  url: http://localhost:8080/wasm-plugins/gpustack-token-usage/1.0.0/plugin.wasm
+  url: http://localhost:8080/wasm-plugins/gpustack-token-usage/1.7.0/plugin.wasm
 status: {}

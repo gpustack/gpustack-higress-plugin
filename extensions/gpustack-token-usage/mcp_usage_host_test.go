@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/higress-group/proxy-wasm-go-sdk/proxywasm/types"
@@ -11,6 +12,8 @@ import (
 
 var mcpHostConfig = json.RawMessage(`{
 	"endpoint": {"service_name": "gpustack.static", "service_port": 80, "path": "/v2/usage/gateway-metrics"},
+	"header_add": {"X-GPUStack-Auth-Token": "forward-token"},
+	"report_header_add": {"X-GPUStack-Auth-Token": "report-token"},
 	"mcp": {"enabled": true, "pathPrefixes": ["/mcp"], "maxResponseBodyBytes": 1048576}
 }`)
 
@@ -70,6 +73,15 @@ func runMcpExchange(t *testing.T, x mcpExchange) (gjson.Result, bool) {
 	}
 	if len(callouts) != 1 {
 		t.Fatalf("got %d usage reports; want 1", len(callouts))
+	}
+	var tokens []string
+	for _, h := range callouts[0].Headers {
+		if strings.EqualFold(h[0], "X-GPUStack-Auth-Token") {
+			tokens = append(tokens, h[1])
+		}
+	}
+	if len(tokens) != 1 || tokens[0] != "report-token" {
+		t.Fatalf("MCP report credentials = %v, want only report-token", tokens)
 	}
 	return firstReport(t, callouts[0].Body), true
 }

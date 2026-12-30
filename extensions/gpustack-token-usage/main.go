@@ -315,14 +315,9 @@ type PluginConfig struct {
 	EnableOnPathSuffix      []string
 	EnableUsageOnPathSuffix []string
 	Endpoint                *EndpointConfig
-	// HeaderAdd is shared between two purposes:
-	//   1. Injected into upstream LLM requests (with realIPHeader) when
-	//      cluster_name matches ClusterNameMatchers — so the GPUStack
-	//      backend can validate the gateway-issued trust token.
-	//   2. Attached to every metrics-report POST sent to Endpoint — the
-	//      report endpoint also lives on the GPUStack backend and validates
-	//      the same token. Sharing one config keeps the secret single-sourced.
-	HeaderAdd            map[string]string
+	HeaderAdd               map[string]string
+	// ReportHeaderAdd is only for plugin-generated reports, never forwarded requests.
+	ReportHeaderAdd      map[string]string
 	ReportClient         wrapper.HttpClient
 	RealIPHeader         string
 	ClusterNameMatchers  []*regexp.Regexp
@@ -613,6 +608,10 @@ func parseConfig(json gjson.Result, config *PluginConfig) error {
 	config.HeaderAdd = make(map[string]string)
 	for k, v := range json.Get("header_add").Map() {
 		config.HeaderAdd[k] = v.String()
+	}
+	config.ReportHeaderAdd = make(map[string]string)
+	for k, v := range json.Get("report_header_add").Map() {
+		config.ReportHeaderAdd[k] = v.String()
 	}
 
 	config.RealIPHeader = json.Get("realIPHeader").String()
@@ -2635,7 +2634,7 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 		return
 	}
 
-	reportHeaders := buildReportHeaders(config.HeaderAdd)
+	reportHeaders := buildReportHeaders(config.ReportHeaderAdd)
 
 	path := config.Endpoint.Path
 	if path == "" {
@@ -2649,7 +2648,7 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 }
 
 // buildReportHeaders returns the headers a report callout carries, sorted by
-// key and then value. header_add is a map, so ranging over it would give every
+// key and then value. report_header_add is a map, so ranging over it would give every
 // report a different order; endpointKey marshals the slice as-is, and an
 // endpoint whose headers came out in a different order would be split into
 // separate batches instead of one.
