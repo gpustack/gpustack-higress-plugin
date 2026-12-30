@@ -94,7 +94,7 @@ func reportMcpUsage(ctx wrapper.HttpContext, config PluginConfig) {
 	if endpointPath == "" {
 		endpointPath = "/"
 	}
-	enqueueReport(config, endpointPath, buildReportHeaders(config.HeaderAdd), body, route)
+	enqueueReport(config, endpointPath, buildReportHeaders(config.ReportHeaderAdd), body, route)
 }
 
 // int64Context reads an int64 the plugin stored, zero when absent.
