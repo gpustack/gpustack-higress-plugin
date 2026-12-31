@@ -191,10 +191,11 @@ type identity struct {
 // requestInfo is the request metadata the authorization call needs, lifted out
 // of the proxy context so header building stays a pure function.
 type requestInfo struct {
-	Method string
-	Path   string
-	Host   string
-	Scheme string
+	Method    string
+	Path      string
+	Host      string
+	Scheme    string
+	RouteName string
 }
 
 func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Action {
@@ -358,10 +359,11 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 		pluginName, describeCaller(id), describeForm(id), routeName, conn)
 
 	info := requestInfo{
-		Method: ctx.Method(),
-		Path:   ctx.Path(),
-		Host:   ctx.Host(),
-		Scheme: ctx.Scheme(),
+		Method:    ctx.Method(),
+		Path:      ctx.Path(),
+		Host:      ctx.Host(),
+		Scheme:    ctx.Scheme(),
+		RouteName: routeName,
 	}
 	return dispatchAuthz(config, info, requestHeaders, id, conn)
 }
@@ -1062,6 +1064,17 @@ func buildAuthzRequestHeaders(config PluginConfig, info requestInfo, requestHead
 	// and refuses to short-circuit on -- the same posture the plugin takes for
 	// its own marker when the address is missing.
 	authzHeaders.Set(headerDownstreamConn, conn)
+
+	// The matched Envoy route_name this request is pinned to, raw (including
+	// any namespace prefix), so the server can resolve the target resource with
+	// the same key the gateway uses. Dropped first so a client-supplied copy
+	// can never survive through a wide allowed_headers matcher when the route
+	// name is empty, and set with Set to overwrite any client copy when
+	// non-empty. Lives only on the authorization call.
+	authzHeaders.Del(headerRouteName)
+	if info.RouteName != "" {
+		authzHeaders.Set(headerRouteName, info.RouteName)
+	}
 
 	// Never relay a client-supplied assertion. The transformer plugin strips
 	// both at priority 810 before this plugin runs at 360, so reaching this

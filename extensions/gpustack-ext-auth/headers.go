@@ -84,6 +84,19 @@ const (
 	// client header an operator opted into.
 	headerDownstreamConn = "x-gpustack-downstream-conn"
 
+	// headerRouteName carries the matched Envoy route_name on the outbound
+	// authorization call, raw (including any namespace prefix), so the server
+	// can resolve the target resource with the same key the gateway uses
+	// (route_name -> prefix -> record id) instead of inferring it from a model
+	// header or request path.
+	//
+	// Lives only on the authorization call: never added to the downstream or
+	// upstream request, and never declared in allowed_headers. Read from the
+	// route_name already resolved and pinned by DisableReroute(); any
+	// client-supplied copy is dropped/overwritten so a caller cannot spoof
+	// another route.
+	headerRouteName = "x-gpustack-route-name"
+
 	// headerRequestPriority carries the caller's inference request priority,
 	// as GPustack defines it: an integer, larger meaning more urgent, 0 the
 	// baseline and a negative value below it, absent meaning "no priority
