@@ -161,6 +161,42 @@ func TestMcpServerIDFromRouteName(t *testing.T) {
 	}
 }
 
+func TestMcpOutcomeStatus(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		hasStatus bool
+		rpcError  bool
+		want      *int
+	}{
+		{"2xx", 200, true, false, intPtr(200)},
+		{"other 2xx", 201, true, false, intPtr(201)},
+		{"4xx", 403, true, false, intPtr(403)},
+		{"5xx", 503, true, false, intPtr(503)},
+		{"rpc error on 200", 200, true, true, intPtr(500)},
+		{"rpc error on 201", 201, true, true, intPtr(500)},
+		{"rpc error on 404", 404, true, true, intPtr(404)},
+		{"rpc error on 503", 503, true, true, intPtr(503)},
+		{"rpc error without a status", 0, false, true, nil},
+		{"no status", 0, false, false, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := mcpOutcomeStatus(tc.status, tc.hasStatus, tc.rpcError)
+			switch {
+			case tc.want == nil && got != nil:
+				t.Errorf("status = %d, want absent", *got)
+			case tc.want != nil && got == nil:
+				t.Error("status absent, want a value")
+			case tc.want != nil && *got != *tc.want:
+				t.Errorf("status = %d, want %d", *got, *tc.want)
+			}
+		})
+	}
+}
+
+func intPtr(v int) *int { return &v }
+
 // A JSON-RPC error is the failure signal on an HTTP 200, for both transports.
 func TestMcpResponseHasError(t *testing.T) {
 	cases := []struct {

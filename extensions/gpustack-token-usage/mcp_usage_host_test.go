@@ -150,7 +150,7 @@ func TestMcpToolCallIsReported(t *testing.T) {
 }
 
 // An HTTP 200 whose body is a JSON-RPC error is a failed call: the row
-// carries the HTTP 200 and the explicit mcp_error flag.
+// carries the resolved 500 and the explicit mcp_error flag.
 func TestMcpToolCallRPCErrorIsFailure(t *testing.T) {
 	wasmtest.RunGoTest(t, func(t *testing.T) {
 		body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup"}}`)
@@ -159,8 +159,8 @@ func TestMcpToolCallRPCErrorIsFailure(t *testing.T) {
 		if !ok {
 			t.Fatal("no usage report for a failed tools/call")
 		}
-		if got := report.Get("status_code").Int(); got != 200 {
-			t.Errorf("status_code = %d, want 200 for a JSON-RPC error", got)
+		if got := report.Get("status_code").Int(); got != 500 {
+			t.Errorf("status_code = %d, want 500 for a JSON-RPC error", got)
 		}
 		if !report.Get("mcp_error").Bool() {
 			t.Error("mcp_error = false, want true")
@@ -181,8 +181,8 @@ func TestMcpToolCallResultIsErrorIsFailure(t *testing.T) {
 		if !ok {
 			t.Fatal("no usage report for a failed tools/call")
 		}
-		if got := report.Get("status_code").Int(); got != 200 {
-			t.Errorf("status_code = %d, want 200 for isError=true", got)
+		if got := report.Get("status_code").Int(); got != 500 {
+			t.Errorf("status_code = %d, want 500 for isError=true", got)
 		}
 		if !report.Get("mcp_error").Bool() {
 			t.Error("mcp_error = false, want true")
@@ -205,8 +205,8 @@ func TestMcpToolCallResultIsErrorInSSEIsFailure(t *testing.T) {
 		if !ok {
 			t.Fatal("no usage report for a failed SSE tools/call")
 		}
-		if got := report.Get("status_code").Int(); got != 200 {
-			t.Errorf("status_code = %d, want 200 for isError=true", got)
+		if got := report.Get("status_code").Int(); got != 500 {
+			t.Errorf("status_code = %d, want 500 for isError=true", got)
 		}
 		if !report.Get("mcp_error").Bool() {
 			t.Error("mcp_error = false, want true")

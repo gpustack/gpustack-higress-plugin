@@ -49,6 +49,7 @@ func reportMcpUsage(ctx wrapper.HttpContext, config PluginConfig) {
 	inputBytes := int64Context(ctx, McpInputBytesKey)
 	outputBytes := int64Context(ctx, McpOutputBytesKey)
 	rpcError := ctx.GetBoolContext(McpErrorKey, false)
+	status, hasStatus := ctx.GetContext(ResponseStatusCodeKey).(int)
 
 	metrics := ModelUsageMetrics{
 		Model:          model,
@@ -56,7 +57,7 @@ func reportMcpUsage(ctx wrapper.HttpContext, config PluginConfig) {
 		Completed:      responseCompleted(ctx),
 		StartedAt:      int64Context(ctx, McpStartedAtKey),
 		CompletedAt:    time.Now().UnixMilli(),
-		StatusCode:     optionalInt(ctx.GetContext(ResponseStatusCodeKey)),
+		StatusCode:     mcpOutcomeStatus(status, hasStatus, rpcError),
 		RequestID:      optionalString(ctx.GetStringContext(RequestIDKey, "")),
 		RequestPath:    optionalString(path),
 		RequestMethod:  optionalString(ctx.GetStringContext(RequestMethodKey, "")),
@@ -101,6 +102,18 @@ func reportMcpUsage(ctx wrapper.HttpContext, config PluginConfig) {
 func int64Context(ctx wrapper.HttpContext, key string) int64 {
 	v, _ := ctx.GetContext(key).(int64)
 	return v
+}
+
+// The collector classifies calls by status_code. Surface a tool failure on
+// a successful transport without overwriting an HTTP error or inventing a status.
+func mcpOutcomeStatus(status int, hasStatus, rpcError bool) *int {
+	if !hasStatus {
+		return nil
+	}
+	if rpcError && status/100 == 2 {
+		status = 500
+	}
+	return &status
 }
 
 // mcpToolName namespaces a bare tool name with the provider slug from the

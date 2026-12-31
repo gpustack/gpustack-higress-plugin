@@ -481,7 +481,8 @@ type ModelUsageMetrics struct {
 	// (rate-limit 429, ext-auth 401/403) are never reported at all.
 	// The value is the status as seen at this filter's position on the
 	// encoder chain, i.e. after gpustack-ai-proxy has remapped a provider
-	// 401/403 to 502.
+	// 401/403 to 502. MCP additionally maps JSON-RPC errors on 2xx to 500
+	// without changing the transport completion flag.
 	StatusCode *int `json:"status_code,omitempty"`
 	// Generic physical-unit media metering fields, disambiguated by the
 	// request's operation on the server (image_generation, video_generation,
