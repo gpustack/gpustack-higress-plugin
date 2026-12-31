@@ -1158,8 +1158,23 @@ func relayUpstreamHeader(config PluginConfig, name, value string) bool {
 	return true
 }
 
+// isAuthzOnlyHeader reports whether a header belongs exclusively to the
+// plugin-to-/token-auth protocol and must never be relayed from an
+// authorization response onto the upstream request, regardless of
+// allowed_upstream_headers.
+func isAuthzOnlyHeader(name string) bool {
+	return strings.EqualFold(name, headerRouteName) ||
+		strings.EqualFold(name, headerDownstreamConn) ||
+		strings.EqualFold(name, headerAccessKey) ||
+		strings.EqualFold(name, headerKeyRef)
+}
+
 // relayResponseHeader decides whether a header from the authorization
 // response continues to the upstream request.
+//
+// Internal plugin-to-/token-auth headers (route name, downstream connection,
+// access key and key ref) are always excluded regardless of
+// allowed_upstream_headers so a permissive matcher cannot leak them upstream.
 //
 // Besides the operator's matcher, three headers travel unconditionally
 // because they have one fixed meaning this plugin owns: the marker (see
@@ -1169,6 +1184,9 @@ func relayUpstreamHeader(config PluginConfig, name, value string) bool {
 // from -- so requiring either in allowed_upstream_headers would only create
 // a way to lose it.
 func relayResponseHeader(config PluginConfig, name string) bool {
+	if isAuthzOnlyHeader(name) {
+		return false
+	}
 	return matchesHeader(config.Authz.AllowedUpstreamHeaders, name) ||
 		isMarkerHeader(config, name) ||
 		strings.EqualFold(name, headerRequestPriority) ||
