@@ -370,6 +370,37 @@ func (l LocalAuth) priority(id identity, now time.Time) (int64, bool) {
 	return *p, true
 }
 
+// apiKeyID reports the row id of the key behind this identity, if the key is
+// still live and its entry carries one.
+//
+// A fresh table lookup for the same reasons as priority: a marker or a cache
+// hit names the caller without ever reading its entry, and an id corrected
+// on the server should reach the next report, not the next marker expiry.
+// Anonymous and unresolved identities have no key, so they have no id.
+func (l LocalAuth) apiKeyID(id identity, now time.Time) (int64, bool) {
+	var p *int64
+	switch {
+	case id.AccessKey != "":
+		entry, ok := l.Keys[id.AccessKey]
+		if !ok || entry.expired(now) {
+			return 0, false
+		}
+		p = entry.ID
+	case id.Ref != "":
+		entry, ok := l.Refs[id.Ref]
+		if !ok || entry.expired(now) {
+			return 0, false
+		}
+		p = entry.ID
+	default:
+		return 0, false
+	}
+	if p == nil {
+		return 0, false
+	}
+	return *p, true
+}
+
 // Authz is the authorization call: endpoint, and which headers cross it in
 // each direction. Structurally upstream's `http_service`.
 type Authz struct {
@@ -694,6 +725,7 @@ func parseLocalAuth(raw gjson.Result, local *LocalAuth) error {
 				Unrestricted:    entry.Get("unrestricted").Bool(),
 				McpUnrestricted: entry.Get("mcp_unrestricted").Bool(),
 				Priority:        optionalPriority(entry.Get("priority")),
+				ID:              optionalID(entry.Get("id")),
 			}
 			return true
 		})
@@ -710,6 +742,7 @@ func parseLocalAuth(raw gjson.Result, local *LocalAuth) error {
 				Unrestricted:    entry.Get("unrestricted").Bool(),
 				McpUnrestricted: entry.Get("mcp_unrestricted").Bool(),
 				Priority:        optionalPriority(entry.Get("priority")),
+				ID:              optionalID(entry.Get("id")),
 			}
 			return true
 		})
@@ -749,6 +782,24 @@ func parseRequestPriority(raw string) (int64, bool) {
 	return p, true
 }
 
+// parseAPIKeyID is the one spelling of a key id this plugin relays: a plain
+// positive 64-bit integer, the server's api_keys.id. Zero and negatives name
+// no row, and a fractional or decorated value is not an id at all -- ParseInt
+// would take `+58`, and the server never writes one. Returns false for
+// anything else, so the header is dropped rather than forwarded for
+// token-usage to report.
+func parseAPIKeyID(raw string) (int64, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw[0] == '+' || raw[0] == '-' {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
 // optionalPriority maps an absent, null, fractional or out-of-range
 // `priority` to "not configured".
 //
@@ -766,6 +817,25 @@ func optionalPriority(v gjson.Result) *int64 {
 		return nil
 	}
 	return &priority
+}
+
+// optionalID maps an entry's `id` -- the key's row id, api_keys.id -- to an
+// int64, nil when absent or not a plain integer.
+//
+// Positive only: the server's ids start at 1, so 0 and negatives are not a
+// row and would only mislabel a report. Like priority, an unreadable value
+// is "not configured" rather than an error (see parseGlobalConfig for why
+// the parser must not reject), and a legacy entry without the field simply
+// publishes nothing.
+func optionalID(v gjson.Result) *int64 {
+	if !v.Exists() || v.Type != gjson.Number {
+		return nil
+	}
+	id, ok := parseAPIKeyID(v.Raw)
+	if !ok {
+		return nil
+	}
+	return &id
 }
 
 func parseAuthz(raw gjson.Result, authz *Authz) error {

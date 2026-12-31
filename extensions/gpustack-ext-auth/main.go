@@ -262,6 +262,11 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	// server-authorised path the server's own copy arrives later through
 	// allowed_upstream_headers.
 	_ = proxywasm.RemoveHttpRequestHeader(headerRequestPriority)
+	// Same reasoning for the key id: a client that could choose it could file
+	// its usage under another key's row. The server's copy arrives later as a
+	// hard-coded relay exception, and the local-skip path stamps it from the
+	// entry; nothing else ever writes it.
+	_ = proxywasm.RemoveHttpRequestHeader(headerAPIKeyID)
 
 	if !config.Authz.ready() {
 		log.Errorf("%s: authz endpoint is not configured; failing closed", pluginName)
@@ -621,6 +626,17 @@ func applyUpstreamRewrites(config PluginConfig, consumer string, id identity, no
 	_, relayed := proxywasm.GetHttpRequestHeader(headerRequestPriority)
 	if priority, ok := requestPriority(config, id, now, relayed == nil); ok {
 		_ = proxywasm.ReplaceHttpRequestHeader(headerRequestPriority, priority)
+	}
+	// The key id, from the table when the server did not already supply one.
+	// The server's copy is relayed by applyUpstreamHeaders under the same
+	// rule as the priority and outranks the table for the same reason: the
+	// server is the authority, and on a path where it named the caller there
+	// may be no entry here to read. A client's copy is already gone (removed
+	// on the way in), so a header present here is exactly the server's.
+	if _, err := proxywasm.GetHttpRequestHeader(headerAPIKeyID); err != nil {
+		if keyID, ok := config.LocalAuth.apiKeyID(id, now); ok {
+			_ = proxywasm.ReplaceHttpRequestHeader(headerAPIKeyID, strconv.FormatInt(keyID, 10))
+		}
 	}
 	for _, name := range config.UpstreamRequest.HeadersToRemove {
 		_ = proxywasm.RemoveHttpRequestHeader(name)
@@ -1063,6 +1079,8 @@ func buildAuthzRequestHeaders(config PluginConfig, info requestInfo, requestHead
 	// reads it -- so a copy on the authorization call could only be the
 	// client's, and the request phase already removed it.
 	authzHeaders.Del(headerRequestPriority)
+	// So does the key id.
+	authzHeaders.Del(headerAPIKeyID)
 
 	// Anonymity is not an identity to assert: telling the server authentication
 	// is done while naming nobody would have it skip the check and evaluate
@@ -1106,11 +1124,12 @@ func applyUpstreamHeaders(config PluginConfig, responseHeaders http.Header) {
 	}
 }
 
-// relayUpstreamHeader is relayResponseHeader with the value in hand. The
-// priority header is the one header that travels without being declared,
-// so its value is held to the same contract as the table's: a malformed
-// one is dropped here rather than handed to ai-proxy, which would have to
-// treat it as 0 anyway.
+// relayUpstreamHeader is relayResponseHeader with the value in hand. The two
+// headers that travel without being declared are held to the contract of
+// their table counterpart, so a malformed value is dropped here rather than
+// handed on: a bad priority would reach ai-proxy, which would have to treat
+// it as 0 anyway, and a bad key id would reach token-usage, which would
+// report it. Neither is worth a client-visible error.
 func relayUpstreamHeader(config PluginConfig, name, value string) bool {
 	if !relayResponseHeader(config, name) {
 		return false
@@ -1119,22 +1138,28 @@ func relayUpstreamHeader(config PluginConfig, name, value string) bool {
 		_, ok := parseRequestPriority(value)
 		return ok
 	}
+	if strings.EqualFold(name, headerAPIKeyID) {
+		_, ok := parseAPIKeyID(value)
+		return ok
+	}
 	return true
 }
 
 // relayResponseHeader decides whether a header from the authorization
 // response continues to the upstream request.
 //
-// Besides the operator's matcher, two headers travel unconditionally because
-// they have one fixed meaning this plugin owns: the marker (see isMarkerHeader)
-// and the request priority. For the priority the server is the only source
-// when the identity was its to name -- a credential this plugin cannot verify
-// has no table entry to read a value from -- so requiring it in
-// allowed_upstream_headers would only create a way to lose it.
+// Besides the operator's matcher, three headers travel unconditionally
+// because they have one fixed meaning this plugin owns: the marker (see
+// isMarkerHeader), the request priority and the key id. For the latter two
+// the server is the only source when the identity was its to name -- a
+// credential this plugin cannot verify has no table entry to read a value
+// from -- so requiring either in allowed_upstream_headers would only create
+// a way to lose it.
 func relayResponseHeader(config PluginConfig, name string) bool {
 	return matchesHeader(config.Authz.AllowedUpstreamHeaders, name) ||
 		isMarkerHeader(config, name) ||
-		strings.EqualFold(name, headerRequestPriority)
+		strings.EqualFold(name, headerRequestPriority) ||
+		strings.EqualFold(name, headerAPIKeyID)
 }
 
 // applyMarker replaces the marker on the upstream request with one this plugin

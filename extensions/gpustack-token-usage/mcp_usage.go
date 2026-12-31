@@ -63,6 +63,7 @@ func reportMcpUsage(ctx wrapper.HttpContext, config PluginConfig) {
 		RequestMethod:  optionalString(ctx.GetStringContext(RequestMethodKey, "")),
 		UserID:         base.UserID,
 		AccessKey:      base.AccessKey,
+		APIKeyID:       base.APIKeyID,
 		OrganizationID: base.OrganizationID,
 		Attributes:     base.Attributes,
 		CallType:       "mcp_tool",

@@ -22,6 +22,10 @@ lists (`public_routes` / `authed_routes` / `authed_mcp_servers` /
 caller's credential on a delegated MCP server's route; the two modes coexist,
 an explicit rule policy winning.
 
+The caller's key id (`X-GPUStack-Api-Key-Id`, gpustack/gpustack#7584) is
+relayed from the authorization response or, on a local skip, stamped from
+the entry's `id`, for token-usage to report.
+
 The verification cache needs the server to return `X-GPUStack-Key-Ref` on the
 authorization response. Until it does, credentials without a digest keep going
 to the server on every request, as they do today.
@@ -58,11 +62,12 @@ spec:
           exp: 1790000000 # Unix seconds; null or absent means never
           digest: "s128$<salt>$<hash>"
           user_id: 7
+          id: 58 # the key's api_keys.id; absent on a legacy entry emits no header
           unrestricted: true # absent means false, i.e. ask the server
           mcp_unrestricted: true # absent means false, i.e. ask the server
           priority: 20 # absent means none; ai-proxy translates it per backend
       refs:
-        "58": { exp: null } # keyed by api_keys.id
+        "58": { exp: null, id: 58 } # keyed by api_keys.id
 
     authz:
       endpoint:
@@ -127,8 +132,9 @@ spec:
 | Field | Meaning |
 | --- | --- |
 | `local_auth.enabled` | Master switch for local authentication. Off ⇒ every request forwards its credential to the server, as before. |
-| `local_auth.keys` | `access_key` → `{exp, digest, user_id, unrestricted, mcp_unrestricted, priority}`. Drives authentication, expiry and revocation. |
-| `local_auth.refs` | `api_keys.id` → `{exp, unrestricted, mcp_unrestricted, priority}`. Validity index only; cannot verify a credential, but gates and invalidates the verification cache. |
+| `local_auth.keys` | `access_key` → `{exp, digest, user_id, unrestricted, mcp_unrestricted, priority, id}`. Drives authentication, expiry and revocation. |
+| `local_auth.refs` | `api_keys.id` → `{exp, unrestricted, mcp_unrestricted, priority, id}`. Validity index only; cannot verify a credential, but gates and invalidates the verification cache. |
+| `local_auth.keys.*.id`, `local_auth.refs.*.id` | The key's row id (`api_keys.id`), a positive integer. Written to `X-GPUStack-Api-Key-Id` on the local-skip path so the usage report can name the key row rather than its access key, which a deleted custom key's recreation can reuse (gpustack/gpustack#7584). Absent, null or not a plain positive integer means none, and the header is not written: a legacy entry publishes nothing and the report falls back to the access key. On the server-authorised path the server's own response header of this name is relayed instead (see below). Read live on every request from whichever table answers for the identity. |
 | `local_auth.keys.*.unrestricted`, `local_auth.refs.*.unrestricted` | Same field on either table: the key adds nothing to its user's own reach, i.e. its scope admits inference and it names no `allowed_model_names`. Absent means false. Read only on an `authed` route. |
 | `local_auth.keys.*.mcp_unrestricted`, `local_auth.refs.*.mcp_unrestricted` | The MCP twin of `unrestricted`: the key's scope admits `mcp` (or `ALL`) and it names no `allowed_model_names`. Absent means false, i.e. ask the server. Read only on an `authed_mcp` route; the two bits are independent, so an inference-only key keeps its model skip and still pays a round trip on MCP. |
 | `local_auth.keys.*.priority`, `local_auth.refs.*.priority` | Inference request priority GPustack assigned to the key: an int (`-(2^31-1) ≤ p ≤ 2^31-1`), larger meaning more urgent, `0` the baseline and a negative value below it. Which values an operator may set is the server's to say; this is only what can be carried. Written to `x-gpustack-request-priority` for ai-proxy to translate. Absent, null, fractional or out of range means none, and the header is not written (the literal must be a plain integer: gjson would truncate `1.9` to `1`). Read live on every request from whichever table answers for the identity. |
@@ -424,6 +430,7 @@ only misconfigure them.
 | `X-Mse-Consumer` | Client copy removed on the way in, authoritative value stamped on the way out. Name is hard-coded, matching every other Higress plugin. |
 | `x-gpustack-auth-cache` | Forwarded to the authorization call and relayed to the upstream request. |
 | `X-GPUStack-Access-Key`, `X-GPUStack-Key-Ref` | Set when the plugin has resolved an identity; any client-supplied copy is dropped. |
+| `X-GPUStack-Api-Key-Id` | Client copy removed on the way in. On the way out: the server's own response header of this name is relayed without needing to be declared (like the marker and the priority), provided its value is a plain positive integer; when the server supplied none, the resolved identity's `id` from `keys` / `refs` is written instead, and when the entry has none the header stays absent. token-usage puts it on the report as `api_key_id` and strips it before the request continues, so it never reaches the model. |
 | `x-gpustack-request-priority` | Client copy removed on the way in. On the way out: set from the resolved identity's `priority` when it has one; the server's own response header of this name is relayed without needing to be declared (like the marker), provided its value is a well-formed priority; this is the only source when the identity was the server's to name. When neither produced one and `local_auth.request_priority_default` is set, that value is written instead, so with a default configured the header is never absent; without one it is, which ai-proxy reads as the baseline. |
 | `Authorization`, `x-api-key`, `cookie` | Forwarded when the identity is unresolved, stripped when it is not. |
 
@@ -480,6 +487,20 @@ revocations propagating.
 
 A key left out of the tables still works; it authenticates at the server on
 every request.
+
+### `id`
+
+Set it on an entry, in either table, to the key's `api_keys.id`. It is what
+the usage report names the key by: the access key is not unique over time,
+since a deleted custom key can be recreated under the same access key as a
+new row, and only the id settles which row a late report belongs to
+(gpustack/gpustack#7584, #7860). It costs ~10 bytes an entry (`,"id":58`),
+and must be in the entry budget. On the server-authorised path
+(`/token-auth`) the same id must come back as the `X-GPUStack-Api-Key-Id`
+response header, which this plugin relays without it having to be declared
+(a malformed value is dropped, and the table's id is used instead). A
+reconciler that predates the field simply omits it: the entry then publishes
+no header, and the report falls back to the access key.
 
 ### `priority`
 

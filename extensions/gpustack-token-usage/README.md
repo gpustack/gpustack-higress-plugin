@@ -320,6 +320,7 @@ produce no row.
 | `status_code` | The resolved outcome, `200` or `500`, matching the server's two-valued column. A JSON-RPC `error` or a `result.isError: true` on an HTTP 200 is a failed call and maps to `500`; without that, the call would file as a success. |
 | `mcp_error` | `true` when the response body carried a JSON-RPC `error` or a tool result with `isError: true`. Explicit, so a reader can tell a transport failure from a tool failure. |
 | `model` | The MCP server slug, or `mcp-server-<id>` when the path named no slug: a snapshot the server can resolve to the display name from `mcp_server_id`. |
+| `user_id` / `access_key` / `api_key_id` | The caller identity, from the same headers and by the same rules as on a model report (see [Consumer Identity](#consumer-identity)). |
 
 `user_id`, `access_key`, `organization_id`, `attributes`, `request_id`,
 `request_path` and `request_method` are reported exactly as on a model row.
@@ -363,6 +364,18 @@ User ID and access key are read from the `x-mse-consumer` request header, which 
 | `mykey` | — | `mykey` |
 | `none` | — | — |
 
+The key's row id is read from the `X-GPUStack-Api-Key-Id` request header
+(gpustack/gpustack#7584), which `gpustack-ext-auth` relays from the server's
+`/token-auth` response or stamps itself on a local skip. It is reported as
+`api_key_id` and **removed from the request in the same step**, so it never
+reaches the model provider; the strip happens on every request the plugin
+sees, tracked or not. Unlike `access_key`, the id names one row for all time:
+a custom key deleted and recreated under the same access key is a new row,
+and only the id tells which one a report belongs to. A header that is absent
+or not a plain positive integer is treated as absent, never as an error, and
+the server's flush then falls back to the access key -- which is also what
+happens with an older `gpustack-ext-auth` that neither relays nor stamps it.
+
 ### Payload
 
 ```json
@@ -392,6 +405,7 @@ User ID and access key are read from the `x-mse-consumer` request header, which 
   "model_route_id": 1,
   "user_id": 42,
   "access_key": "mykey",
+  "api_key_id": 58,
   "organization_id": "org-7"
 }
 ```
@@ -422,6 +436,7 @@ User ID and access key are read from the `x-mse-consumer` request header, which 
 | `model_id` / `provider_id` | mutually exclusive | Derived from the Envoy cluster name (`outbound\|<port>\|\|model-<id>-<instance>` or `provider-<id>`). |
 | `model_route_id` | when matched | Derived from the Envoy `route_name` property; formats `ai-route-route-<id>.internal` and `ai-route-route-<id>.fallback.internal` (suffix optional). |
 | `user_id` / `access_key` | when present | Parsed from the `x-mse-consumer` header. |
+| `api_key_id` | when the `X-GPUStack-Api-Key-Id` header was present | The key's row id (`api_keys.id`), as a plain integer from the header. Lets the server settle a report on the exact key row when a custom key has been recreated under the same access key (gpustack/gpustack#7584). Absent when the header is absent, unreadable or not a plain positive integer; the server then falls back to the access key. The header is stripped before the request goes upstream. Present on MCP reports too. |
 | `organization_id` | when present | Verbatim string copy of the inbound request header named by `organizationIDHeader` (default `X-Organization-Id`). Omitted entirely when the header is absent or empty — the proxy never invents or defaults a value. |
 | `call_type` | MCP only | `mcp_tool`. Absent on a model report, which the server reads as `model`. |
 | `mcp_server_id` | MCP, when the route named one | The MCP server id from `route_name` (`mcp-server-<id>`). |
