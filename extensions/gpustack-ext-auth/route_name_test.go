@@ -89,15 +89,106 @@ func TestBuildAuthzRequestHeadersOverwritesClientSuppliedRouteName(t *testing.T)
 	}
 }
 
-// The header lives only on the authorization call and must never be relayed
-// from an authorization response onto the upstream request.
-func TestRouteNameIsNotRelayedFromAuthzResponse(t *testing.T) {
+// Internal plugin-to-/token-auth headers live only on the authorization call
+// and must never be relayed from an authorization response onto the upstream
+// request, even when allowed_upstream_headers matches every header.
+func TestRelayResponseHeaderExcludesInternalAuthzHeaders(t *testing.T) {
 	config := testConfig(t)
-	config.Authz.AllowedUpstreamHeaders = nil
+	config.Authz.AllowedUpstreamHeaders = mustHeaderMatcher(t, `[{"regex":".*"}]`)
 
-	if relayResponseHeader(config, headerRouteName) {
-		t.Fatalf("relayResponseHeader(%q) = true, want false", headerRouteName)
+	for _, name := range []string{
+		headerRouteName,
+		"X-GPUStack-Route-Name",
+		headerDownstreamConn,
+		headerAccessKey,
+		headerKeyRef,
+	} {
+		if relayResponseHeader(config, name) {
+			t.Errorf("relayResponseHeader(%q) = true with wildcard allowed_upstream_headers, want false", name)
+		}
 	}
+
+	for _, name := range []string{
+		headerConsumer,
+		headerRequestPriority,
+		headerAPIKeyID,
+	} {
+		if !relayResponseHeader(config, name) {
+			t.Errorf("relayResponseHeader(%q) = false, want true", name)
+		}
+	}
+}
+
+// End-to-end through onHttpRequestHeaders and CallOnHttpCall with a wildcard
+// allowed_upstream_headers matcher: internal authz-only headers returned on the
+// authorization response never reach the upstream request, while consumer,
+// request priority, and api-key-id do.
+func TestHostWildcardAllowedUpstreamHeadersExcludesInternalAuthzHeaders(t *testing.T) {
+	wasmtest.RunGoTest(t, func(t *testing.T) {
+		host, status := wasmtest.NewTestHost([]byte(`{
+			"route_match_regexes": ["^gpustack/ai-route-route-"],
+			"local_auth": {"enabled": true, "keys": {}, "refs": {}},
+			"authz": {
+				"endpoint": {"service_name": "gpustack", "service_port": 80, "path": "/token-auth"},
+				"authorization_response": {
+					"allowed_upstream_headers": [{"regex": ".*"}]
+				}
+			},
+			"upstream_request": {"headers_to_remove": []}
+		}`))
+		if status != types.OnPluginStartStatusOK {
+			t.Fatalf("plugin start: %v", status)
+		}
+		t.Cleanup(host.Reset)
+		host.InitHttp()
+		if err := host.SetRouteName("gpustack/ai-route-route-99.internal"); err != nil {
+			t.Fatal(err)
+		}
+
+		action := host.CallOnHttpRequestHeaders([][2]string{
+			{":authority", "gateway"},
+			{":method", "POST"},
+			{":path", "/v1/chat/completions"},
+			{"authorization", "Bearer gpustack_ffffffffffffffff_" + vectorSecret},
+		})
+		if action != types.HeaderStopAllIterationAndWatermark {
+			t.Fatalf("request headers action = %v; want authorization wait", action)
+		}
+
+		host.CallOnHttpCall([][2]string{
+			{":status", "200"},
+			{headerRouteName, "gpustack/ai-route-route-99.internal"},
+			{headerDownstreamConn, "10.42.0.1:64586"},
+			{headerAccessKey, "3192253c1f4a9b7e"},
+			{headerKeyRef, "58"},
+			{headerConsumer, "key.gpustack-7"},
+			{headerRequestPriority, "20"},
+			{headerAPIKeyID, "58"},
+		}, nil)
+
+		upstream := host.GetRequestHeaders()
+		for _, blocked := range []string{
+			headerRouteName,
+			headerDownstreamConn,
+			headerAccessKey,
+			headerKeyRef,
+		} {
+			if vals := headerValuesIgnoreCase(upstream, blocked); len(vals) != 0 {
+				t.Errorf("upstream request leaked internal header %s = %v, want absent", blocked, vals)
+			}
+		}
+
+		for name, want := range map[string]string{
+			headerConsumer:        "key.gpustack-7",
+			headerRequestPriority: "20",
+			headerAPIKeyID:        "58",
+		} {
+			vals := headerValuesIgnoreCase(upstream, name)
+			if len(vals) != 1 || vals[0] != want {
+				t.Errorf("upstream request header %s = %v, want [%q]", name, vals, want)
+			}
+		}
+	})
 }
 
 const routeNameHostCRJSON = `{
