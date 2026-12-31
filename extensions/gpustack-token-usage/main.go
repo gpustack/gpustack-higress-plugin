@@ -255,34 +255,14 @@ const (
 	// output estimate is omitted rather than published as a whole count.
 	OutputTruncatedKey = "gpustack_output_truncated"
 
-	// ResponseCompletedKey records whether the response reached its normal
-	// terminus. Set true when:
-	//   - onStreamingResponseBody observed endOfStream=true (covers both
-	//     SSE streams and non-streaming JSON, which reaches the same
-	//     callback as a single chunk with endOfStream=true);
-	//   - onHttpResponseHeaders skipped body reading (TTS/image path, or a
-	//     header-only response) and the upstream responded 2xx.
-	// A mid-stream client disconnect / upstream reset never produces
-	// endOfStream=true, so this stays false. Decouples the completed flag
-	// from token counts so non-LLM endpoints (token fields legitimately 0)
-	// are not confused with interrupted LLM streams.
+	// ResponseCompletedKey records the end of the body or a successful
+	// header-only/body-skip path. Error bodies can also reach their end,
+	// so both report paths additionally require a 2xx status.
 	ResponseCompletedKey = "gpustack_response_completed"
 
-	// ResponseStatusCodeKey holds the upstream ":status" parsed to an int,
-	// captured in onHttpResponseHeaders. Captured there rather than read at
-	// report time because the Envoy response_code property is finalized at
-	// stream destruction, after onHttpStreamDone -- the same reason
-	// reportMetrics does not use response_code_details. Unset when no
-	// response headers ever arrived (upstream connect failure, client
-	// disconnect before the first byte), which is what makes the field
-	// absent rather than 0 on the wire.
+	// ResponseStatusCodeKey holds the observed HTTP status, including
+	// gateway errors. Missing or invalid headers leave the field absent.
 	ResponseStatusCodeKey = "gpustack_response_status_code"
-
-	// LocalFailureKey holds the status the client got when the gateway itself
-	// answered in place of the upstream, with anything but a 2xx. Its error
-	// body passes the body callback up to its end like any other, so without
-	// this the report would call the request completed.
-	LocalFailureKey = "gpustack_local_failure"
 
 	// ImageMeteringKey is set for a tracked request to an image endpoint
 	// (ImageOnPathSuffix); its report carries media_count /
@@ -371,13 +351,13 @@ type PluginConfig struct {
 	EnableOnPathSuffix      []string
 	EnableUsageOnPathSuffix []string
 	Endpoint                *EndpointConfig
-	HeaderAdd map[string]string
+	HeaderAdd               map[string]string
 	// ReportHeaderAdd is only for plugin-generated reports, never forwarded requests.
 	ReportHeaderAdd map[string]string
 	// EntryHeaderAdd goes on requests to the entry of a deployment (see
 	// entryClusterName) and nowhere else, and is what opens it. HeaderAdd is
 	// not on these requests.
-	EntryHeaderAdd map[string]string
+	EntryHeaderAdd       map[string]string
 	ReportClient         wrapper.HttpClient
 	RealIPHeader         string
 	ClusterNameMatchers  []*regexp.Regexp
@@ -496,9 +476,7 @@ type ModelUsageMetrics struct {
 	// the one the gateway answered with in its place (503, 504). It
 	// is the one field that tells a failed request from another:
 	// completed=false covers a client cancel, an upstream 429 and an upstream
-	// 5xx alike, and only the code says which. An Envoy-synthesised 503/504 for a
-	// reset-before-headers or a timeout always comes with completed=false,
-	// while an upstream's own 503 that reached its end has completed=true.
+	// 5xx alike. Gateway and upstream errors both count as incomplete.
 	// Absent when no response headers were seen. Plugin-raised local replies
 	// (rate-limit 429, ext-auth 401/403) are never reported at all.
 	// The value is the status as seen at this filter's position on the
@@ -596,11 +574,8 @@ type ModelUsageMetrics struct {
 	// CallType is `mcp_tool`; the server defaults an absent value to `model`.
 	// McpServerID, ToolName, McpSessionID, InputBytes and OutputBytes are the
 	// §13 fields. ToolName is namespaced `provider___tool` so a hub call and a
-	// direct provider call land on one row shape. StatusCode carries the
-	// resolved outcome (200 or 500) rather than the raw HTTP status: a
-	// JSON-RPC error on an HTTP 200 is a failed call, and the server's
-	// two-valued status column is where that verdict belongs. McpError says
-	// explicitly that the failure came from the response body.
+	// direct provider call land on one row shape. McpError records JSON-RPC
+	// failures independently of the HTTP transport status.
 	CallType     string `json:"call_type,omitempty"`
 	McpServerID  *int64 `json:"mcp_server_id,omitempty"`
 	ToolName     string `json:"tool_name,omitempty"`
@@ -1755,6 +1730,9 @@ func prepareMcpResponse(ctx wrapper.HttpContext, config PluginConfig) types.Acti
 	if !ctx.HasResponseBody() {
 		// A header-only response (a 204, or an upstream that reset) has no
 		// body callback, so the stream-done report reads zero bytes.
+		if is2xx(ctx) {
+			ctx.SetContext(ResponseCompletedKey, true)
+		}
 		ctx.DontReadResponseBody()
 	}
 	return types.ActionContinue
@@ -1780,55 +1758,24 @@ func echoRequestID(ctx wrapper.HttpContext, config PluginConfig) {
 	}
 }
 
-// captureResponseStatusCode reads the upstream ":status" once and parks the
-// parsed value in the context, for reportMetrics and the 2xx checks in this
-// same phase. A status that is absent or not a number leaves the key unset,
-// and the report then omits status_code -- see ResponseStatusCodeKey.
-//
-// Only a response that actually came off the wire counts. When the upstream
-// resets before sending headers, or the response times out, Envoy
-// synthesises a 503/504 local reply *after* the connection was opened, so
-// upstream.address is populated and reportMetrics writes a row (its
-// local-reply guard only covers replies that never reached an upstream).
-// Capturing that code would file a transport failure as an upstream HTTP
-// error. response.code_details is "via_upstream" only for a response the
-// upstream sent, which is the discriminator every other plugin here uses
-// (wrapper.IsResponseFromUpstream). What the gateway answered instead is kept
-// apart in LocalFailureKey: the row then carries that status with
-// completed=false, while an upstream's own 503 reached its end.
+// Capture :status before stream done, when Envoy's response_code property
+// may still be unset. Both report paths skip requests without an upstream
+// address, but a reset or timeout after connecting can yield a local 503/504.
 func captureResponseStatusCode(ctx wrapper.HttpContext) {
 	status, err := proxywasm.GetHttpResponseHeader(":status")
 	if err != nil {
 		return
 	}
-	fromUpstream := wrapper.IsResponseFromUpstream()
-	if code, ok := upstreamStatusCode(fromUpstream, status); ok {
+	if code, ok := parseStatusCode(status); ok {
 		ctx.SetContext(ResponseStatusCodeKey, code)
-	} else if code, ok := localFailure(fromUpstream, status); ok {
-		ctx.SetContext(LocalFailureKey, code)
 	}
 }
 
-// localFailure tells whether the gateway answered the request itself and
-// refused or failed it. A plugin may also answer with a 2xx of its own; the
-// client was served then.
-func localFailure(fromUpstream bool, status string) (int, bool) {
-	code, ok := parseStatusCode(status)
-	return code, ok && !fromUpstream && code/100 != 2
+func responseCompleted(ctx wrapper.HttpContext) bool {
+	return is2xx(ctx) && ctx.GetBoolContext(ResponseCompletedKey, false)
 }
 
-// upstreamStatusCode is the pure decision behind captureResponseStatusCode:
-// a status is the upstream's only when the response is via_upstream, and
-// then only if it parses. Pure, so the reset-before-headers case is
-// unit-tested without a host.
-func upstreamStatusCode(fromUpstream bool, status string) (int, bool) {
-	if !fromUpstream {
-		return 0, false
-	}
-	return parseStatusCode(status)
-}
-
-// is2xx reports whether the captured upstream status is a 2xx. A status that
+// is2xx reports whether the captured HTTP status is a 2xx. A status that
 // was never captured (no response headers) is not 2xx.
 func is2xx(ctx wrapper.HttpContext) bool {
 	code, ok := ctx.GetContext(ResponseStatusCodeKey).(int)
@@ -2956,17 +2903,8 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 	startedAt, _ := ctx.GetContext(MetricsStartedAtKey).(int64)
 	chunkCount, _ := ctx.GetContext(OutputChunkCountKey).(int64)
 	contentBytes, _ := ctx.GetContext(RequestContentBytesKey).(int64)
-	// Completed reflects whether the response reached its normal terminus,
-	// independently of whether any tokens were emitted. This decouples
-	// non-LLM endpoints (TTS/image — token fields legitimately 0) from
-	// interrupted LLM streams (token fields also 0 but request did not
-	// finish). Set by onStreamingResponseBody when endOfStream=true and by
-	// the response-headers fast path on 2xx upstream status.
-	completed := ctx.GetBoolContext(ResponseCompletedKey, false)
+	completed := responseCompleted(ctx)
 	statusCode := optionalInt(ctx.GetContext(ResponseStatusCodeKey))
-	if failed := optionalInt(ctx.GetContext(LocalFailureKey)); failed != nil {
-		completed, statusCode = false, failed
-	}
 	metrics := ModelUsageMetrics{
 		Model:               model,
 		InputToken:          resolveInputToken(usage),

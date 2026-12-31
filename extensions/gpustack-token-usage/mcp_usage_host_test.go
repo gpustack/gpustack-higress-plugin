@@ -18,10 +18,11 @@ var mcpHostConfig = json.RawMessage(`{
 }`)
 
 type mcpExchange struct {
-	body        []byte
-	respHeaders [][2]string
-	resp        []byte
-	contentType string
+	body                []byte
+	respHeaders         [][2]string
+	resp                []byte
+	contentType         string
+	httpStatus, details string
 }
 
 // runMcpExchange drives one MCP tools/call to stream done and returns its
@@ -43,7 +44,13 @@ func runMcpExchange(t *testing.T, x mcpExchange) (gjson.Result, bool) {
 	if err := host.SetProperty([]string{"upstream", "address"}, []byte("10.0.0.1:80")); err != nil {
 		t.Fatal(err)
 	}
-	if err := host.SetProperty([]string{"response", "code_details"}, []byte("via_upstream")); err != nil {
+	if x.details == "" {
+		x.details = "via_upstream"
+	}
+	if x.httpStatus == "" {
+		x.httpStatus = "200"
+	}
+	if err := host.SetProperty([]string{"response", "code_details"}, []byte(x.details)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -62,7 +69,7 @@ func runMcpExchange(t *testing.T, x mcpExchange) (gjson.Result, bool) {
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	respHeaders := append([][2]string{{":status", "200"}, {"content-type", contentType}}, x.respHeaders...)
+	respHeaders := append([][2]string{{":status", x.httpStatus}, {"content-type", contentType}}, x.respHeaders...)
 	host.CallOnHttpResponseHeaders(respHeaders)
 	host.CallOnHttpStreamingResponseBody(x.resp, true)
 	host.CompleteHttp()
@@ -143,7 +150,7 @@ func TestMcpToolCallIsReported(t *testing.T) {
 }
 
 // An HTTP 200 whose body is a JSON-RPC error is a failed call: the row
-// carries the resolved 500 and the explicit mcp_error flag.
+// carries the HTTP 200 and the explicit mcp_error flag.
 func TestMcpToolCallRPCErrorIsFailure(t *testing.T) {
 	wasmtest.RunGoTest(t, func(t *testing.T) {
 		body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup"}}`)
@@ -152,8 +159,8 @@ func TestMcpToolCallRPCErrorIsFailure(t *testing.T) {
 		if !ok {
 			t.Fatal("no usage report for a failed tools/call")
 		}
-		if got := report.Get("status_code").Int(); got != 500 {
-			t.Errorf("status_code = %d, want 500 for a JSON-RPC error", got)
+		if got := report.Get("status_code").Int(); got != 200 {
+			t.Errorf("status_code = %d, want 200 for a JSON-RPC error", got)
 		}
 		if !report.Get("mcp_error").Bool() {
 			t.Error("mcp_error = false, want true")
@@ -174,8 +181,8 @@ func TestMcpToolCallResultIsErrorIsFailure(t *testing.T) {
 		if !ok {
 			t.Fatal("no usage report for a failed tools/call")
 		}
-		if got := report.Get("status_code").Int(); got != 500 {
-			t.Errorf("status_code = %d, want 500 for isError=true", got)
+		if got := report.Get("status_code").Int(); got != 200 {
+			t.Errorf("status_code = %d, want 200 for isError=true", got)
 		}
 		if !report.Get("mcp_error").Bool() {
 			t.Error("mcp_error = false, want true")
@@ -198,8 +205,8 @@ func TestMcpToolCallResultIsErrorInSSEIsFailure(t *testing.T) {
 		if !ok {
 			t.Fatal("no usage report for a failed SSE tools/call")
 		}
-		if got := report.Get("status_code").Int(); got != 500 {
-			t.Errorf("status_code = %d, want 500 for isError=true", got)
+		if got := report.Get("status_code").Int(); got != 200 {
+			t.Errorf("status_code = %d, want 200 for isError=true", got)
 		}
 		if !report.Get("mcp_error").Bool() {
 			t.Error("mcp_error = false, want true")
@@ -255,4 +262,28 @@ func TestMcpDiscoveryIsNotReported(t *testing.T) {
 			t.Fatalf("tools/list produced a usage report: %s", report.Raw)
 		}
 	})
+}
+
+func TestMcpHTTPOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		status, details string
+		completed       bool
+	}{
+		{"201", "via_upstream", true},
+		{"429", "via_upstream", false},
+		{"503", "upstream_reset_before_response_started{connection_termination}", false},
+		{"504", "response_timeout", false},
+	} {
+		t.Run(tc.status, func(t *testing.T) {
+			wasmtest.RunGoTest(t, func(t *testing.T) {
+				report, ok := runMcpExchange(t, mcpExchange{
+					body:       []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lookup"}}`),
+					httpStatus: tc.status, details: tc.details, resp: []byte("response"), contentType: "text/plain",
+				})
+				if !ok || report.Get("status_code").Raw != tc.status || !report.Get("completed").Exists() || report.Get("completed").Bool() != tc.completed {
+					t.Fatalf("want status %s, completed %v, got %s", tc.status, tc.completed, report.Raw)
+				}
+			})
+		})
+	}
 }

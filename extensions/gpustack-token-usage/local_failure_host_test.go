@@ -14,7 +14,7 @@ var tokenHostConfig = json.RawMessage(`{
 }`)
 
 // A request that reached an engine is reported however it ended. Only an
-// answer that came from the engine and reached its end is a completed one:
+// HTTP 2xx response that came from the engine and reached its end is a completed one:
 // the error body the gateway writes for an engine that hung up ends just as
 // well, but nobody was served.
 func TestOutcomeOfARequestInItsReport(t *testing.T) {
@@ -34,13 +34,15 @@ func TestOutcomeOfARequestInItsReport(t *testing.T) {
 		{"engine hung up on a stream request", hungUp, "503", "text/event-stream", []string{"upstream connect error"}, false, 503, false, 0},
 		{"engine hung up, no body", hungUp, "503", "text/plain", nil, false, 503, false, 0},
 		{"engine took too long", "response_timeout", "504", "text/plain", []string{"upstream request timeout"}, false, 504, false, 0},
+		{"no content", "via_upstream", "204", "application/json", nil, false, 204, true, 0},
+		{"redirect", "via_upstream", "302", "text/plain", []string{"redirect"}, false, 302, false, 0},
 		{"answered", "via_upstream", "200", "application/json", []string{usage}, false, 200, true, 7},
 		{"streamed", "via_upstream", "200", "text/event-stream", []string{"data: " + usage + "\n\n", "data: [DONE]\n\n"}, false, 200, true, 7},
 		{"stream cut", "via_upstream", "200", "text/event-stream", []string{"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n"}, true, 200, false, 0},
-		{"engine says 503", "via_upstream", "503", "application/json", []string{`{"error":"busy"}`}, false, 503, true, 0},
+		{"engine says 503", "via_upstream", "503", "application/json", []string{`{"error":"busy"}`}, false, 503, false, 0},
 		// Whatever holds a request until its model serves may give up on it.
-		{"too many wait", "via_upstream", "429", "application/json", []string{`{"error":{"code":"too_many_waiting"}}`}, false, 429, true, 0},
-		{"waited too long", "via_upstream", "504", "application/json", []string{`{"error":{"code":"model_starting"}}`}, false, 504, true, 0},
+		{"too many wait", "via_upstream", "429", "application/json", []string{`{"error":{"code":"too_many_waiting"}}`}, false, 429, false, 0},
+		{"waited too long", "via_upstream", "504", "application/json", []string{`{"error":{"code":"model_starting"}}`}, false, 504, false, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			host, status := wasmtest.NewTestHost(tokenHostConfig)

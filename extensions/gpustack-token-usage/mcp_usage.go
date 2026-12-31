@@ -49,15 +49,14 @@ func reportMcpUsage(ctx wrapper.HttpContext, config PluginConfig) {
 	inputBytes := int64Context(ctx, McpInputBytesKey)
 	outputBytes := int64Context(ctx, McpOutputBytesKey)
 	rpcError := ctx.GetBoolContext(McpErrorKey, false)
-	status, hasStatus := ctx.GetContext(ResponseStatusCodeKey).(int)
 
 	metrics := ModelUsageMetrics{
 		Model:          model,
 		RequestCount:   1,
-		Completed:      ctx.GetBoolContext(ResponseCompletedKey, false),
+		Completed:      responseCompleted(ctx),
 		StartedAt:      int64Context(ctx, McpStartedAtKey),
 		CompletedAt:    time.Now().UnixMilli(),
-		StatusCode:     mcpOutcomeStatus(status, hasStatus, rpcError),
+		StatusCode:     optionalInt(ctx.GetContext(ResponseStatusCodeKey)),
 		RequestID:      optionalString(ctx.GetStringContext(RequestIDKey, "")),
 		RequestPath:    optionalString(path),
 		RequestMethod:  optionalString(ctx.GetStringContext(RequestMethodKey, "")),
@@ -102,26 +101,6 @@ func reportMcpUsage(ctx wrapper.HttpContext, config PluginConfig) {
 func int64Context(ctx wrapper.HttpContext, key string) int64 {
 	v, _ := ctx.GetContext(key).(int64)
 	return v
-}
-
-// mcpOutcomeStatus is the two-valued outcome stored on the audit row. A
-// JSON-RPC error on an HTTP 200 is a failed call, so it maps to 500 even
-// though the transport succeeded; without it the server's existing
-// two-valued column would file the call as a success.
-func mcpOutcomeStatus(status int, hasStatus, rpcError bool) *int {
-	if rpcError {
-		code := 500
-		return &code
-	}
-	if !hasStatus {
-		return nil
-	}
-	if status >= 200 && status < 300 {
-		code := 200
-		return &code
-	}
-	code := 500
-	return &code
 }
 
 // mcpToolName namespaces a bare tool name with the provider slug from the
