@@ -55,6 +55,15 @@ const (
 	// quote a single value and have it resolve in both places.
 	requestIDHeader = "x-request-id"
 
+	// apiKeyIDHeader carries the id of the API key the caller presented
+	// (gpustack/gpustack#7584): the server emits it on a /token-auth 200 and
+	// gpustack-ext-auth relays it, or stamps it itself on a local skip. Read
+	// once at the request header phase into the report as `api_key_id`, then
+	// removed from the request before it goes upstream -- it is the gateway's
+	// own attribution channel, not something the model provider should see.
+	// A value that is not a plain integer is treated as absent.
+	apiKeyIDHeader = "x-gpustack-api-key-id"
+
 	// defaultRequestIDResponseHeader is where that id is echoed back so the
 	// caller has something to quote at all. Envoy does not return x-request-id
 	// downstream unless the HCM sets always_set_request_id_in_response (it
@@ -97,6 +106,13 @@ const (
 	// reply can replace the header set by then, and because the request phase
 	// is the only point where the value is unambiguously the inbound one.
 	RequestIDKey = "gpustack_request_id"
+
+	// APIKeyIDKey holds the caller's key id parsed from X-GPUStack-Api-Key-Id,
+	// captured at the request header phase and stripped from the request in
+	// the same step (see captureAPIKeyID): the header is the gateway's own
+	// attribution channel and must not travel to the model, while the report
+	// still needs the value on every path out of the header phase.
+	APIKeyIDKey = "gpustack_api_key_id"
 
 	// RequestPathKey holds the request's URI path (`/v1/chat/completions`),
 	// without its query string, captured at the request header phase. It is
@@ -545,7 +561,14 @@ type ModelUsageMetrics struct {
 	ModelRouteID       *int64  `json:"model_route_id,omitempty"`
 	ProviderID         *int64  `json:"provider_id,omitempty"`
 	AccessKey          *string `json:"access_key,omitempty"`
-	OrganizationID     *string `json:"organization_id,omitempty"`
+	// APIKeyID is the key's row id (`api_keys.id`), read from the
+	// X-GPUStack-Api-Key-Id request header. Unlike the access key it is
+	// stable per row, so a report filed under a custom key recreated under
+	// the same access key settles on the right row (gpustack/gpustack#7584).
+	// Absent when the header is absent or not a plain integer -- an older
+	// ext-auth emits neither, and the flush falls back to the access key.
+	APIKeyID       *int64  `json:"api_key_id,omitempty"`
+	OrganizationID *string `json:"organization_id,omitempty"`
 	// Attributes carries the configurable attribution dimensions
 	// (attributionHeaders, gpustack#6738): request-header values keyed by
 	// their configured attribute name. Absent headers contribute nothing;
@@ -922,6 +945,26 @@ func writeRealIPHeader(name string) {
 	}
 }
 
+// captureAPIKeyID reads X-GPUStack-Api-Key-Id once for the report and
+// removes it from the request, whatever this request's path: the id is the
+// gateway's own attribution channel and has no meaning to a model provider.
+// The value is parked under APIKeyIDKey rather than read from the stored
+// header list at report time, precisely because the header is gone by then.
+// A header that is absent or unreadable parks nothing, and the request is
+// never failed over it.
+func captureAPIKeyID(ctx wrapper.HttpContext) {
+	raw, err := proxywasm.GetHttpRequestHeader(apiKeyIDHeader)
+	if err != nil {
+		return
+	}
+	if id := parseAPIKeyID(raw); id != nil {
+		ctx.SetContext(APIKeyIDKey, *id)
+	}
+	if err := proxywasm.RemoveHttpRequestHeader(apiKeyIDHeader); err != nil {
+		proxywasm.LogWarnf("captureAPIKeyID: failed to remove %s from the request: %v", apiKeyIDHeader, err)
+	}
+}
+
 // baseMediaType returns the media type without parameters (e.g. "application/json; charset=utf-8" → "application/json").
 func baseMediaType(contentType string) string {
 	mt, _, err := mime.ParseMediaType(contentType)
@@ -1108,6 +1151,12 @@ func onHttpRequestHeaders(ctx wrapper.HttpContext, config PluginConfig) types.Ac
 	//    not depend on path-suffix / metrics-tracking decisions below.
 	injectTrustHeaders(config)
 
+	// 0a. Read the caller's key id for the report, then strip it: it is the
+	//     gateway's attribution channel and never the model's business. Done
+	//     here, before any early return, so every path out of this phase
+	//     leaves the request without it -- tracked or not.
+	captureAPIKeyID(ctx)
+
 	// 1. Check if metrics tracking requires reading the request body.
 	reqMethod, _ := proxywasm.GetHttpRequestHeader(":method")
 	// 1a. Bodyless GET async video follow-ups (/v1/videos/{id} and
@@ -1292,6 +1341,9 @@ func buildBaseMetrics(ctx wrapper.HttpContext, config PluginConfig, headers [][2
 		}
 	}
 	applyAttributionHeaders(m, config.AttributionHeaders, headers)
+	// The key id was captured and stripped at the header phase, so it lives
+	// in the context rather than in the header list above.
+	m.APIKeyID = optionalInt64(ctx.GetContext(APIKeyIDKey))
 	return m
 }
 
@@ -2686,6 +2738,25 @@ func parseConsumerHeader(consumer string) (userID *int64, accessKey *string) {
 	return
 }
 
+// parseAPIKeyID reads the X-GPUStack-Api-Key-Id request header into the
+// report's api_key_id. The server writes a plain decimal api_keys.id, so
+// anything else -- absent, a sign prefix, a fraction, zero or a negative --
+// is "not known" and the field is omitted; the request is never failed over
+// it, and the flush then falls back to the access key. Strict on purpose:
+// the value goes into a report verbatim, and a misread number there would
+// file usage under the wrong key row.
+func parseAPIKeyID(raw string) *int64 {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw[0] == '+' || raw[0] == '-' {
+		return nil
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return nil
+	}
+	return &id
+}
+
 // parseRouteName extracts the numeric AI route id from a Higress route_name.
 // Formats: "ai-route-route-<id>.internal" or "ai-route-route-<id>.fallback.internal".
 // The dot-suffix is optional (mirrors parseClusterName's provider branch) so a
@@ -2857,6 +2928,7 @@ func reportMetrics(ctx wrapper.HttpContext, config PluginConfig) {
 		UpstreamResponseID:  optionalString(ctx.GetStringContext(UpstreamResponseIDKey, "")),
 		UserID:              base.UserID,
 		AccessKey:           base.AccessKey,
+		APIKeyID:            base.APIKeyID,
 		OrganizationID:      base.OrganizationID,
 		Attributes:          base.Attributes,
 		ModelID:             modelID,

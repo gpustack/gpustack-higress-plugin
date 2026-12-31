@@ -289,6 +289,17 @@ type keyEntry struct {
 	// the server should take effect on the next request, not on the next
 	// marker expiry.
 	Priority *int64 `json:"priority,omitempty"`
+
+	// ID is the key's row id (`api_keys.id`), nil when the entry predates the
+	// field. It is what the usage report names the key by: the access key is
+	// not unique over time, since a deleted custom key can be recreated under
+	// the same access key as a new row, and only the id settles which row a
+	// late report belongs to (gpustack/gpustack#7584, #7860).
+	//
+	// Published as X-GPUStack-Api-Key-Id on the local-skip path, where no
+	// /token-auth 200 would otherwise put it on the request. Read live from
+	// the table for the same reason as Priority.
+	ID *int64 `json:"id,omitempty"`
 }
 
 // expired reports whether the entry's lifetime has run out as of now.
@@ -322,6 +333,11 @@ type refEntry struct {
 	// resolved identities whose priority ai-proxy must be able to learn, so
 	// it has to be readable from this table too.
 	Priority *int64 `json:"priority,omitempty"`
+	// ID carries the same meaning as on keyEntry. The `refs` table is keyed
+	// by this very id, so it is always known here; the field is read rather
+	// than the key for uniformity with `keys`, and so a hand-written entry
+	// still emits nothing instead of a guess.
+	ID *int64 `json:"id,omitempty"`
 }
 
 func (e refEntry) expired(now time.Time) bool {

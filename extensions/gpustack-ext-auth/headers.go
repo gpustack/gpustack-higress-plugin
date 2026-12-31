@@ -52,6 +52,20 @@ const (
 	// client claim any access key.
 	headerAccessKey = "x-gpustack-access-key"
 
+	// headerAPIKeyID carries the id of the API key the caller presented, as an
+	// integer, so the usage report can name the key by its row rather than by
+	// its access key. A custom key recreated under the same access key is a
+	// new row, and only the id tells the two apart when the flush settles the
+	// report (gpustack/gpustack#7584, #7860).
+	//
+	// Produced by the server on every /token-auth 200 whose caller is a key,
+	// and by this plugin on the local-skip path from the entry's `id`. Like
+	// headerAccessKey it is unforgeable from outside: the transformer strips a
+	// client-supplied copy at 810, this plugin drops it again at 360, and only
+	// an authoritative value is ever written back. token-usage reads it and
+	// strips it before the request continues, so it never reaches the model.
+	headerAPIKeyID = "x-gpustack-api-key-id"
+
 	// headerDownstreamConn carries this request's client connection address to
 	// the authorization call, so the server can bind the marker it mints to it
 	// and refuse that marker on any other connection.
