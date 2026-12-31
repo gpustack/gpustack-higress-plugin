@@ -206,11 +206,15 @@ func readOnlyMethod(method string) bool {
 	return method == "GET" || method == "HEAD" || method == "OPTIONS"
 }
 
-// redirectOrigin reads the origin an earlier pass recorded. Anything that is
-// not a deployment name reads as unknown.
+// An internal redirect stays on the same worker. Its origin may have been
+// excluded from the new candidate set, but the first pass already opened
+// its gauge in this VM. Never allocate a new gauge from a redirect header.
 func redirectOrigin() string {
 	v, err := proxywasm.GetHttpRequestHeader(originHeader)
 	if err != nil || !originPattern.MatchString(v) {
+		return ""
+	}
+	if _, known := demandGauges[demandStat(metricOriginInflight, v)]; !known {
 		return ""
 	}
 	return v

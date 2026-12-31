@@ -118,11 +118,17 @@ func TestAFallbackKeepsCountingForItsOrigin(t *testing.T) {
 		host := finisherHost(t)
 		defer host.Reset()
 		host.InitHttp()
+		publish(t, host, Candidate{Cluster: clusterA1, Kind: KindInstance})
+		host.CallOnHttpRequestHeaders(request())
+		origin := header(host, originHeader)
+		host.CompleteHttp()
+
+		host.InitHttp()
 		publish(t, host, Candidate{Cluster: clusterB1, Kind: KindInstance, Fallback: true})
 		host.CallOnHttpRequestHeaders(request(
 			[2]string{fallbackFromHeader, "route"},
 			[2]string{triedClustersHeader, "model-1-11.static"},
-			[2]string{originHeader, "model-1"},
+			[2]string{originHeader, origin},
 		))
 		expect(t, host, metricOriginInflight, "model-1", 1)
 		expect(t, host, metricOriginInflight, "model-2", 0)
@@ -130,7 +136,7 @@ func TestAFallbackKeepsCountingForItsOrigin(t *testing.T) {
 		if n := counter(host, metricFallbackStarted, "model-2"); n != 1 {
 			t.Errorf("%s = %d, want 1", metricFallbackStarted, n)
 		}
-		if counter(host, metricOriginStarted, "model-1") != 0 {
+		if counter(host, metricOriginStarted, "model-1") != 1 {
 			t.Error("a redirect is not a new arrival")
 		}
 		host.CompleteHttp()
@@ -146,8 +152,14 @@ func TestARetryWithinTheDeploymentIsNotAFallback(t *testing.T) {
 		defer host.Reset()
 		host.InitHttp()
 		publish(t, host, Candidate{Cluster: clusterA1, Kind: KindInstance})
+		host.CallOnHttpRequestHeaders(request())
+		origin := header(host, originHeader)
+		host.CompleteHttp()
+
+		host.InitHttp()
+		publish(t, host, Candidate{Cluster: clusterA1, Kind: KindInstance})
 		host.CallOnHttpRequestHeaders(request(
-			[2]string{fallbackFromHeader, "route"}, [2]string{originHeader, "model-1"},
+			[2]string{fallbackFromHeader, "route"}, [2]string{originHeader, origin},
 		))
 		expect(t, host, metricOriginInflight, "model-1", 1)
 		expect(t, host, metricFallbackInflight, "model-1", 0)
@@ -285,10 +297,11 @@ func withMethod(method string, headers ...[2]string) [][2]string {
 	return all
 }
 
-func TestOnlyADeploymentNameIsAnOrigin(t *testing.T) {
+func TestRedirectRequiresAKnownDeployment(t *testing.T) {
 	wasmhost.RunGoTest(t, func(t *testing.T) {
 		for origin, valid := range map[string]bool{
 			"model-1":                    true,
+			"model-99":                   false, // valid name, never selected here
 			"model-1234567890123456789":  true,
 			"model-12345678901234567890": false,
 			"model-0":                    false,
@@ -302,6 +315,9 @@ func TestOnlyADeploymentNameIsAnOrigin(t *testing.T) {
 		} {
 			resetHandles()
 			host := finisherHost(t)
+			// Only first-pass selections may introduce these labels.
+			addDemand(metricOriginInflight, "model-1", 0)
+			addDemand(metricOriginInflight, "model-1234567890123456789", 0)
 			host.InitHttp()
 			publish(t, host, Candidate{Cluster: clusterB1, Kind: KindInstance, Fallback: true})
 			host.CallOnHttpRequestHeaders(request(
@@ -312,6 +328,9 @@ func TestOnlyADeploymentNameIsAnOrigin(t *testing.T) {
 				want = 1
 			}
 			expect(t, host, metricOriginInflight, origin, want)
+			if _, allocated := demandGauges[demandStat(metricOriginInflight, origin)]; allocated != valid {
+				t.Errorf("origin gauge for %q allocated = %v, want %v", origin, allocated, valid)
+			}
 			// It is served all the same, and counts for who serves it.
 			expect(t, host, metricFallbackInflight, "model-2", 1)
 			host.CompleteHttp()

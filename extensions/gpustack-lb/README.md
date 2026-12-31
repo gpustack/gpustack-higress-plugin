@@ -58,9 +58,9 @@ name for the candidate it picked while Envoy still rolls its own dice over
 by side on the same cluster, the rewritten model name and the instance the
 request actually reaches disagree, **completely silently**.
 
-### `x-higress-fallback-from` must not be accepted from clients
+### `x-higress-fallback-from` and `x-gpustack-lb-origin` must not be accepted from clients
 
-Both roles treat this header as proof that the request is an internal
+Both roles treat `x-higress-fallback-from` as proof that the request is an internal
 redirect. **Re-selection mode**: when the marker is present together with an
 `x-higress-target-cluster` this plugin itself wrote on the previous pass, the
 context role excludes that cluster's candidates and republishes the
@@ -77,18 +77,19 @@ on a non-LB route, get LB bypassed) -- and because
 means no cluster, which is the 503 that does not flush. The request then hangs
 until the client times out.
 
-Strip it at the listener so it can only ever come from inside the mesh:
+A client supplying both headers could also attribute its demand to another
+deployment. Strip both at the listener before the first pass:
 
 ```yaml
 # HttpConnectionManager
 internal_only_headers:
   - x-higress-fallback-from
+  - x-gpustack-lb-origin
 ```
 
-The plugin cannot defend itself here: the whole point of the header is to be
-indistinguishable from one Envoy set itself, so there is nothing for the wasm
-filter to check. Deployments that do not use Higress's AI fallback at all can
-strip the header unconditionally instead.
+The finisher accepts only origins whose gauge already exists in the worker
+VM. This bounds the number of stats even if both headers reach the plugin.
+It cannot authenticate a redirect or prevent spoofing an existing origin.
 
 ### The redirect policy must leave the rejection alone -- by header
 
@@ -989,11 +990,11 @@ through Higress's built-in tag extractor, so no bootstrap change is needed.
 - **Streams.** A request counts until its stream is done, including SSE, an
   upstream failure and a client that disconnects.
 - **Fallback.** Every internal-redirect pass keeps counting for the deployment
-  of the first pass, recorded in `x-gpustack-lb-origin`. That header belongs to
-  the gateway, which has to take it off what clients send. gpustack does so with
-  the EnvoyFilter `gpustack-internal-headers`. The plugin checks that the value is
-  `model-<id>` (an id of 1 to 19 digits, no leading zero), since every other value
-  would become a stat that Envoy never frees.
+  of the first pass, recorded in `x-gpustack-lb-origin`. Strip both internal
+  headers as described above. Redirects stay on the same worker, so the
+  original gauge remains available even when re-selection has excluded
+  that deployment from the remaining candidates. An unknown origin leaves
+  only the serving deployment's fallback demand counted.
 - **Only work is demand.** GET, HEAD and OPTIONS requests poll a job or probe an
   endpoint. They count for the instance that has to finish them, and not for
   the deployment, which they must not keep from being idle. A refused one does
