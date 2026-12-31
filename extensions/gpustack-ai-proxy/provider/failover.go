@@ -234,9 +234,7 @@ func generateUrl(header http.Header) string {
 
 func (c *ProviderConfig) transformRequestHeadersAndBody(ctx wrapper.HttpContext, activeProvider Provider, headers [][2]string, body []byte) (http.Header, []byte, error) {
 	modifiedHeaders := util.SliceToHeader(headers)
-	if handler, ok := activeProvider.(TransformRequestHeadersHandler); ok {
-		handler.TransformRequestHeaders(ctx, ApiNameChatCompletion, modifiedHeaders)
-	}
+	c.transformRequestHeaders(activeProvider, ctx, ApiNameChatCompletion, modifiedHeaders)
 
 	// Apply providerBasePath if configured
 	if c.providerBasePath != "" {

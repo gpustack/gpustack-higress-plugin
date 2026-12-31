@@ -15,6 +15,9 @@ description: Reference for configuring the AI Proxy plugin
 >
 > **Local changes**:
 >
+> - Set `X-Forwarded-Proto` to `https` for known HTTPS providers so an HTTP gateway
+>   listener cannot trigger an upstream HTTPS redirect. Preserve the header for HTTP
+>   endpoints, self-hosted models and overrides where only `providerDomain` is known.
 > - Fixed Claude->OpenAI protocol conversion leaving more than one `system` message in
 >   the request, which made strict OpenAI-compatible backends (such as vLLM) reject it
 >   with `System message must be at the beginning.` (see gpustack/gpustack#5934).

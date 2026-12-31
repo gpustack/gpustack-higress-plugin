@@ -96,8 +96,9 @@ type Config struct {
 	capRejectBody    []byte
 
 	// -- Specific to mode: context.
-	lbMode     bool
-	candidates []candidateSpec
+	contextLength *contextLengthRule
+	lbMode        bool
+	candidates    []candidateSpec
 	// modelMappers holds model-name mappings grouped by targetId. The keys use
 	// model-mapper's existing syntax (exact / "prefix*" / "*"). The publisher
 	// resolves the model name the client sent into the rewrite target and
@@ -199,6 +200,9 @@ func parseConfig(j gjson.Result, config *Config) error {
 		return err
 	}
 
+	if err := parseContextLength(j.Get("contextLengthRouting"), config); err != nil {
+		return err
+	}
 	config.unhealthyThreshold = j.Get("health.unhealthyThreshold").Int()
 	if config.unhealthyThreshold <= 0 {
 		config.unhealthyThreshold = defaultUnhealthyThreshold

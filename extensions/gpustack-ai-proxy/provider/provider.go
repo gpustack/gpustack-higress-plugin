@@ -1495,9 +1495,7 @@ func (c *ProviderConfig) handleRequestHeaders(provider Provider, ctx wrapper.Htt
 		headers.Set(":path", removePrefixPath)
 	}
 
-	if handler, ok := provider.(TransformRequestHeadersHandler); ok {
-		handler.TransformRequestHeaders(ctx, apiName, headers)
-	}
+	c.transformRequestHeaders(provider, ctx, apiName, headers)
 
 	// When using original protocol with removePrefix, restore the basePath-processed path.
 	// This ensures basePathHandling works correctly even when TransformRequestHeaders

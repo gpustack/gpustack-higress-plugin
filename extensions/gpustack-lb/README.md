@@ -648,3 +648,48 @@ outside a wasm host, so decision logic buried next to one cannot be unit-tested.
 `decodeLoadReply` therefore returns an error for its caller to log rather than
 logging itself. For the same reason `selectScored` reads filter state and is out
 of unit-test scope.
+
+## Prompt token routing
+
+Set `contextLengthRouting` on a context match rule to choose a deployment or
+provider model before the finisher reserves concurrency and rewrites the model.
+
+```yaml
+contextLengthRouting:
+  promptTokensThreshold: 8192
+  shortTargetId: "21"
+  longTargetId: "22"
+candidates:
+  - {cluster: local-a, targetId: "21", kind: instance}
+  - {cluster: local-b, targetId: "21", kind: instance}
+  - {cluster: shared, targetId: "22", kind: provider}
+modelMappers:
+  "21": {"*": "chat-small"}
+  "22": {"*": "chat-large"}
+```
+
+GPUStack assigns a target ID to each deployment, LoRA adapter or provider
+model. Either branch can use either kind. Instance health and load checks
+apply within the selected branch. Target IDs distinguish models even on a
+shared cluster. Omit weights and scoring policies. A missing or saturated
+selected branch produces a local rejection.
+
+Both branches can share the route's optional fallback destination. Keep it
+outside `candidates` and `modelMappers`. The same Envoy 4xx/5xx redirect
+policy used by the other modes replays the original request on the fallback
+ingress. Its `modelMapping` chooses the fallback model. On this pass both LB
+roles discard any previous cluster selection and skip prompt counting and
+selection. See the listener requirements for `x-higress-fallback-from` above.
+
+A prompt below the threshold selects the short branch. Equality selects
+the long branch. The context role estimates text tokens with o200k_base,
+including tool definitions, and counts pre-tokenized input arrays directly.
+Model-specific chat templates and output tokens are excluded. The upstream
+usage figure is only available after routing and can differ. Unknown inputs,
+multimodal content and bodies above the 4 MiB estimation budget take the
+long branch, subject to the gateway's own request buffer limit.
+
+The embedded vocabulary requires no runtime download. To regenerate it,
+run `python3 internal/flatbpe/generate.py /path/to/o200k_base.tiktoken`
+with the [OpenAI vocabulary](https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken).
+The generator verifies the source digest.

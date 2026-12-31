@@ -14,6 +14,8 @@ description: AI 代理插件配置参考
 >
 > **本地改动**：
 >
+> - 向已知的 HTTPS 提供商转发请求时，将 `X-Forwarded-Proto` 设为 `https`，避免 HTTP 入口触发上游的 308 重定向。
+>   HTTP 上游、自托管模型和仅提供 `providerDomain` 而无法确定协议的上游保留原请求头。
 > - 修复 Claude→OpenAI 协议转换时多个 `system` 消息未合并、导致严格 OpenAI 后端（如 vLLM）
 >   报 `System message must be at the beginning.` 的问题（见 gpustack/gpustack#5934）。
 > - 为 deepseek provider 的默认能力补充 `ApiNameResponses`，DeepSeek 原生提供 OpenAI Responses API。

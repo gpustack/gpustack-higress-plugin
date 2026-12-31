@@ -9,6 +9,7 @@ import (
 	"github.com/higress-group/wasm-go/pkg/wrapper"
 )
 
+const ctxKeyPromptModel = "gpustack_lb_prompt_model"
 const ctxKeyCtxContentType = "gpustack_lb_ctx_content_type"
 
 // contextOnHeaders splits two ways: with candidates configured it takes the LB
@@ -21,16 +22,22 @@ func contextOnHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 	return handleLegacyMode(ctx, config)
 }
 
-// handleLBMode does exactly three things: filter, publish, continue. It stays
-// in the header phase throughout and never touches the body.
-func handleLBMode(ctx wrapper.HttpContext, config Config) types.Action {
+// Redirects replay the original body. Drop the failed cluster before any
+// prompt counting or scoring, and also at the finisher in case the fallback
+// ingress used the legacy model mapper instead of the LB context role.
+func skipSelectionOnFallback(ctx wrapper.HttpContext) bool {
+	from, err := proxywasm.GetHttpRequestHeader(fallbackFromHeader)
+	if err != nil || from == "" {
+		return false
+	}
+	_ = proxywasm.RemoveHttpRequestHeader(targetClusterHeader)
 	ctx.DontReadRequestBody()
+	return true
+}
 
-	// A fallback is an internal redirect that re-runs the whole filter chain.
-	// The point of that pass is to go somewhere else, so no candidate set is
-	// published -- the finisher finds nothing and skips LB.
-	if v, err := proxywasm.GetHttpRequestHeader("x-higress-fallback-from"); err == nil && v != "" {
-		proxywasm.LogDebugf("%s: fallback pass (%s), skip publishing candidates", pluginName, v)
+// Only context-length routes need to buffer a request before publishing candidates.
+func handleLBMode(ctx wrapper.HttpContext, config Config) types.Action {
+	if skipSelectionOnFallback(ctx) {
 		return types.ActionContinue
 	}
 
@@ -41,6 +48,32 @@ func handleLBMode(ctx wrapper.HttpContext, config Config) types.Action {
 	// header exists before 795, otherwise the route would not match at all.)
 	clientModel, _ := proxywasm.GetHttpRequestHeader("x-higress-llm-model")
 
+	if config.contextLength != nil {
+		contentType, _ := proxywasm.GetHttpRequestHeader("content-type")
+		if ctx.HasRequestBody() && baseMediaType(contentType) == mtJSON {
+			ctx.SetRequestBodyBufferLimit(config.maxBodyBytes)
+			ctx.SetContext(ctxKeyPromptModel, clientModel)
+			return types.HeaderStopIteration
+		}
+		ctx.DontReadRequestBody()
+		return publishBranch(config, clientModel, nil)
+	}
+	ctx.DontReadRequestBody()
+	return loadAndPublishCandidates(config, clientModel)
+}
+
+func publishBranch(config Config, clientModel string, body []byte) types.Action {
+	config = config.contextLength.selectBranch(config, body)
+	// A single provider needs no instance health or ranking snapshot.
+	// The finisher still reserves its concurrency budget.
+	if len(config.candidates) == 1 && config.candidates[0].Kind == KindProvider {
+		publishCandidates(buildCandidateSet(config, 0, clientModel, nil))
+		return types.ActionContinue
+	}
+	return loadAndPublishCandidates(config, clientModel)
+}
+
+func loadAndPublishCandidates(config Config, clientModel string) types.Action {
 	// **Do not call ctx.DisableReroute()**: it stops the route from being
 	// re-evaluated after the headers change, which is exactly what the
 	// finisher's x-higress-target-cluster write depends on. Calling it makes
@@ -104,9 +137,16 @@ func handleLegacyMode(ctx wrapper.HttpContext, config Config) types.Action {
 }
 
 func contextOnBody(ctx wrapper.HttpContext, config Config, body []byte) types.Action {
-	// In LB mode DontReadRequestBody is already in effect so this should never
-	// be called; if it somehow is, pass through and never rewrite -- rewriting
-	// is the finisher's job.
+	if config.contextLength != nil {
+		if clientModel, ok := ctx.GetContext(ctxKeyPromptModel).(string); ok {
+			// Redis resumes the stream after loading the selected instances.
+			// The body callback must return a data status while waiting.
+			if publishBranch(config, clientModel, body) != types.ActionContinue {
+				return types.DataStopIterationAndWatermark
+			}
+		}
+		return types.ActionContinue
+	}
 	if config.lbMode || len(body) == 0 {
 		return types.ActionContinue
 	}

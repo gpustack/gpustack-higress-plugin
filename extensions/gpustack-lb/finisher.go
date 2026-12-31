@@ -43,9 +43,7 @@ func finisherOnHeaders(ctx wrapper.HttpContext, config Config) types.Action {
 	// it usable as a redirect marker), so the listener has to strip it:
 	// internal_only_headers. The README records this as a prerequisite next to
 	// the cluster_header patch.
-	if v, err := proxywasm.GetHttpRequestHeader(fallbackFromHeader); err == nil && v != "" {
-		_ = proxywasm.RemoveHttpRequestHeader(targetClusterHeader)
-		ctx.DontReadRequestBody()
+	if skipSelectionOnFallback(ctx) {
 		return types.ActionContinue
 	}
 
