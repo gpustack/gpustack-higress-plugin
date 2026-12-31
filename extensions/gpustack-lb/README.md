@@ -58,9 +58,9 @@ name for the candidate it picked while Envoy still rolls its own dice over
 by side on the same cluster, the rewritten model name and the instance the
 request actually reaches disagree, **completely silently**.
 
-### `x-higress-fallback-from` must not be accepted from clients
+### `x-higress-fallback-from` and `x-gpustack-lb-origin` must not be accepted from clients
 
-Both roles treat this header as proof that the request is an internal
+Both roles treat `x-higress-fallback-from` as proof that the request is an internal
 redirect. **Re-selection mode**: when the marker is present together with an
 `x-higress-target-cluster` this plugin itself wrote on the previous pass, the
 context role excludes that cluster's candidates and republishes the
@@ -77,18 +77,19 @@ on a non-LB route, get LB bypassed) -- and because
 means no cluster, which is the 503 that does not flush. The request then hangs
 until the client times out.
 
-Strip it at the listener so it can only ever come from inside the mesh:
+A client supplying both headers could also attribute its demand to another
+deployment. Strip both at the listener before the first pass:
 
 ```yaml
 # HttpConnectionManager
 internal_only_headers:
   - x-higress-fallback-from
+  - x-gpustack-lb-origin
 ```
 
-The plugin cannot defend itself here: the whole point of the header is to be
-indistinguishable from one Envoy set itself, so there is nothing for the wasm
-filter to check. Deployments that do not use Higress's AI fallback at all can
-strip the header unconditionally instead.
+The finisher accepts only origins whose gauge already exists in the worker
+VM. This bounds the number of stats even if both headers reach the plugin.
+It cannot authenticate a redirect or prevent spoofing an existing origin.
 
 ### The redirect policy must leave the rejection alone -- by header
 
@@ -957,6 +958,74 @@ the application count:
 comes back (engine OOM / deadlock / still loading, or a worker proxy that
 accepts the connection but cannot reach the engine). Nothing appears in flags or
 in `code_details`, and the route timeout is 0s. This is a known blind spot.
+
+## Demand metrics
+
+The finisher reports what autoscaling and instance draining need, as Envoy
+stats on `/stats/prometheus`. The subject arrives as the label `ai_cluster`
+through Higress's built-in tag extractor, so no bootstrap change is needed.
+
+| Metric | Type | `ai_cluster` | Meaning |
+| --- | --- | --- | --- |
+| `gpustack_upstream_model_lb_origin_inflight` | gauge | `model-<id>` | Unfinished requests first sent to this deployment |
+| `gpustack_upstream_model_lb_fallback_inflight` | gauge | `model-<id>` | Unfinished requests it serves for another deployment |
+| `gpustack_upstream_model_lb_fallback_started` | counter | `model-<id>` | Requests it was given for another deployment |
+| `gpustack_upstream_model_lb_origin_started` | counter | `model-<id>` | Requests admitted for this deployment |
+| `gpustack_upstream_model_lb_origin_rejected` | counter | `model-<id>` | Requests answered with the cap rejection |
+| `gpustack_upstream_model_lb_uploading_inflight` | gauge | `model-<id>` | Requests an instance of it was chosen for while their body still arrives |
+| `gpustack_upstream_model_lb_upstream_inflight` | gauge | service name | Unfinished requests on the entry of a deployment (`model-<id>-0`) or on another gateway |
+| `gpustack_upstream_model_lb_upstream_started` | counter | service name | Requests sent to such a service |
+| `gpustack_upstream_model_lb_tracking` | gauge | `all` | Present while this gateway reports the metrics above |
+
+- **Worker threads and replicas.** A stat is one atomic value per Envoy
+  process, shared by all worker threads. Each gateway replica exports its own,
+  so a query has to `sum` over the replicas.
+- **Instances.** No metric here is named after an instance. Envoy never frees a stat
+  that a plugin defined, and instances get new ids all the time. Envoy's own
+  `envoy_cluster_upstream_rq_active`, `envoy_cluster_upstream_rq_pending_active` and
+  `envoy_cluster_upstream_rq_total` count them by `cluster_name`
+  (`outbound|80||model-<id>-<instance>.static`) and go away with the cluster. They
+  begin when a request is sent on. On a generic-proxy route an instance is chosen
+  before that, while the body is uploaded; `lb_uploading_inflight` counts those.
+- **Streams.** A request counts until its stream is done, including SSE, an
+  upstream failure and a client that disconnects.
+- **Fallback.** Every internal-redirect pass keeps counting for the deployment
+  of the first pass, recorded in `x-gpustack-lb-origin`. Strip both internal
+  headers as described above. Redirects stay on the same worker, so the
+  original gauge remains available even when re-selection has excluded
+  that deployment from the remaining candidates. An unknown origin leaves
+  only the serving deployment's fallback demand counted.
+- **Only work is demand.** GET, HEAD and OPTIONS requests poll a job or probe an
+  endpoint. They count for the instance that has to finish them, and not for
+  the deployment, which they must not keep from being idle. A refused one does
+  not count either.
+- **Only a lack of capacity is a rejection.** `lb_origin_rejected` counts the cap
+  rejection (429 unless `reject.capStatus` says otherwise). Requests refused for
+  their key, address or path (401, 403, 400, 404) end in an earlier filter and
+  appear in no metric.
+- **A quota is checked later.** `gpustack-rate-limit` runs after this plugin, so a
+  request it refuses is no rejection here, but it is in `lb_origin_started`.
+- **Absent is not zero.** A stat does not exist before its first update. Read
+  a missing deployment as zero only while `lb_tracking` is present.
+- **A crashed VM** never runs its streams' done hook, so what it held stays in
+  the gauge until that gateway process restarts. The error is one-sided: it
+  overstates demand.
+- `candidates[].modelId` (decimal string, optional) names the deployment where
+  the service name does not, that is, behind another cluster's gateway.
+- **Another cluster needs LB.** A route without a candidate set has no `modelId`,
+  and the service name of another cluster's gateway names no deployment. Such a
+  request appears in none of these metrics, although `lb_tracking` is present.
+  Whoever reads them must not take a missing deployment behind another gateway
+  for one without requests, unless its routes have LB enabled.
+
+## A deployment that is starting
+
+A deployment without replicas may be published as one candidate named
+`model-<id>-0`, which leads back to the GPUStack Server. The Server starts the
+deployment and holds the request. When it answers 503 instead, the request is
+re-selected like after any other failure. A response that a backup then gives
+carries `X-GPUStack-Fallback-Model` with the backup's model name. No other
+response carries it.
 
 ## Recovery: cooldown plus a load penalty, not half-open
 

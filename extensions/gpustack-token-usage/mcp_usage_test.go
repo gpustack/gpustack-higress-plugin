@@ -161,8 +161,6 @@ func TestMcpServerIDFromRouteName(t *testing.T) {
 	}
 }
 
-// The status column is two-valued. A JSON-RPC error on an HTTP 200 is a
-// failed call, and a missing status is left absent.
 func TestMcpOutcomeStatus(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -172,11 +170,14 @@ func TestMcpOutcomeStatus(t *testing.T) {
 		want      *int
 	}{
 		{"2xx", 200, true, false, intPtr(200)},
-		{"other 2xx", 201, true, false, intPtr(200)},
-		{"4xx", 403, true, false, intPtr(500)},
-		{"5xx", 503, true, false, intPtr(500)},
+		{"other 2xx", 201, true, false, intPtr(201)},
+		{"4xx", 403, true, false, intPtr(403)},
+		{"5xx", 503, true, false, intPtr(503)},
 		{"rpc error on 200", 200, true, true, intPtr(500)},
-		{"rpc error without a status", 0, false, true, intPtr(500)},
+		{"rpc error on 201", 201, true, true, intPtr(500)},
+		{"rpc error on 404", 404, true, true, intPtr(404)},
+		{"rpc error on 503", 503, true, true, intPtr(503)},
+		{"rpc error without a status", 0, false, true, nil},
 		{"no status", 0, false, false, nil},
 	}
 	for _, tc := range cases {

@@ -35,25 +35,6 @@ func TestParseStatusCode(t *testing.T) {
 	}
 }
 
-func TestUpstreamStatusCode(t *testing.T) {
-	// Regression: an upstream reset before headers / a response timeout makes
-	// Envoy synthesise a 503/504 local reply after the connection was opened,
-	// so upstream.address is set and the row IS reported. That code is not
-	// the upstream's and must not be captured -- absent + completed=false is
-	// the "no upstream response" signal, 503 would read as an upstream error.
-	for _, status := range []string{"503", "504", "200"} {
-		if code, ok := upstreamStatusCode(false, status); ok || code != 0 {
-			t.Errorf("local reply %q must not be captured, got %d, %v", status, code, ok)
-		}
-	}
-	if code, ok := upstreamStatusCode(true, "429"); !ok || code != 429 {
-		t.Errorf("via_upstream 429: got %d, %v", code, ok)
-	}
-	if _, ok := upstreamStatusCode(true, "garbage"); ok {
-		t.Error("via_upstream with unparseable status must be omitted")
-	}
-}
-
 // The wire shape is the contract with the server: present as a JSON number
 // when captured, absent entirely (not 0) when the context has no value.
 func TestStatusCodeOnTheWire(t *testing.T) {

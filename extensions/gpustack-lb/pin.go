@@ -62,8 +62,9 @@ func pinCandidate(ctx wrapper.HttpContext, config Config, set CandidateSet, pin 
 		// with the tightened threshold, or the recovering instance stays
 		// eligible for new work on the strength of evidence never recorded.
 		ctx.SetContext(ctxKeyChosen, chosen{cluster: c.Cluster, key: c.Key(), modelName: c.ModelName, kind: c.Kind, probation: c.Probation})
+		trackDemand(ctx, c.ModelID, c.Cluster)
 		proxywasm.LogDebugf("%s: pinned to %s (model=%s)", pluginName, c.Cluster, c.ModelName)
-		ctx.DontReadRequestBody()
+		passBody(ctx)
 		return types.ActionContinue
 	}
 	proxywasm.LogInfof("%s: pin miss: %s is not a candidate of this route", pluginName, pin.Target)
